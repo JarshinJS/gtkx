@@ -1,12 +1,11 @@
 import type { GirFunction } from "./function.js";
-import type { RawNode } from "./parse.js";
 import type { ParseContext } from "./type-id.js";
 import { type GirCallable, parseCallable } from "./parameter.js";
+import type { RawNode } from "./parse.js";
 
-/** The signature of a function pointer type GIR declares, whether named or anonymous. */
 type GirCallback = GirCallable;
 
-const callbackFromNode = (node: RawNode, context: ParseContext): GirCallback => parseCallable(node, context);
+const callbackFromNode: (node: RawNode, context: ParseContext) => GirCallback = parseCallable;
 
 const callbackAsFunction = (callback: GirCallback): GirFunction => ({
     name: callback.name,

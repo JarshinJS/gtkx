@@ -1,4 +1,3 @@
-import type * as Gio from "@gtkx/gi/gio";
 import type { ReactElement } from "react";
 import * as Gtk from "@gtkx/gi/gtk";
 import { GtkMultiSelection, GtkNoSelection, GtkSingleSelection } from "@gtkx/jsx/gtk";
@@ -7,11 +6,12 @@ import type { Collection } from "./collection.js";
 import type { ItemsChangeHandler } from "./expansion.js";
 import type { MatchedRows } from "./tree-order.js";
 import { isCollectionIdle } from "./collection.js";
-import { useControlledSync } from "./controlled-sync.js";
+import { hasSameIds, useControlledSync } from "./controlled-sync.js";
 import { joinParts } from "./keys.js";
 
 type SelectionOptions = {
     collection: Collection;
+    model: ReactElement;
     selectedIds?: string[] | null | undefined;
     onSelectionChanged?: ((ids: string[]) => void) | null | undefined;
     selectionMode?: Gtk.SelectionMode | null | undefined;
@@ -42,7 +42,7 @@ type PositionRun = {
 
 type SelectionElementProps = {
     ref: (value: Gtk.SelectionModel | null) => void;
-    model: Gio.ListModel;
+    model: ReactElement;
     onSelectionChanged: () => void;
     onItemsChanged: ItemsChangeHandler;
 };
@@ -88,10 +88,6 @@ function plannedSelection(context: SelectionContext, ids: string[]): MatchedRows
     }
 
     const rows = collection.rowsFor(ids);
-
-    if (ids.length > 0 && rows.positions.length === 0) {
-        return null;
-    }
 
     if (selection instanceof Gtk.SingleSelection) {
         return { positions: rows.positions.slice(0, 1), ids: rows.ids.slice(0, 1) };
@@ -150,16 +146,27 @@ function applySelection(selection: Gtk.SelectionModel, positions: number[]): Gtk
     return selected;
 }
 
-function reportSelection(context: SelectionContext, ids: string[]): void {
+function rememberSelection(context: SelectionContext, ids: string[]): boolean {
     const key = joinParts(ids);
-
-    if (context.last.selection === context.selection && context.last.key === key) {
-        return;
-    }
-
+    const isKnown = context.last.selection === context.selection && context.last.key === key;
     context.last.selection = context.selection;
     context.last.key = key;
-    context.onSelectionChanged?.(ids);
+
+    return isKnown;
+}
+
+function reportSelection(context: SelectionContext, ids: string[]): void {
+    if (!rememberSelection(context, ids)) {
+        context.onSelectionChanged?.(ids);
+    }
+}
+
+function settleSelection(context: SelectionContext, ids: string[], selectedIds: string[]): void {
+    if (hasSameIds(ids, selectedIds)) {
+        rememberSelection(context, ids);
+    } else {
+        reportSelection(context, ids);
+    }
 }
 
 function hasSelectionDrifted(actual: number[], planned: number[]): boolean {
@@ -194,19 +201,20 @@ function didApplyPlanned(context: SelectionContext, selection: Gtk.SelectionMode
 function applyControlledSelection(context: SelectionContext, selectedIds: string[] | null | undefined): void {
     const { selection, collection } = context;
 
-    if (selection === null) {
+    if (selection === null || selection.getNItems() === 0) {
         return;
     }
 
-    const planned = plannedSelection(context, selectedIds ?? []);
+    const requested = selectedIds ?? [];
+    const planned = plannedSelection(context, requested);
 
     if (planned !== null && didApplyPlanned(context, selection, planned.positions)) {
-        reportSelection(context, planned.ids);
+        settleSelection(context, planned.ids, requested);
 
         return;
     }
 
-    reportSelection(context, collection.idsAt(selectedPositions(selection)));
+    settleSelection(context, collection.idsAt(selectedPositions(selection)), requested);
 }
 
 function reportDrift(
@@ -229,16 +237,13 @@ function observeSelection(
 ): void {
     const { selection, collection, state } = context;
 
-    if (selection === null || state.isApplying) {
+    if (selection === null || state.isApplying || !isCollectionIdle(collection)) {
         return;
     }
 
     const positions = selectedPositions(selection);
     reportSelection(context, collection.idsAt(positions));
-
-    if (isCollectionIdle(collection)) {
-        reportDrift(context, selectedIds, positions, onDrift);
-    }
+    reportDrift(context, selectedIds, positions, onDrift);
 }
 
 function newLastSelection(): LastSelection {
@@ -257,17 +262,17 @@ function useSelection(options: SelectionOptions): ReactElement {
     const context: SelectionContext = { selection, collection, last, state, onSelectionChanged };
 
     const markDrift = useControlledSync({
-        ids: selectedIds,
-        collection,
-        widget: selection,
-        apply: (ids) => {
-            applyControlledSelection(context, ids);
+        value: selectedIds,
+        source: collection,
+        target: selection,
+        apply: (value) => {
+            applyControlledSelection(context, value);
         },
     });
 
     return selectionElement(selectionMode, {
         ref: setSelection,
-        model: collection.model,
+        model: options.model,
         onSelectionChanged: () => {
             observeSelection(context, selectedIds, markDrift);
         },

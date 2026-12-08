@@ -1,5 +1,6 @@
 import * as Gdk from "@gtkx/gi/gdk";
 import * as GLib from "@gtkx/gi/glib";
+import * as Graphene from "@gtkx/gi/graphene";
 import * as Gtk from "@gtkx/gi/gtk";
 import * as gl from "@gtkx/gl";
 import {
@@ -12,11 +13,11 @@ import {
     GtkOverlayLayoutChild,
     GtkScale,
 } from "@gtkx/jsx/gtk";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Demo } from "../types.js";
 import { useTickCallback } from "../../use-tick-callback.js";
 import sourceCode from "./gears.tsx?raw";
-import { bufferFloatData, setShaderSource } from "./gl-helpers.js";
+import { bufferFloatData, createShaderProgram, rotationMatrix } from "./gl-helpers.js";
 
 type GearStrip = {
     first: number;
@@ -25,7 +26,6 @@ type GearStrip = {
 
 type GearGeometry = {
     vertices: number[];
-    nvertices: number;
     strips: GearStrip[];
 };
 
@@ -38,8 +38,8 @@ type GearBuilder = {
     nz: number;
     w2: number;
     vert: (px: number, py: number, sign: number) => void;
-    startStrip: () => void;
-    endStrip: () => void;
+    startStrip: () => number;
+    endStrip: (first: number) => void;
     quadNormal: (p1x: number, p1y: number, p2x: number, p2y: number) => void;
 };
 
@@ -67,11 +67,27 @@ type ToothPoints = {
     p6y: number;
 };
 
+type GearColor = [number, number, number, number];
+
+type GearDefinition = {
+    innerRadius: number;
+    outerRadius: number;
+    width: number;
+    teeth: number;
+    toothDepth: number;
+    color: GearColor;
+    x: number;
+    y: number;
+    angleScale: number;
+    angleOffset: number;
+};
+
+type GearMesh = GearDefinition & GearGeometry & { vbo: number };
+
 type GLState = {
     program: number;
     vao: number;
-    gearVbos: number[];
-    gearGeoms: GearGeometry[];
+    gears: GearMesh[];
     uniforms: {
         mvp: number;
         normalMatrix: number;
@@ -82,14 +98,10 @@ type GLState = {
 
 type DrawGearParams = {
     uniforms: GLState["uniforms"];
-    projection: number[];
-    transform: number[];
-    gear: GearGeometry;
-    vbo: number;
-    x: number;
-    y: number;
+    projection: Graphene.Matrix;
+    transform: Graphene.Matrix;
+    gear: GearMesh;
     angle: number;
-    color: number[];
 };
 
 type GearsState = ReturnType<typeof useGearsState>;
@@ -139,16 +151,43 @@ void main() {
     fragColor = Color;
 }`;
 
-const GEAR_COLORS = [
-    [0.8, 0.1, 0, 1],
-    [0, 0.8, 0.2, 1],
-    [0.2, 0.2, 1, 1],
-];
-
-const GEAR_PARAMS = [
-    { inner: 1, outer: 4, width: 1, teeth: 20, depth: 0.7 },
-    { inner: 0.5, outer: 2, width: 2, teeth: 10, depth: 0.7 },
-    { inner: 1.3, outer: 2, width: 0.5, teeth: 10, depth: 0.7 },
+const GEAR_DEFINITIONS: GearDefinition[] = [
+    {
+        innerRadius: 1,
+        outerRadius: 4,
+        width: 1,
+        teeth: 20,
+        toothDepth: 0.7,
+        color: [0.8, 0.1, 0, 1],
+        x: -3,
+        y: -2,
+        angleScale: 1,
+        angleOffset: 0,
+    },
+    {
+        innerRadius: 0.5,
+        outerRadius: 2,
+        width: 2,
+        teeth: 10,
+        toothDepth: 0.7,
+        color: [0, 0.8, 0.2, 1],
+        x: 3.1,
+        y: -2,
+        angleScale: -2,
+        angleOffset: -9,
+    },
+    {
+        innerRadius: 1.3,
+        outerRadius: 2,
+        width: 0.5,
+        teeth: 10,
+        toothDepth: 0.7,
+        color: [0.2, 0.2, 1, 1],
+        x: -3.1,
+        y: 4.2,
+        angleScale: -2,
+        angleOffset: -25,
+    },
 ];
 
 const FPS_POLL_MS = 500;
@@ -181,14 +220,10 @@ const createGearBuilder = (width: number): GearBuilder => {
             builder.vi++;
         },
         startStrip() {
-            strips.push({ first: builder.vi, count: 0 });
+            return builder.vi;
         },
-        endStrip() {
-            const strip = strips.at(-1);
-
-            if (strip) {
-                strip.count = builder.vi - strip.first;
-            }
+        endStrip(first) {
+            strips.push({ first, count: builder.vi - first });
         },
         quadNormal(p1x, p1y, p2x, p2y) {
             builder.nx = p1y - p2y;
@@ -237,7 +272,7 @@ const computeToothPoints = (radii: ToothRadii, base: number): ToothPoints => {
 
 const emitToothFaces = (builder: GearBuilder, radii: ToothRadii, base: number) => {
     const p = computeToothPoints(radii, base);
-    builder.startStrip();
+    let first = builder.startStrip();
     builder.nx = 0;
     builder.ny = 0;
     builder.nz = 1;
@@ -248,11 +283,11 @@ const emitToothFaces = (builder: GearBuilder, radii: ToothRadii, base: number) =
     builder.vert(p.p4x, p.p4y, 1);
     builder.vert(p.p5x, p.p5y, 1);
     builder.vert(p.p6x, p.p6y, 1);
-    builder.endStrip();
-    builder.startStrip();
+    builder.endStrip(first);
+    first = builder.startStrip();
     builder.quadNormal(p.p4x, p.p4y, p.p6x, p.p6y);
-    builder.endStrip();
-    builder.startStrip();
+    builder.endStrip(first);
+    first = builder.startStrip();
     builder.nx = 0;
     builder.ny = 0;
     builder.nz = -1;
@@ -263,34 +298,22 @@ const emitToothFaces = (builder: GearBuilder, radii: ToothRadii, base: number) =
     builder.vert(p.p2x, p.p2y, -1);
     builder.vert(p.p1x, p.p1y, -1);
     builder.vert(p.p0x, p.p0y, -1);
-    builder.endStrip();
-    builder.startStrip();
+    builder.endStrip(first);
+    first = builder.startStrip();
     builder.quadNormal(p.p0x, p.p0y, p.p2x, p.p2y);
-    builder.endStrip();
-    builder.startStrip();
+    builder.endStrip(first);
+    first = builder.startStrip();
     builder.quadNormal(p.p1x, p.p1y, p.p0x, p.p0y);
-    builder.endStrip();
-    builder.startStrip();
+    builder.endStrip(first);
+    first = builder.startStrip();
     builder.quadNormal(p.p3x, p.p3y, p.p1x, p.p1y);
-    builder.endStrip();
-    builder.startStrip();
+    builder.endStrip(first);
+    first = builder.startStrip();
     builder.quadNormal(p.p5x, p.p5y, p.p3x, p.p3y);
-    builder.endStrip();
+    builder.endStrip(first);
 };
 
-function createGear({
-    innerRadius,
-    outerRadius,
-    width,
-    teeth,
-    toothDepth,
-}: {
-    innerRadius: number;
-    outerRadius: number;
-    width: number;
-    teeth: number;
-    toothDepth: number;
-}): GearGeometry {
+function createGear({ innerRadius, outerRadius, width, teeth, toothDepth }: GearDefinition): GearGeometry {
     const builder = createGearBuilder(width);
 
     const radii = {
@@ -304,117 +327,14 @@ function createGear({
         emitToothFaces(builder, radii, (i * 2 * Math.PI) / teeth);
     }
 
-    return { vertices: builder.vertices, nvertices: builder.vi, strips: builder.strips };
+    return { vertices: builder.vertices, strips: builder.strips };
 }
 
-function mat4Cell(a: number[], b: number[], row: number, column: number): number {
-    let sum = 0;
+const translationMatrix = (x: number, y: number, z: number): Graphene.Matrix => {
+    const point = new Graphene.Point3D();
+    point.init(x, y, z);
 
-    for (let k = 0; k < 4; k++) {
-        sum += (b[row * 4 + k] ?? 0) * (a[k * 4 + column] ?? 0);
-    }
-
-    return sum;
-}
-
-function mat4Multiply(a: number[], b: number[]): number[] {
-    const result: number[] = [];
-
-    for (let i = 0; i < 4; i++) {
-        for (let j = 0; j < 4; j++) {
-            result.push(mat4Cell(a, b, i, j));
-        }
-    }
-
-    return result;
-}
-
-function mat4Translate(m: number[], x: number, y: number, z: number): number[] {
-    return mat4Multiply(m, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]);
-}
-
-function mat4Rotate(m: number[], { angle, x, y, z }: { angle: number; x: number; y: number; z: number }): number[] {
-    const s = Math.sin(angle);
-    const c = Math.cos(angle);
-
-    return mat4Multiply(m, [
-        x * x * (1 - c) + c,
-        y * x * (1 - c) + z * s,
-        x * z * (1 - c) - y * s,
-        0,
-        x * y * (1 - c) - z * s,
-        y * y * (1 - c) + c,
-        y * z * (1 - c) + x * s,
-        0,
-        x * z * (1 - c) + y * s,
-        y * z * (1 - c) - x * s,
-        z * z * (1 - c) + c,
-        0,
-        0,
-        0,
-        0,
-        1,
-    ]);
-}
-
-function mat4Perspective(fovy: number, aspect: number, zNear: number, zFar: number): number[] {
-    const f = 1 / Math.tan(fovy / 2);
-    const dz = zFar - zNear;
-
-    return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, -(zFar + zNear) / dz, -1, 0, 0, (-2 * zNear * zFar) / dz, 0];
-}
-
-function mat4Transpose(m: number[]): number[] {
-    const at = (i: number) => m[i] ?? 0;
-
-    return [
-        at(0),
-        at(4),
-        at(8),
-        at(12),
-        at(1),
-        at(5),
-        at(9),
-        at(13),
-        at(2),
-        at(6),
-        at(10),
-        at(14),
-        at(3),
-        at(7),
-        at(11),
-        at(15),
-    ];
-}
-
-function mat4Invert(m: number[]): number[] {
-    const t = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -(m[12] ?? 0), -(m[13] ?? 0), -(m[14] ?? 0), 1];
-    const r = [...m];
-    r[12] = 0;
-    r[13] = 0;
-    r[14] = 0;
-
-    return mat4Multiply(mat4Transpose(r), t);
-}
-
-const createGearsProgram = (): number => {
-    const vs = gl.createShader(gl.VERTEX_SHADER);
-    setShaderSource(vs, VERTEX_SHADER);
-    gl.compileShader(vs);
-    const fs = gl.createShader(gl.FRAGMENT_SHADER);
-    setShaderSource(fs, FRAGMENT_SHADER);
-    gl.compileShader(fs);
-    const program = gl.createProgram();
-    gl.attachShader(program, vs);
-    gl.attachShader(program, fs);
-    gl.linkProgram(program);
-    gl.detachShader(program, vs);
-    gl.detachShader(program, fs);
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    gl.useProgram(program);
-
-    return program;
+    return Graphene.Matrix.alloc().initTranslate(point);
 };
 
 const collectUniforms = (program: number) => ({
@@ -425,51 +345,43 @@ const collectUniforms = (program: number) => ({
 });
 
 const createGearBuffers = () => {
-    const gearVbos: number[] = [];
-    const gearGeoms: GearGeometry[] = [];
-
-    for (const params of GEAR_PARAMS) {
-        const gear = createGear({
-            innerRadius: params.inner,
-            outerRadius: params.outer,
-            width: params.width,
-            teeth: params.teeth,
-            toothDepth: params.depth,
-        });
+    return GEAR_DEFINITIONS.map((definition): GearMesh => {
+        const geometry = createGear(definition);
 
         const vbo = gl.genBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-        bufferFloatData(gl.ARRAY_BUFFER, gear.vertices, gl.STATIC_DRAW);
-        gearVbos.push(vbo);
-        gearGeoms.push(gear);
-    }
+        bufferFloatData(gl.ARRAY_BUFFER, geometry.vertices, gl.STATIC_DRAW);
 
-    return { gearVbos, gearGeoms };
+        return { ...definition, ...geometry, vbo };
+    });
 };
 
 function initGL(): GLState {
-    const program = createGearsProgram();
+    const program = createShaderProgram(VERTEX_SHADER, FRAGMENT_SHADER);
+    gl.useProgram(program);
     const uniforms = collectUniforms(program);
     gl.uniform4f(uniforms.lightSourcePosition, 5, 5, 10, 1);
     const vao = gl.genVertexArray();
     gl.bindVertexArray(vao);
     gl.enable(gl.CULL_FACE);
     gl.enable(gl.DEPTH_TEST);
-    const { gearVbos, gearGeoms } = createGearBuffers();
+    const gears = createGearBuffers();
 
-    return { program, vao, gearVbos, gearGeoms, uniforms };
+    return { program, vao, gears, uniforms };
 }
 
 function drawGear(params: DrawGearParams) {
-    const { uniforms, projection, transform, gear, vbo, x, y, angle, color } = params;
-    let modelView = mat4Translate(transform, x, y, 0);
-    modelView = mat4Rotate(modelView, { angle: (2 * Math.PI * angle) / 360, x: 0, y: 0, z: 1 });
-    const mvp = mat4Multiply(projection, modelView);
-    gl.uniformMatrix4fv(uniforms.mvp, 1, false, mvp);
-    const normalMatrix = mat4Transpose(mat4Invert(modelView));
-    gl.uniformMatrix4fv(uniforms.normalMatrix, 1, false, normalMatrix);
-    gl.uniform4f(uniforms.materialColor, color[0] ?? 0, color[1] ?? 0, color[2] ?? 0, color[3] ?? 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    const { uniforms, projection, transform, gear, angle } = params;
+    const gearAngle = gear.angleScale * angle + gear.angleOffset;
+    const modelView = rotationMatrix(gearAngle, 0, 0, 1)
+        .multiply(translationMatrix(gear.x, gear.y, 0))
+        .multiply(transform);
+    const mvp = modelView.multiply(projection);
+    gl.uniformMatrix4fv(uniforms.mvp, 1, false, mvp.toFloat());
+    const [, inverseModelView] = modelView.inverse();
+    gl.uniformMatrix4fv(uniforms.normalMatrix, 1, false, inverseModelView.transpose().toFloat());
+    gl.uniform4f(uniforms.materialColor, gear.color[0], gear.color[1], gear.color[2], gear.color[3]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gear.vbo);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 6 * 4, 0);
     gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 6 * 4, 3 * 4);
     gl.enableVertexAttribArray(0);
@@ -491,6 +403,7 @@ const AxisSlider = ({ axis, value, onChange }: { axis: string; value: number; on
                 orientation={Gtk.Orientation.VERTICAL}
                 inverted
                 drawValue={false}
+                accessibleLabel={`${axis} axis`}
                 vexpand
                 adjustment={<GtkAdjustment value={value} lower={0} upper={360} stepIncrement={1} pageIncrement={12} />}
                 onValueChanged={(scale) => {
@@ -561,11 +474,11 @@ function useFpsPolling(fpsRef: React.RefObject<number>, setFps: (fps: number) =>
 }
 
 function useGearsAnimation(fpsRef: React.RefObject<number>, setFps: (fps: number) => void) {
-    const glAreaRef = useRef<Gtk.GLArea | null>(null);
+    const [glArea, setGLArea] = useState<Gtk.GLArea | null>(null);
     const firstFrameTimeRef = useRef(0);
     const angleRef = useRef(0);
 
-    useTickCallback(glAreaRef, (_widget, frameClock) => {
+    useTickCallback(glArea, (_widget, frameClock) => {
         const frameTime = Number(frameClock.getFrameTime());
 
         if (firstFrameTimeRef.current === 0) {
@@ -575,16 +488,16 @@ function useGearsAnimation(fpsRef: React.RefObject<number>, setFps: (fps: number
         }
 
         angleRef.current = (((frameTime - firstFrameTimeRef.current) / 1_000_000) * 70) % 360;
-        glAreaRef.current?.queueRender();
+        glArea?.queueRender();
         sampleFps(frameClock, frameTime, fpsRef);
 
         return GLib.SOURCE_CONTINUE;
     });
 
-    const handleGLAreaRef = (glArea: Gtk.GLArea | null) => {
-        glAreaRef.current = glArea;
+    const handleGLAreaRef = useCallback((area: Gtk.GLArea | null) => {
+        setGLArea(area);
         firstFrameTimeRef.current = 0;
-    };
+    }, []);
 
     useFpsPolling(fpsRef, setFps);
 
@@ -592,15 +505,17 @@ function useGearsAnimation(fpsRef: React.RefObject<number>, setFps: (fps: number
 }
 
 function useGearsUnrealize(glStateRef: React.RefObject<GLState | null>) {
-    return () => {
+    return (area: Gtk.GLArea) => {
         const state = glStateRef.current;
 
         if (!state) {
             return;
         }
 
-        for (const vbo of state.gearVbos) {
-            gl.deleteBuffer(vbo);
+        area.makeCurrent();
+
+        for (const gear of state.gears) {
+            gl.deleteBuffer(gear.vbo);
         }
 
         gl.deleteVertexArray(state.vao);
@@ -637,50 +552,23 @@ const resolveGLState = (
     return glStateRef.current;
 };
 
-const drawAllGears = (state: GLState, transform: number[], projection: number[], angle: number) => {
-    const configs = [
-        { idx: 0, x: -3, y: -2, angle },
-        { idx: 1, x: 3.1, y: -2, angle: -2 * angle - 9 },
-        { idx: 2, x: -3.1, y: 4.2, angle: -2 * angle - 25 },
-    ];
-
-    for (const cfg of configs) {
-        const gear = state.gearGeoms[cfg.idx];
-        const vbo = state.gearVbos[cfg.idx];
-        const color = GEAR_COLORS[cfg.idx];
-
-        if (gear !== undefined && vbo !== undefined && color) {
-            drawGear({
-                uniforms: state.uniforms,
-                projection,
-                transform,
-                gear,
-                vbo,
-                x: cfg.x,
-                y: cfg.y,
-                angle: cfg.angle,
-                color,
-            });
-        }
+const drawAllGears = (state: GLState, transform: Graphene.Matrix, projection: Graphene.Matrix, angle: number) => {
+    for (const gear of state.gears) {
+        drawGear({ uniforms: state.uniforms, projection, transform, gear, angle });
     }
 };
 
-const computeViewTransform = (rotation: ViewRotation): number[] => {
-    let transform = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-    transform = mat4Translate(transform, 0, 0, -20);
-    transform = mat4Rotate(transform, { angle: (rotation.x * 2 * Math.PI) / 360, x: 1, y: 0, z: 0 });
-    transform = mat4Rotate(transform, { angle: (rotation.y * 2 * Math.PI) / 360, x: 0, y: 1, z: 0 });
-    transform = mat4Rotate(transform, { angle: (rotation.z * 2 * Math.PI) / 360, x: 0, y: 0, z: 1 });
-
-    return transform;
-};
+const computeViewTransform = (rotation: ViewRotation): Graphene.Matrix =>
+    rotationMatrix(rotation.z, 0, 0, 1)
+        .multiply(rotationMatrix(rotation.y, 0, 1, 0))
+        .multiply(rotationMatrix(rotation.x, 1, 0, 0))
+        .multiply(translationMatrix(0, 0, -20));
 
 const renderGearsFrame = ({ glState, area, rotation, angle }: RenderFrameParams): void => {
     const scale = area.getScaleFactor();
     const width = area.getWidth() * scale;
     const height = area.getHeight() * scale;
-    const projection = mat4Perspective(Math.PI / 3, width / height, 1, 1024);
-    gl.viewport(0, 0, width, height);
+    const projection = Graphene.Matrix.alloc().initPerspective(60, width / height, 1, 1024);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.bindVertexArray(glState.vao);
@@ -737,7 +625,7 @@ function GearsDemo() {
             marginEnd={12}
             marginTop={12}
             marginBottom={12}
-            overlays={[
+            overlay={[
                 <GtkOverlayLayoutChild key="overlay-0">
                     <GtkLabel
                         halign={Gtk.Align.START}
@@ -754,6 +642,7 @@ function GearsDemo() {
             <GtkBox orientation={Gtk.Orientation.HORIZONTAL} spacing={6}>
                 <GtkGLArea
                     name="gl-area"
+                    accessibleLabel="Animated gears"
                     ref={handleGLAreaRef}
                     allowedApis={Gdk.GLAPI.GLES}
                     hasDepthBuffer

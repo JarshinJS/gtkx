@@ -1,22 +1,33 @@
+import { type JSONRPCRequest, McpError, type Result } from "@modelcontextprotocol/sdk/types.js";
+import type { AppConnections, ConnectionEvent, ProtocolConnection, RequestParams } from "./transport.js";
 import {
     appNotFoundError,
+    CONNECTION_CLOSED_CODE,
     connectionWriteFailedError,
     invalidRequestError,
     methodNotFoundError,
     noAppConnectedError,
     type ProtocolError,
+    protocolErrorFrom,
+    REQUEST_TIMEOUT_CODE,
+    requestTimeoutError,
 } from "./protocol/errors.js";
-import { type AppInfo, RegisterParamsSchema, type Request, type Response } from "./protocol/schemas.js";
-import {
-    type AppConnections,
-    ConnectionClosedError,
-    type ConnectionEvent,
-    type ConnectionRequestEvent,
-    type ProtocolConnection,
-} from "./transport.js";
+import { type AppInfo, RECONNECT_DELAY_MS, RegisterParamsSchema } from "./protocol/schemas.js";
 
 type AppRegisteredEvent = CustomEvent<AppInfo>;
 type AppUnregisteredEvent = CustomEvent<string>;
+type PendingAppWait = { reject: (error: Error) => void };
+type ProjectMatcher = (projectRoot: string) => boolean;
+type AppMatcher = (info: AppInfo) => boolean;
+
+type AppRouterOptions = {
+    /** Returns the root of the project the server started in, or `undefined` when it started outside one. */
+    serverProjectRoot: () => string | undefined;
+    /** Whether a directory an app reports belongs to the server's project. */
+    isServerProject: ProjectMatcher;
+    /** Opens the app socket, resolving at once when it is already open. */
+    openSocket: () => Promise<void>;
+};
 
 type RegisteredApp = {
     info: AppInfo;
@@ -24,6 +35,23 @@ type RegisteredApp = {
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_APP_TIMEOUT_MS = 10_000;
+const STORYBOOK_APPLICATION_ID_SUFFIX = ".Storybook";
+
+const routerStoppedError = (): Error => new Error("GTKX MCP server stopped while waiting for an application");
+
+const appWaitTimeoutError = (timeout: number): Error =>
+    new Error(
+        `Timeout waiting for app registration after ${String(timeout)}ms. ` +
+            "Make sure your GTKX app is running with 'gtkx dev'.",
+    );
+
+const projectAppNotRunningError = (projectRoot: string): Error =>
+    new Error(
+        `The app this server serves, from the project at ${projectRoot}, is not running: start it with ` +
+            "'gtkx dev' in that directory. Without applicationId the tools use only this project's app; pass an " +
+            "applicationId from gtkx_list_apps to target another running app.",
+    );
 
 function appRegisteredEvent(info: AppInfo): AppRegisteredEvent {
     return new CustomEvent("appRegistered", { detail: info });
@@ -34,28 +62,38 @@ function appUnregisteredEvent(applicationId: string): AppUnregisteredEvent {
 }
 
 class AppRouter extends EventTarget {
-    private static defaultWaitTimeout = 10_000;
-
     private apps: Map<string, RegisteredApp> = new Map();
 
     private connectionToApp: Map<string, string> = new Map();
 
-    private requestTimeout: number;
+    private unregisteredConnections: Set<string> = new Set();
 
     private connections: AppConnections;
 
-    constructor(connections: AppConnections, options: { requestTimeout?: number } = {}) {
+    private pendingAppWaits: Set<PendingAppWait> = new Set();
+
+    private isDisposed = false;
+
+    private options: AppRouterOptions;
+
+    private listeningSince: number | undefined;
+
+    private projectAppLeftAt: number | undefined;
+
+    constructor(connections: AppConnections, options: AppRouterOptions) {
         super();
         this.connections = connections;
-        this.requestTimeout = options.requestTimeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
+        this.options = options;
+        this.connections.onRequest = (connection, request) => this.handleRequest(connection, request);
 
-        this.connections.addEventListener("request", (event) => {
-            const { connection, request } = (event as ConnectionRequestEvent).detail;
-            this.handleRequest(connection, request);
+        this.connections.addEventListener("connection", (event) => {
+            this.unregisteredConnections.add((event as ConnectionEvent).detail.id);
         });
 
         this.connections.addEventListener("disconnection", (event) => {
-            this.removeApp((event as ConnectionEvent).detail);
+            const connection = (event as ConnectionEvent).detail;
+            this.unregisteredConnections.delete(connection.id);
+            this.removeApp(connection);
         });
     }
 
@@ -73,58 +111,53 @@ class AppRouter extends EventTarget {
         throw noAppConnectedError();
     }
 
-    private handleRequest(connection: ProtocolConnection, request: Request): void {
-        if (request.method === "app.register") {
-            this.handleRegister(connection, request);
-        } else if (request.method === "app.unregister") {
-            this.handleUnregister(connection, request);
-        } else {
-            this.sendError(connection, request, methodNotFoundError(request.method));
+    private handleRequest(connection: ProtocolConnection, request: JSONRPCRequest): Promise<Result> {
+        if (this.isDisposed) {
+            return Promise.reject(routerStoppedError());
         }
+
+        if (request.method === "app.register") {
+            return Promise.resolve(this.handleRegister(connection, request));
+        }
+
+        if (request.method === "app.unregister") {
+            this.removeApp(connection);
+
+            return Promise.resolve({ success: true });
+        }
+
+        return Promise.reject(methodNotFoundError(request.method));
     }
 
-    private handleRegister(connection: ProtocolConnection, request: Request): void {
+    private handleRegister(connection: ProtocolConnection, request: JSONRPCRequest): Result {
         const parseResult = RegisterParamsSchema.safeParse(request.params);
 
         if (!parseResult.success) {
-            this.sendError(connection, request, invalidRequestError(parseResult.error.message));
-
-            return;
+            throw invalidRequestError(parseResult.error.message);
         }
 
         const params = parseResult.data;
-
-        const appInfo: AppInfo = {
-            applicationId: params.applicationId,
-            pid: params.pid,
-            ...(params.projectRoot !== undefined && { projectRoot: params.projectRoot }),
-        };
-
-        this.apps.set(params.applicationId, { info: appInfo, connection });
-        this.connectionToApp.set(connection.id, params.applicationId);
-        this.acknowledge(connection, request);
-        this.dispatchEvent(appRegisteredEvent(appInfo));
-    }
-
-    private handleUnregister(connection: ProtocolConnection, request: Request): void {
         this.removeApp(connection);
-        this.acknowledge(connection, request);
+        this.unregisteredConnections.delete(connection.id);
+        this.apps.set(params.applicationId, { info: params, connection });
+        this.connectionToApp.set(connection.id, params.applicationId);
+        this.dispatchEvent(appRegisteredEvent(params));
+
+        return { success: true };
     }
 
-    private acknowledge(connection: ProtocolConnection, request: Request): void {
-        const response: Response = {
-            id: request.id,
-            result: { success: true },
-        };
+    private toAppError(app: RegisteredApp, error: McpError): ProtocolError {
+        if (error.code === CONNECTION_CLOSED_CODE) {
+            this.removeApp(app.connection);
 
-        this.connections.send(connection.id, response);
-    }
+            return connectionWriteFailedError(app.info.applicationId);
+        }
 
-    private sendError(connection: ProtocolConnection, request: Request, error: ProtocolError): void {
-        this.connections.send(connection.id, {
-            id: request.id,
-            error: error.toErrorObject(),
-        });
+        if (error.code === REQUEST_TIMEOUT_CODE) {
+            return requestTimeoutError(DEFAULT_REQUEST_TIMEOUT_MS);
+        }
+
+        return protocolErrorFrom(error);
     }
 
     private removeApp(connection: ProtocolConnection): void {
@@ -135,70 +168,270 @@ class AppRouter extends EventTarget {
             return;
         }
 
-        if (this.apps.get(applicationId)?.connection !== connection) {
+        const app = this.apps.get(applicationId);
+
+        if (app?.connection !== connection) {
             return;
         }
 
         this.apps.delete(applicationId);
+
+        if (this.isProjectApp(app.info)) {
+            this.projectAppLeftAt = Date.now();
+        }
+
         this.dispatchEvent(appUnregisteredEvent(applicationId));
     }
 
+    private isFromServerProject(info: AppInfo): boolean {
+        return info.projectRoot !== undefined && this.options.isServerProject(info.projectRoot);
+    }
+
+    private isDefaultCandidate(info: AppInfo): boolean {
+        return this.options.serverProjectRoot() === undefined || this.isFromServerProject(info);
+    }
+
+    private defaultAppTimeoutError(timeout: number): Error {
+        const projectRoot = this.options.serverProjectRoot();
+
+        return projectRoot === undefined ? appWaitTimeoutError(timeout) : projectAppNotRunningError(projectRoot);
+    }
+
+    private isProjectApp(info: AppInfo): boolean {
+        return this.isFromServerProject(info) && !info.applicationId.endsWith(STORYBOOK_APPLICATION_ID_SUFFIX);
+    }
+
+    private startupReconnectWait(): number {
+        const now = Date.now();
+
+        if (this.listeningSince === undefined || now - this.listeningSince >= RECONNECT_DELAY_MS) {
+            return 0;
+        }
+
+        return this.listeningSince + 2 * RECONNECT_DELAY_MS - now;
+    }
+
+    private hasSettledStartup(): boolean {
+        return (
+            this.unregisteredConnections.size === 0 && this.apps.values().some(({ info }) => this.isProjectApp(info))
+        );
+    }
+
+    private projectAppWait(timeout: number): number {
+        const now = Date.now();
+        const waits = [this.startupReconnectWait()];
+
+        if (this.projectAppLeftAt !== undefined && now - this.projectAppLeftAt < timeout) {
+            waits.push(timeout);
+        }
+
+        return Math.min(timeout, Math.max(...waits));
+    }
+
+    private async waitForDefaultApp(timeout: number): Promise<AppInfo> {
+        const startedAt = Date.now();
+        const projectApp = this.apps.values().find(({ info }) => this.isProjectApp(info));
+
+        if (projectApp !== undefined) {
+            return projectApp.info;
+        }
+
+        const projectWait = this.projectAppWait(timeout);
+
+        if (projectWait > 0) {
+            const info = await this.waitForRegistration((candidate) => this.isProjectApp(candidate), projectWait);
+
+            if (info !== undefined) {
+                return info;
+            }
+        }
+
+        const app = this.getDefaultApp();
+
+        if (app !== undefined) {
+            return app.info;
+        }
+
+        const remaining = Math.max(0, timeout - (Date.now() - startedAt));
+        const info = await this.waitForRegistration((candidate) => this.isDefaultCandidate(candidate), remaining);
+
+        if (info === undefined) {
+            throw this.defaultAppTimeoutError(timeout);
+        }
+
+        return info;
+    }
+
+    private async requireRegistration(matches: AppMatcher, timeout: number): Promise<AppInfo> {
+        const info = await this.waitForRegistration(matches, timeout);
+
+        if (info === undefined) {
+            throw appWaitTimeoutError(timeout);
+        }
+
+        return info;
+    }
+
+    private async waitForRegistration(matches: AppMatcher, timeout: number): Promise<AppInfo | undefined> {
+        const controller = new AbortController();
+        const { promise, reject, resolve } = Promise.withResolvers<AppInfo | undefined>();
+        const rejectWait = (error: Error): void => {
+            controller.abort();
+            reject(error);
+        };
+        const pendingWait: PendingAppWait = { reject: rejectWait };
+        const timeoutId = setTimeout(() => {
+            resolve(undefined);
+        }, timeout);
+
+        this.addEventListener(
+            "appRegistered",
+            (event) => {
+                const info = (event as AppRegisteredEvent).detail;
+
+                if (matches(info)) {
+                    resolve(info);
+                }
+            },
+            { signal: controller.signal },
+        );
+        this.pendingAppWaits.add(pendingWait);
+
+        try {
+            return await promise;
+        } finally {
+            clearTimeout(timeoutId);
+            controller.abort();
+            this.pendingAppWaits.delete(pendingWait);
+        }
+    }
+
     getApps(): AppInfo[] {
-        return this.apps.values().map((app) => app.info).toArray();
+        return this.apps
+            .values()
+            .map((app) => app.info)
+            .toArray();
     }
 
-    hasConnectedApps(): boolean {
-        return this.apps.size > 0;
-    }
-
+    /**
+     * The app a request without an application ID goes to: for a server started inside a project, the project's
+     * app or else its Storybook explorer, and never another project's app; for a server started outside a
+     * project, the first connected app.
+     */
     getDefaultApp(): RegisteredApp | undefined {
-        const first = this.apps.values().next();
+        const apps = [...this.apps.values()];
 
-        return first.done ? undefined : first.value;
+        if (this.options.serverProjectRoot() === undefined) {
+            return apps[0];
+        }
+
+        const fromServerProject = apps.filter(({ info }) => this.isFromServerProject(info));
+
+        return fromServerProject.find(({ info }) => this.isProjectApp(info)) ?? fromServerProject[0];
     }
 
     getProjectRoot(): string | undefined {
         return this.getDefaultApp()?.info.projectRoot;
     }
 
-    waitForApp(timeout: number = AppRouter.defaultWaitTimeout): Promise<AppInfo> {
-        const defaultApp = this.getDefaultApp();
-
-        if (defaultApp) {
-            return Promise.resolve(defaultApp.info);
+    /**
+     * Opens the app socket unless it is open, and records when it started accepting connections, which starts the
+     * apps' reconnect window. Rejects while another GTKX MCP server owns the socket; a later call claims it once
+     * that server has stopped.
+     */
+    async listen(): Promise<void> {
+        if (this.isDisposed) {
+            throw routerStoppedError();
         }
 
-        return new Promise((resolve, reject) => {
-            const timeoutId = setTimeout(() => {
-                this.removeEventListener("appRegistered", onRegister);
-
-                reject(
-                    new Error(
-                        `Timeout waiting for app registration after ${String(timeout)}ms. ` +
-                        "Make sure your GTKX app is running with 'gtkx dev'.",
-                    ),
-                );
-            }, timeout);
-
-            const onRegister = (event: Event): void => {
-                clearTimeout(timeoutId);
-                this.removeEventListener("appRegistered", onRegister);
-                resolve((event as AppRegisteredEvent).detail);
-            };
-
-            this.addEventListener("appRegistered", onRegister);
-        });
+        await this.options.openSocket();
+        this.listeningSince ??= Date.now();
     }
 
-    async sendToApp<T>(applicationId: string | undefined, method: string, params?: unknown): Promise<T> {
+    dispose(): void {
+        if (this.isDisposed) {
+            return;
+        }
+
+        this.isDisposed = true;
+        const error = routerStoppedError();
+
+        for (const pendingWait of this.pendingAppWaits) {
+            pendingWait.reject(error);
+        }
+    }
+
+    /**
+     * Opens the app socket like `listen`, then resolves once the apps that were running when the socket started
+     * listening have had their first client reconnect interval to register. In that interval it waits for the
+     * interval to end, then, until two reconnect intervals after the socket started, for every connection accepted
+     * by then to register and for the project's app; after the interval it resolves at once.
+     */
+    async waitForStartupReconnect(): Promise<void> {
+        await this.listen();
+        const wait = this.startupReconnectWait();
+
+        if (this.isDisposed || wait === 0) {
+            return;
+        }
+
+        const deadline = Date.now() + wait;
+        await this.waitForRegistration(() => false, wait - RECONNECT_DELAY_MS);
+
+        if (!this.hasSettledStartup()) {
+            await this.waitForRegistration(() => this.hasSettledStartup(), Math.max(0, deadline - Date.now()));
+        }
+    }
+
+    /**
+     * Opens the app socket like `listen` and resolves with the first app registered, waiting up to `timeout` when
+     * none is.
+     */
+    async waitForAnyApp(timeout: number = DEFAULT_APP_TIMEOUT_MS): Promise<AppInfo> {
+        await this.listen();
+        const app = this.apps.values().next();
+
+        return app.done === true ? this.requireRegistration(() => true, timeout) : app.value.info;
+    }
+
+    /**
+     * Opens the app socket like `listen` and resolves with the app a request is routed to, waiting up to `timeout`
+     * for it to register. Without an application ID this is the app `getDefaultApp` picks, and a server started
+     * inside a project rejects when none from its project registers in time. While the project's app is expected
+     * back the wait holds out for it instead of settling for its Storybook explorer: for `timeout` after it
+     * disconnects, and, for a request in the first client reconnect interval after the socket starts listening,
+     * until two reconnect intervals after it started.
+     */
+    async waitForApp(applicationId?: string, timeout: number = DEFAULT_APP_TIMEOUT_MS): Promise<AppInfo> {
+        await this.listen();
+
+        if (applicationId === undefined) {
+            return this.waitForDefaultApp(timeout);
+        }
+
+        const app = this.apps.get(applicationId);
+
+        if (app) {
+            return app.info;
+        }
+
+        return this.requireRegistration((info) => info.applicationId === applicationId, timeout);
+    }
+
+    async sendToApp<T>(
+        applicationId: string | undefined,
+        method: string,
+        params?: RequestParams,
+        waitTimeout?: number,
+    ): Promise<T> {
+        await this.waitForApp(applicationId, waitTimeout);
         const app = this.resolveTargetApp(applicationId);
 
         try {
-            return await app.connection.send<T>(method, params, this.requestTimeout);
+            return await app.connection.send<T>(method, params, DEFAULT_REQUEST_TIMEOUT_MS);
         } catch (error) {
-            if (error instanceof ConnectionClosedError) {
-                this.removeApp(app.connection);
-                throw connectionWriteFailedError(app.info.applicationId);
+            if (error instanceof McpError) {
+                throw this.toAppError(app, error);
             }
 
             throw error;

@@ -3,17 +3,15 @@ import {
     resolveLibraries as expandLibraries,
     type GeneratedLibraries,
     readGeneratedLibraries,
-    resolveGirPath,
     resolveStore,
 } from "@gtkx/codegen";
+import { resolveBoundLibraries } from "@gtkx/codegen/internal";
 
 type ResolvedLibraries = {
     libraries: string[];
+    sharedLibraries: Record<string, string[]>;
     minimumLibraryVersions: Record<string, string>;
 };
-
-const DEFAULT_LIBRARY = "Gtk-4.0";
-const DEFAULT_LIBRARY_PREFIX = "Gtk-";
 
 const generatedLibraries = (root: string): GeneratedLibraries | null => {
     try {
@@ -23,33 +21,16 @@ const generatedLibraries = (root: string): GeneratedLibraries | null => {
     }
 };
 
-const discoveredLibraries = (config: Config): string[] | null => {
-    try {
-        return expandLibraries(config.libraries, resolveGirPath(config.girPath));
-    } catch {
-        return null;
-    }
-};
-
-const configLibraries = (config: Config): string[] => {
-    const libraries = config.libraries;
-
-    if (!Array.isArray(libraries)) {
-        return discoveredLibraries(config) ?? [DEFAULT_LIBRARY];
-    }
-
-    return libraries.some((library) => library.startsWith(DEFAULT_LIBRARY_PREFIX))
-        ? [...libraries]
-        : [DEFAULT_LIBRARY, ...libraries];
-};
-
 const resolveLibraries = (root: string, config: Config): ResolvedLibraries => {
     const generated = generatedLibraries(root);
-    const libraries = generated?.libraries ?? configLibraries(config);
+    const libraries = resolveBoundLibraries(
+        (config.codegen === false ? generated?.libraries : undefined) ?? expandLibraries(config.libraries),
+    );
     const deploy = config.deploy ?? {};
 
     return {
         libraries,
+        sharedLibraries: generated?.sharedLibraries ?? {},
         minimumLibraryVersions: deploy.minimumLibraryVersions ?? {},
     };
 };

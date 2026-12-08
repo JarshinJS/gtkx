@@ -1,24 +1,57 @@
 import * as GObject from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
-import { getOrInsert, indexBeforeOrEnd } from "@gtkx/utils";
-import type { DetachInfo, ElementBehavior, PlaceInfo } from "./registry.js";
-import { applyAdoptedProps, markFlush } from "./apply-props.js";
-import { typeInfoFor } from "./metadata.js";
+import { getClassType, getInstanceType, typeFromName, typeIsA } from "@gtkx/runtime";
+import { getObjectProperty } from "@gtkx/runtime/internal";
+import { createLogger, drain, type Logger } from "@gtkx/utils";
+import type { DetachInfo, ElementBehavior, PlaceInfo, Props } from "./registry.js";
+import {
+    applyAdoptedProps,
+    discardAccessible,
+    placeDependingProps,
+    propChangeError,
+    writeNamedChild,
+} from "./apply-props.js";
+import {
+    attachesOnCommit,
+    claimingSlot,
+    holdsOneChild,
+    slotAccepting,
+    slotAcceptsType,
+    slotChildTypeNames,
+} from "./behaviors.js";
+import { keepingFocus } from "./focus.js";
+import { isKnownProp, typeInfoFor } from "./metadata.js";
 import {
     DEFAULT_SLOT,
+    createElementNode,
     ELEMENT_KIND,
     type ElementNode,
-    getOrCreateContext,
+    isUncommitted,
     LAZY_KIND,
+    type LazyNode,
     lazyTarget,
     leafElement,
+    markCommitted,
     type PlaceableNode,
     type PlacedChild,
 } from "./node.js";
-import { applyMutation, applyWrite } from "./signals.js";
+import { applyPlacement, applyWrite, disconnectAllHandlers } from "./signals.js";
 import { markTextDirty } from "./text.js";
 
 type AttachContext = { parent: ElementNode; entry: PlacedChild; index: number; sibling: GObject.Object | null };
+
+const pendingAdoptions: Set<LazyNode> = new Set();
+const pendingParentOwned: WeakMap<LazyNode, PlacedChild> = new WeakMap();
+const mountedParentOwned: WeakSet<LazyNode> = new WeakSet();
+const committedParentOwned: Set<LazyNode> = new Set();
+const constructedSlots: WeakMap<ElementNode, Props> = new WeakMap();
+const uncommittedLazyProps: WeakMap<LazyNode, PlacedChild> = new WeakMap();
+const uncommittedAttaches: WeakMap<ElementNode, Map<PlacedChild, ElementBehavior>> = new WeakMap();
+const pendingSlotChecks: Set<ElementNode> = new Set();
+const pendingReattaches: Map<ElementNode, Set<string>> = new Map();
+const placedEntries: WeakMap<PlaceableNode, PlacedChild> = new WeakMap();
+const log: Logger = createLogger("react");
+let attachCount = 0;
 
 const createEntry = (slot: string, node: PlaceableNode): PlacedChild | null => {
     const leaf = leafElement(node);
@@ -34,20 +67,32 @@ const createEntry = (slot: string, node: PlaceableNode): PlacedChild | null => {
         adopted: null,
         slot,
         behavior: null,
+        attachOrder: 0,
     };
 };
 
 const siblingAt = (entries: PlacedChild[], index: number): GObject.Object | null =>
     index > 0 ? (entries[index - 1]?.object ?? null) : null;
 
-const placeInfo = (entry: PlacedChild, index: number, sibling: GObject.Object | null, context: unknown): PlaceInfo => ({
-    slot: entry.slot,
-    index,
-    sibling,
-    adopted: entry.adopted,
-    props: entry.node.props,
-    context,
-});
+const placeInfo = (
+    parent: ElementNode,
+    entry: PlacedChild,
+    index: number,
+    sibling: GObject.Object | null,
+): PlaceInfo => {
+    const entries = parent.placements.get(entry.slot) ?? [];
+
+    return {
+        slot: entry.slot,
+        index,
+        sibling,
+        adopted: entry.adopted,
+        props: entry.node.props,
+        get children() {
+            return entries.map((child) => child.object);
+        },
+    };
+};
 
 const adoptedFrom = (parent: ElementNode, entry: PlacedChild, behavior: ElementBehavior, claim: unknown): void => {
     if (behavior.resolve !== undefined) {
@@ -64,8 +109,132 @@ const applyLazyProps = (entry: PlacedChild): void => {
         return;
     }
 
+    if (isUncommitted(entry.node)) {
+        uncommittedLazyProps.set(entry.node, entry);
+
+        return;
+    }
+
+    replaceAdopted(entry.node, entry.adopted);
     applyAdoptedProps(lazyTarget(entry.node, entry.adopted), {}, entry.node.props);
-    entry.node.adopted = entry.adopted;
+    notifyAdoption(entry.node);
+};
+
+const replaceAdopted = (node: LazyNode, object: GObject.Object | null): void => {
+    if (node.adopted === object) {
+        return;
+    }
+
+    if (node.adopted !== null) {
+        disconnectAllHandlers(lazyTarget(node, node.adopted));
+    }
+
+    if (node.propertyHost !== null) {
+        teardownPlacements(node.propertyHost, false);
+        discardAccessible(node.propertyHost);
+    }
+
+    node.adopted = object;
+    node.propertyHost = object === null ? null : createElementNode(node.typeName, object, node.dispatch, null);
+
+    if (node.propertyHost !== null) {
+        for (const prop of node.propChildren) {
+            for (const child of prop.children) {
+                placeChild(node.propertyHost, prop.slot, child, null);
+            }
+        }
+    }
+};
+
+const notifyAdoption = (node: LazyNode): void => {
+    if (node.adoptionListeners.size > 0) {
+        pendingAdoptions.add(node);
+    }
+};
+
+const flushAdoptions = (): void => {
+    drain(pendingAdoptions, (node) => {
+        for (const notify of node.adoptionListeners) {
+            notify();
+        }
+    });
+};
+
+const isShownWidget = (entry: PlacedChild): boolean => entry.object instanceof Gtk.Widget && entry.object.getVisible();
+
+const singleChildGroups = (entries: readonly PlacedChild[]): PlacedChild[][] => {
+    const groups: Map<ElementBehavior | null, PlacedChild[]> = new Map();
+
+    for (const entry of entries) {
+        if (entry.behavior === null || holdsOneChild(entry.behavior)) {
+            groups.getOrInsertComputed(entry.behavior, () => []).push(entry);
+        }
+    }
+
+    return [...groups.values()];
+};
+
+const WRAP_ADVICE = "Wrap them in a container such as <GtkBox>";
+
+const hiddenChildAdvice = (parent: ElementNode, slot: string, group: readonly PlacedChild[]): string => {
+    const behavior = group[0]?.behavior ?? null;
+    const wraps = behavior === null || slotAcceptsType(behavior, getClassType(Gtk.Box));
+    const props = [
+        ...new Set(
+            group.flatMap((entry) =>
+                slotsAccepting(parent, entry.object)
+                    .filter((name) => name !== slot && name !== DEFAULT_SLOT)
+                    .map((name) => `${name}={<${entry.typeName} />}`),
+            ),
+        ),
+    ];
+    const passAdvice =
+        props.length === 0 ? "the props that show them." : `the props that show them: ${props.join(" or ")}.`;
+
+    return wraps ? `${WRAP_ADVICE}, or pass the others through ${passAdvice}` : `Pass the others through ${passAdvice}`;
+};
+
+const warnHiddenChildren = (parent: ElementNode, slot: string, entries: readonly PlacedChild[]): void => {
+    for (const group of singleChildGroups(entries)) {
+        const shown = group.filter(isShownWidget);
+        const last = shown.at(-1);
+
+        if (shown.length > 1 && last !== undefined) {
+            const place = slot === DEFAULT_SLOT ? "as its child" : `in ${slot}`;
+            log.warn(
+                `<${parent.typeName}> shows one widget ${place} but was given ${String(shown.length)} visible ones; ` +
+                    `only the last, <${last.typeName}>, is shown. ${hiddenChildAdvice(parent, slot, shown.slice(0, -1))}`,
+            );
+        }
+    }
+};
+
+/**
+ * Applies the props and handlers of `node`, a lazy node React commits for the first time, to the object its parent
+ * created for it, and places the children of its routed props on that object, so a render React abandons leaves the
+ * object alone.
+ */
+const commitLazy = (node: LazyNode): void => {
+    markCommitted(node);
+    const entry = uncommittedLazyProps.get(node);
+
+    if (entry !== undefined) {
+        uncommittedLazyProps.delete(node);
+        applyLazyProps(entry);
+    }
+};
+
+/** Checks in development, at the end of the commit, the slots of `node`, which React commits for the first time. */
+const queueSlotCheck = (node: ElementNode): void => {
+    pendingSlotChecks.add(node);
+};
+
+const flushSlotChecks = (): void => {
+    drain(pendingSlotChecks, (parent) => {
+        for (const [slot, entries] of parent.placements) {
+            warnHiddenChildren(parent, slot, entries);
+        }
+    });
 };
 
 const wireBufferView = (node: PlaceableNode, parent: ElementNode): void => {
@@ -74,18 +243,52 @@ const wireBufferView = (node: PlaceableNode, parent: ElementNode): void => {
     }
 
     node.bufferView = parent.object;
-    markTextDirty(node);
+
+    if (node.content.length > 0) {
+        markTextDirty(node);
+    }
+};
+
+const wireBufferEditable = (node: PlaceableNode, parent: ElementNode): void => {
+    if (node.kind === ELEMENT_KIND && node.object instanceof Gtk.EntryBuffer && parent.object instanceof Gtk.Editable) {
+        node.bufferEditable = parent.object;
+    }
 };
 
 const writeSlot = (parent: ElementNode, entry: PlacedChild, value: GObject.Object | null): void => {
-    applyWrite(entry.slot, () => {
-        Reflect.set(parent.object, entry.slot, value);
+    placeDependingProps(parent, () => {
+        applyWrite(entry.slot, () => {
+            Reflect.set(parent.object, entry.slot, value);
+        });
     });
 };
 
+/**
+ * Records the objects of routed prop children that `parent` received at construction, keyed by
+ * prop, so placing those children into their construct-only slots afterwards writes nothing.
+ */
+const recordConstructedSlots = (parent: ElementNode, objects: Props): void => {
+    if (Object.keys(objects).length > 0) {
+        constructedSlots.set(parent, objects);
+    }
+};
+
+const isConstructOnlySlot = (parent: ElementNode, slot: string): boolean =>
+    typeInfoFor(parent.typeName).constructOnly.has(slot);
+
+const assertConstructedWith = (parent: ElementNode, entry: PlacedChild): void => {
+    if (constructedSlots.get(parent)?.[entry.slot] !== entry.object) {
+        throw propChangeError(parent.typeName, entry.slot);
+    }
+};
+
 const setObjectSlot = (parent: ElementNode, entry: PlacedChild): void => {
-    writeSlot(parent, entry, entry.object);
-    wireBufferView(entry.node, parent);
+    if (isConstructOnlySlot(parent, entry.slot)) {
+        assertConstructedWith(parent, entry);
+    } else {
+        writeSlot(parent, entry, entry.object);
+    }
+
     entry.behavior = null;
 };
 
@@ -96,8 +299,7 @@ const didAttach = (ctx: AttachContext, behavior: ElementBehavior): boolean => {
         return false;
     }
 
-    const context = getOrCreateContext(ctx.parent, behavior);
-    const claim = attach(ctx.parent.object, ctx.entry.object, placeInfo(ctx.entry, ctx.index, ctx.sibling, context));
+    const claim = attach(ctx.parent.object, ctx.entry.object, placeInfo(ctx.parent, ctx.entry, ctx.index, ctx.sibling));
 
     if (claim === undefined) {
         return false;
@@ -110,74 +312,229 @@ const didAttach = (ctx: AttachContext, behavior: ElementBehavior): boolean => {
     return true;
 };
 
-const unclaimedChildError = (parentTypeName: string, childTypeName: string): Error =>
-    new Error(
-        `<${childTypeName}> cannot be a child of <${parentTypeName}>. Pass it to the ` +
-        `<${parentTypeName}> prop that takes it, if there is one, portal it to rootElement with createPortal ` +
-        `if it does not belong inside <${parentTypeName}>, or register an attach behavior for ` +
-        `<${parentTypeName}> with defineElements from "@gtkx/react/config" if it belongs among its children.`,
+const slotsAccepting = (parent: ElementNode, child: GObject.Object): string[] => [
+    ...new Set(
+        typeInfoFor(parent.typeName).behaviors.flatMap(
+            (behavior) => slotAccepting(behavior, parent.object, child) ?? [],
+        ),
+    ),
+];
+
+const refusedSlotReason = (parent: ElementNode, slot: string): string => {
+    const accepted = slotChildTypeNames(typeInfoFor(parent.typeName).behaviors, slot);
+
+    if (accepted.length > 0) {
+        return `<${parent.typeName}> takes only ${accepted.join(" or ")} elements as ${slot}.`;
+    }
+
+    return typeof Reflect.get(parent.object, slot) === "function"
+        ? `it is a method of <${parent.typeName}>, not a prop.`
+        : `<${parent.typeName}> has no prop ${slot}.`;
+};
+
+const unclaimedChildError = (parent: ElementNode, entry: PlacedChild): Error => {
+    const parentTag = `<${parent.typeName}>`;
+    const childTag = `<${entry.typeName}>`;
+    const slots = slotsAccepting(parent, entry.object).filter((name) => name !== entry.slot);
+    const props = slots.filter((name) => name !== DEFAULT_SLOT).map((name) => `${name}={<${entry.typeName} />}`);
+    const asChild = slots.includes(DEFAULT_SLOT) ? `as a child of ${parentTag}` : null;
+    const placement =
+        entry.slot === DEFAULT_SLOT
+            ? `${childTag} cannot be a child of ${parentTag}.`
+            : `${childTag} cannot be passed as ${entry.slot}: ${refusedSlotReason(parent, entry.slot)}`;
+
+    if (props.length > 0) {
+        const target = asChild === null ? "as a prop" : `${asChild} or as a prop`;
+
+        return new Error(`${placement} Pass it ${target} instead: ${props.join(" or ")}.`);
+    }
+
+    if (asChild !== null) {
+        return new Error(`${placement} Pass it ${asChild} instead.`);
+    }
+
+    const use = entry.object instanceof Gtk.Widget ? "shows" : "takes";
+
+    return new Error(
+        `${placement} Pass it to the ` +
+            `${parentTag} prop that ${use} it, if there is one, portal it to rootElement with createPortal ` +
+            `if it does not belong inside ${parentTag}, or register an attach behavior for ` +
+            `${parentTag} with defineElements from "@gtkx/react/config" if it belongs among its children.`,
     );
+};
 
 const runAttach = (parent: ElementNode, entry: PlacedChild, index: number, sibling: GObject.Object | null): void => {
     const ctx: AttachContext = { parent, entry, index, sibling };
+    const behaviors = typeInfoFor(parent.typeName).behaviors;
 
-    for (const behavior of typeInfoFor(parent.typeName).behaviors) {
-        if (didAttach(ctx, behavior)) {
+    for (const behavior of behaviors) {
+        const claiming =
+            slotAccepting(behavior, parent.object, entry.object) === entry.slot
+                ? claimingSlot(behaviors, entry.slot, parent.object, entry.object)
+                : undefined;
+
+        if (claiming !== undefined && attachesOnCommit(claiming) && isUncommitted(parent)) {
+            entry.behavior = claiming;
+            uncommittedAttaches.getOrInsertComputed(parent, () => new Map()).set(entry, claiming);
+
+            return;
+        }
+
+        if (didAttach(ctx, claiming ?? behavior)) {
             return;
         }
     }
 
-    if (entry.slot === DEFAULT_SLOT) {
-        throw unclaimedChildError(parent.typeName, entry.typeName);
+    if (entry.slot === DEFAULT_SLOT || !isKnownProp(typeInfoFor(parent.typeName), parent.object, entry.slot)) {
+        throw unclaimedChildError(parent, entry);
     }
 
     setObjectSlot(parent, entry);
 };
 
 const attachEntry = (parent: ElementNode, entry: PlacedChild, index: number, sibling: GObject.Object | null): void => {
-    applyMutation(() => {
+    attachCount += 1;
+    entry.attachOrder = attachCount;
+    applyPlacement(parent, () => {
         runAttach(parent, entry, index, sibling);
     });
+    writeNamedChild(parent, entry);
+    wireBufferView(entry.node, parent);
+    wireBufferEditable(entry.node, parent);
 };
 
-const detachInfo = (entry: PlacedChild, context: unknown): DetachInfo => ({
+/**
+ * Attaches the children placed in `parent` while React rendered it whose behavior attaches on commit, now that React
+ * commits `parent` for the first time.
+ */
+const commitAttaches = (parent: ElementNode): void => {
+    const pending = uncommittedAttaches.get(parent);
+    uncommittedAttaches.delete(parent);
+
+    for (const [entry, behavior] of pending ?? []) {
+        const entries = parent.placements.get(entry.slot) ?? [];
+        const index = entries.indexOf(entry);
+
+        applyPlacement(parent, () => didAttach({ parent, entry, index, sibling: siblingAt(entries, index) }, behavior));
+    }
+};
+
+const detachInfo = (
+    entry: PlacedChild,
+    index: number,
+    remaining: () => readonly PlacedChild[],
+    isParentRemoved: boolean,
+): DetachInfo => ({
+    index,
     slot: entry.slot,
     adopted: entry.adopted,
     props: entry.node.props,
-    context,
+    get remaining() {
+        return remaining()
+            .filter((other) => other.behavior === entry.behavior)
+            .map((other) => other.object);
+    },
+    isParentRemoved,
 });
 
-const runDetach = (parent: ElementNode, entry: PlacedChild): void => {
+const runDetach = (parent: ElementNode, entry: PlacedChild, info: DetachInfo): void => {
     const behavior = entry.behavior;
 
+    if ((entry.node.kind === LAZY_KIND && entry.node.isParentOwned) || uncommittedAttaches.get(parent)?.delete(entry)) {
+        return;
+    }
+
     if (behavior === null) {
-        writeSlot(parent, entry, null);
+        if (info.isParentRemoved) {
+            return;
+        }
+
+        if (isConstructOnlySlot(parent, entry.slot)) {
+            throw propChangeError(parent.typeName, entry.slot);
+        }
+
+        writeSlot(parent, entry, info.remaining.at(-1) ?? null);
 
         return;
     }
 
-    behavior.detach?.(parent.object, entry.object, detachInfo(entry, getOrCreateContext(parent, behavior)));
+    behavior.detach?.(parent.object, entry.object, info);
 };
 
-const detachEntry = (parent: ElementNode, entry: PlacedChild): void => {
-    applyMutation(() => {
-        runDetach(parent, entry);
+const detachEntry = (
+    parent: ElementNode,
+    entry: PlacedChild,
+    index: number,
+    remaining: () => readonly PlacedChild[],
+    isParentRemoved: boolean,
+): void => {
+    const info = detachInfo(entry, index, remaining, isParentRemoved);
+
+    applyPlacement(parent, () => {
+        runDetach(parent, entry, info);
+    });
+
+    if (entry.node.kind === LAZY_KIND) {
+        replaceAdopted(entry.node, null);
+        notifyAdoption(entry.node);
+    }
+};
+
+const placedWidgets = (entry: PlacedChild): Gtk.Widget[] =>
+    [entry.adopted, entry.object].filter((object) => object instanceof Gtk.Widget);
+
+const rebuildFrom = (parent: ElementNode, entries: PlacedChild[], start: number): void => {
+    const rebuilt = entries.slice(start);
+
+    keepingFocus(rebuilt.flatMap(placedWidgets), () => {
+        for (const [offset, entry] of rebuilt.entries()) {
+            detachEntry(parent, entry, start, () => [...entries.slice(0, start), ...rebuilt.slice(offset + 1)], false);
+        }
+
+        for (const [offset, entry] of rebuilt.entries()) {
+            entry.behavior = null;
+            attachEntry(parent, entry, start + offset, siblingAt(entries, start + offset));
+        }
     });
 };
 
-const rebuild = (parent: ElementNode, entries: PlacedChild[]): void => {
-    for (const entry of entries) {
-        detachEntry(parent, entry);
-    }
+const isAttachedBeforePrevious = (entry: PlacedChild, index: number, entries: readonly PlacedChild[]): boolean =>
+    entry.attachOrder < (entries[index - 1]?.attachOrder ?? 0);
 
-    for (const [index, entry] of entries.entries()) {
-        entry.behavior = null;
-        attachEntry(parent, entry, index, siblingAt(entries, index));
+/**
+ * Detaches and re-attaches in order, once per commit, the children of each slot that cannot reorder in place from the
+ * first child the commit left out of order, so the container holds them in React's order.
+ */
+const flushReattaches = (): void => {
+    for (const [parent, slots] of pendingReattaches) {
+        pendingReattaches.delete(parent);
+
+        for (const slot of slots) {
+            const entries = parent.placements.get(slot) ?? [];
+            const start = entries.findIndex(isAttachedBeforePrevious);
+
+            if (start !== -1) {
+                rebuildFrom(parent, entries, start);
+            }
+        }
     }
 };
 
-const getPosition = (entries: PlacedChild[], before: PlaceableNode | null): number =>
-    indexBeforeOrEnd(entries, before, (entry, target) => entry.node === target);
+const queueReattach = (parent: ElementNode, slot: string): void => {
+    pendingReattaches.getOrInsertComputed(parent, () => new Set()).add(slot);
+};
+
+const indexOfNode = (entries: readonly PlacedChild[], node: PlaceableNode): number => {
+    const entry = placedEntries.get(node);
+
+    return entry === undefined ? -1 : entries.indexOf(entry);
+};
+
+const getPosition = (entries: PlacedChild[], before: PlaceableNode | null): number => {
+    const index = before === null ? -1 : indexOfNode(entries, before);
+
+    return index === -1 ? entries.length : index;
+};
 
 const placeNew = (parent: ElementNode, entry: PlacedChild, entries: PlacedChild[], index: number): void => {
     attachEntry(parent, entry, index, siblingAt(entries, index));
@@ -185,7 +542,7 @@ const placeNew = (parent: ElementNode, entry: PlacedChild, entries: PlacedChild[
     const isCannotReorderInPlace = entry.behavior !== null && entry.behavior.reorder === undefined;
 
     if (isInsertedBeforeEnd && isCannotReorderInPlace) {
-        rebuild(parent, entries);
+        queueReattach(parent, entry.slot);
     }
 };
 
@@ -193,14 +550,21 @@ const moveEntry = (parent: ElementNode, entry: PlacedChild, entries: PlacedChild
     const behavior = entry.behavior;
     const reorder = behavior?.reorder;
 
-    if (behavior === null || reorder === undefined) {
-        rebuild(parent, entries);
+    if (behavior === null) {
+        rebuildFrom(parent, entries, index);
 
         return;
     }
 
-    const context = getOrCreateContext(parent, behavior);
-    const claim = reorder(parent.object, entry.object, placeInfo(entry, index, siblingAt(entries, index), context));
+    if (reorder === undefined) {
+        queueReattach(parent, entry.slot);
+
+        return;
+    }
+
+    const claim = applyPlacement(parent, () =>
+        reorder(parent.object, entry.object, placeInfo(parent, entry, index, siblingAt(entries, index))),
+    );
     adoptedFrom(parent, entry, behavior, claim);
     applyLazyProps(entry);
 };
@@ -218,14 +582,88 @@ const resolveEntry = (
     return createEntry(slot, node);
 };
 
-const placeChild = (
-    parent: ElementNode,
-    slot: string,
-    node: PlaceableNode,
-    before: PlaceableNode | null,
-): void => {
-    const entries = getOrInsert(parent.placements, slot, () => []);
-    const existing = entries.findIndex((entry) => entry.node === node);
+const parentOwnedClassError = (parent: ElementNode, slot: string, node: LazyNode): Error =>
+    new Error(
+        `<${node.typeName}> cannot be passed as ${slot}: <${parent.typeName}> creates the object ${slot} ` +
+            `configures, and it is not a ${node.typeName}. Pass an element of that object's class.`,
+    );
+
+const parentOwnedConstructOnlyError = (parent: ElementNode, slot: string, node: LazyNode, name: string): Error =>
+    new Error(
+        `Cannot set the construct-only prop '${name}' of <${node.typeName}> passed as ${slot}: ` +
+            `<${parent.typeName}> has already created that object.`,
+    );
+
+const adoptParentOwned = (parent: ElementNode, entries: PlacedChild[], slot: string, node: LazyNode): void => {
+    const object = getObjectProperty(parent.object, slot);
+
+    if (!(object instanceof GObject.Object) || !typeIsA(getInstanceType(object), typeFromName(node.typeName))) {
+        throw parentOwnedClassError(parent, slot, node);
+    }
+
+    const { constructOnly, declaredConstructOnly } = typeInfoFor(node.typeName);
+    const constructOnlyProp = Object.keys(node.props).find(
+        (name) => (constructOnly.has(name) || declaredConstructOnly.has(name)) && node.props[name] !== undefined,
+    );
+
+    if (constructOnlyProp !== undefined) {
+        throw parentOwnedConstructOnlyError(parent, slot, node, constructOnlyProp);
+    }
+
+    const entry: PlacedChild = {
+        node,
+        object,
+        typeName: node.typeName,
+        adopted: object,
+        slot,
+        behavior: null,
+        attachOrder: 0,
+    };
+    entries.push(entry);
+    placedEntries.set(node, entry);
+
+    if (mountedParentOwned.has(node)) {
+        applyLazyProps(entry);
+    } else {
+        pendingParentOwned.set(node, entry);
+    }
+};
+
+const mountParentOwned = (node: LazyNode): void => {
+    mountedParentOwned.add(node);
+    const entry = pendingParentOwned.get(node);
+
+    if (entry !== undefined) {
+        pendingParentOwned.delete(node);
+        applyLazyProps(entry);
+    }
+};
+
+/** Queues `node`, a parent-owned node React commits, for {@link flushParentOwned}. */
+const commitParentOwned = (node: LazyNode): void => {
+    committedParentOwned.add(node);
+};
+
+/**
+ * Applies the props and handlers of the parent-owned nodes the commit inserted to the objects they adopted, after the
+ * commit's updates, so a render React abandons leaves the parent's object untouched.
+ */
+const flushParentOwned = (): void => {
+    drain(committedParentOwned, mountParentOwned);
+};
+
+const placeChild = (parent: ElementNode, slot: string, node: PlaceableNode, before: PlaceableNode | null): void => {
+    const entries = parent.placements.getOrInsertComputed(slot, () => []);
+    const existing = indexOfNode(entries, node);
+
+    if (node.kind === LAZY_KIND && node.isParentOwned) {
+        if (existing === -1) {
+            adoptParentOwned(parent, entries, slot, node);
+        }
+
+        return;
+    }
+
     const entry = resolveEntry(entries, existing, slot, node);
 
     if (entry === null) {
@@ -240,6 +678,7 @@ const placeChild = (
 
     const index = getPosition(entries, before);
     entries.splice(index, 0, entry);
+    placedEntries.set(node, entry);
 
     if (isMove) {
         moveEntry(parent, entry, entries, index);
@@ -247,7 +686,9 @@ const placeChild = (
         placeNew(parent, entry, entries, index);
     }
 
-    markFlush(parent);
+    if (process.env.NODE_ENV !== "production" && !isUncommitted(parent)) {
+        pendingSlotChecks.add(parent);
+    }
 };
 
 const unplaceChild = (parent: ElementNode, slot: string, node: PlaceableNode): void => {
@@ -257,19 +698,49 @@ const unplaceChild = (parent: ElementNode, slot: string, node: PlaceableNode): v
         return;
     }
 
-    const index = entries.findIndex((entry) => entry.node === node);
+    const index = indexOfNode(entries, node);
 
     if (index === -1) {
         return;
     }
 
     const [entry] = entries.splice(index, 1);
+    placedEntries.delete(node);
 
     if (entry !== undefined) {
-        detachEntry(parent, entry);
+        detachEntry(parent, entry, index, () => entries, false);
     }
-
-    markFlush(parent);
 };
 
-export { placeChild, unplaceChild };
+const teardownPlacements = (parent: ElementNode, isParentRemoved: boolean): void => {
+    for (const [slot, entries] of parent.placements) {
+        const retained: PlacedChild[] = [];
+        for (const [index, entry] of entries.entries()) {
+            if (parent.externalChildren.has(entry.node)) {
+                retained.push(entry);
+            } else {
+                detachEntry(parent, entry, 0, () => [...retained, ...entries.slice(index + 1)], isParentRemoved);
+            }
+        }
+        if (retained.length === 0) {
+            parent.placements.delete(slot);
+        } else {
+            parent.placements.set(slot, retained);
+        }
+    }
+};
+
+export {
+    flushAdoptions,
+    commitAttaches,
+    commitLazy,
+    flushSlotChecks,
+    commitParentOwned,
+    flushParentOwned,
+    flushReattaches,
+    queueSlotCheck,
+    placeChild,
+    recordConstructedSlots,
+    teardownPlacements,
+    unplaceChild,
+};

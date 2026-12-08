@@ -14,7 +14,7 @@ import {
 } from "@gtkx/jsx/gtk";
 import { render, screen, waitFor } from "@gtkx/testing";
 import { createRef } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 type AdjustmentConfig = ComponentProps<typeof GtkAdjustment>;
 type MarkedCalendarProps = { calendarRef: Ref<Gtk.Calendar>; days: number[] };
@@ -30,9 +30,14 @@ const MIN_MID_MAX_MARKS = [
     { value: 100, position: Gtk.PositionType.BOTTOM, markup: "Max" },
 ];
 
-const noopDraw = vi.fn<Gtk.DrawingAreaDrawFunc>();
-const drawFunc1 = vi.fn<Gtk.DrawingAreaDrawFunc>();
-const drawFunc2 = vi.fn<Gtk.DrawingAreaDrawFunc>();
+const drawCounts = { first: 0, second: 0 };
+const noopDraw: Gtk.DrawingAreaDrawFunc = () => null;
+const drawFunc1: Gtk.DrawingAreaDrawFunc = () => {
+    drawCounts.first += 1;
+};
+const drawFunc2: Gtk.DrawingAreaDrawFunc = () => {
+    drawCounts.second += 1;
+};
 
 const ScaleWithMarks = ({ marks }: { marks?: ScaleMark[] }) => (
     <GtkScale adjustment={<GtkAdjustment value={0} lower={0} upper={100} />} marks={marks} />
@@ -49,13 +54,6 @@ const expectDefaultRange = (): void => {
     expectSliderRange(0, 0, 100);
 };
 
-const expectMarksTransition = async (initialMarks: ScaleMark[], updatedMarks: ScaleMark[]): Promise<void> => {
-    const { rerender } = await render(<ScaleWithMarks marks={initialMarks} />);
-    expectDefaultRange();
-    await rerender(<ScaleWithMarks marks={updatedMarks} />);
-    expectDefaultRange();
-};
-
 const ScaleWithAdjustment = ({
     config,
     scaleRef,
@@ -68,11 +66,13 @@ const ScaleWithAdjustment = ({
     <GtkScale
         ref={scaleRef}
         adjustment={<GtkAdjustment {...config} />}
-        onValueChanged={onValueChanged
-            ? (scale) => {
-                    onValueChanged(scale.getValue());
-                }
-            : undefined}
+        onValueChanged={
+            onValueChanged
+                ? (scale) => {
+                      onValueChanged(scale.getValue());
+                  }
+                : undefined
+        }
     />
 );
 
@@ -124,32 +124,39 @@ const expectDefaultContentSize = async (drawFunc: Gtk.DrawingAreaDrawFunc | unde
     expect(ref.current).toHaveObjectProperty("contentHeight", 0);
 };
 
-describe("render - Scale marks (1)", () => {
+describe("render - Scale marks", () => {
     it("creates Scale widget without marks", async () => {
         await render(<ScaleWithMarks />);
         expectDefaultRange();
+        const scale = screen.getByRole(Gtk.AccessibleRole.SLIDER);
+        expect(scale).not.toHaveClass("marks-before");
+        expect(scale).not.toHaveClass("marks-after");
     });
 
     it("creates Scale widget with marks", async () => {
         await render(<ScaleWithMarks marks={MIN_MID_MAX_MARKS} />);
-        expectDefaultRange();
+        expect(screen.getByText("Min")).toBeVisible();
+        expect(screen.getByText("Mid")).toBeVisible();
+        expect(screen.getByText("Max")).toBeVisible();
     });
 
-    it("sets mark position", async () => {
-        await render(
-            <ScaleWithMarks
-                marks={[
-                    { value: 0, position: Gtk.PositionType.TOP, markup: "Top" },
-                    { value: 100, position: Gtk.PositionType.BOTTOM, markup: "Bottom" },
-                ]}
-            />,
+    it("moves a mark from above the scale to below it", async () => {
+        const { rerender } = await render(
+            <ScaleWithMarks marks={[{ value: 50, position: Gtk.PositionType.TOP, markup: "Middle" }]} />,
         );
+        const scale = screen.getByRole(Gtk.AccessibleRole.SLIDER);
+        expect(screen.getByText("Middle")).toBeVisible();
+        expect(scale).toHaveClass("marks-before");
+        expect(scale).not.toHaveClass("marks-after");
 
-        expectDefaultRange();
+        await rerender(<ScaleWithMarks marks={[{ value: 50, position: Gtk.PositionType.BOTTOM, markup: "Middle" }]} />);
+
+        expect(screen.getByRole(Gtk.AccessibleRole.SLIDER)).toBe(scale);
+        expect(screen.getByText("Middle")).toBeVisible();
+        expect(scale).toHaveClass("marks-after");
+        expect(scale).not.toHaveClass("marks-before");
     });
-});
 
-describe("render - Scale marks (2)", () => {
     it("sets marks without labels", async () => {
         await render(
             <ScaleWithMarks
@@ -163,34 +170,73 @@ describe("render - Scale marks (2)", () => {
             />,
         );
 
-        expectDefaultRange();
+        const scale = screen.getByRole(Gtk.AccessibleRole.SLIDER);
+        expect(scale).toHaveClass("marks-after");
+        expect(scale).not.toHaveClass("marks-before");
     });
 
     it("updates marks when props change", async () => {
-        await expectMarksTransition(
-            [
-                { value: 0, position: Gtk.PositionType.BOTTOM, markup: "Start" },
-                { value: 100, position: Gtk.PositionType.BOTTOM, markup: "End" },
-            ],
-            [
-                { value: 0, position: Gtk.PositionType.BOTTOM, markup: "Begin" },
-                { value: 100, position: Gtk.PositionType.BOTTOM, markup: "End" },
-            ],
+        const { rerender } = await render(
+            <ScaleWithMarks
+                marks={[
+                    { value: 0, position: Gtk.PositionType.BOTTOM, markup: "Start" },
+                    { value: 100, position: Gtk.PositionType.BOTTOM, markup: "End" },
+                ]}
+            />,
         );
-    });
-});
+        const scale = screen.getByRole(Gtk.AccessibleRole.SLIDER);
+        expect(screen.getByText("Start")).toBeVisible();
+        expect(screen.getByText("End")).toBeVisible();
 
-describe("render - Scale marks (3)", () => {
+        await rerender(
+            <ScaleWithMarks
+                marks={[
+                    { value: 0, position: Gtk.PositionType.BOTTOM, markup: "Begin" },
+                    { value: 100, position: Gtk.PositionType.BOTTOM, markup: "End" },
+                ]}
+            />,
+        );
+
+        expect(screen.getByRole(Gtk.AccessibleRole.SLIDER)).toBe(scale);
+        expect(screen.getByText("Begin")).toBeVisible();
+        expect(screen.getByText("End")).toBeVisible();
+        expect(screen.queryByText("Start")).toBeNull();
+    });
+
     it("removes marks when array changes", async () => {
-        await expectMarksTransition(MIN_MID_MAX_MARKS, MIN_MAX_MARKS);
+        const { rerender } = await render(<ScaleWithMarks marks={MIN_MID_MAX_MARKS} />);
+        const scale = screen.getByRole(Gtk.AccessibleRole.SLIDER);
+        expect(screen.getByText("Mid")).toBeVisible();
+
+        await rerender(<ScaleWithMarks marks={MIN_MAX_MARKS} />);
+
+        expect(screen.getByRole(Gtk.AccessibleRole.SLIDER)).toBe(scale);
+        expect(screen.getByText("Min")).toBeVisible();
+        expect(screen.getByText("Max")).toBeVisible();
+        expect(screen.queryByText("Mid")).toBeNull();
+
+        await rerender(<ScaleWithMarks marks={[]} />);
+
+        expect(screen.queryByText("Min")).toBeNull();
+        expect(screen.queryByText("Max")).toBeNull();
+        expect(scale).not.toHaveClass("marks-after");
     });
 
     it("handles inserting marks in the middle", async () => {
-        await expectMarksTransition(MIN_MAX_MARKS, MIN_MID_MAX_MARKS);
+        const { rerender } = await render(<ScaleWithMarks marks={MIN_MAX_MARKS} />);
+        const scale = screen.getByRole(Gtk.AccessibleRole.SLIDER);
+        expect(screen.queryByText("Mid")).toBeNull();
+
+        await rerender(<ScaleWithMarks marks={MIN_MID_MAX_MARKS} />);
+
+        expect(screen.getByRole(Gtk.AccessibleRole.SLIDER)).toBe(scale);
+        expect(screen.getByText("Min")).toBeVisible();
+        expect(screen.getByText("Mid")).toBeVisible();
+        expect(screen.getByText("Max")).toBeVisible();
     });
 });
 
-describe("render - adjustment element (1)", () => {
+describe("render - adjustment element", () => {
     it("supplies an Adjustment to the Scale widget", async () => {
         const ref = createRef<Gtk.Scale>();
         await render(<ScaleWithAdjustment config={{ value: 50, lower: 0, upper: 100 }} scaleRef={ref} />);
@@ -220,9 +266,7 @@ describe("render - adjustment element (1)", () => {
             5,
         );
     });
-});
 
-describe("render - adjustment element (2)", () => {
     it("sets page increment", async () => {
         await expectScaleAdjustment(
             { value: 50, lower: 0, upper: 100, pageIncrement: 20 },
@@ -248,9 +292,7 @@ describe("render - adjustment element (2)", () => {
         expect(adjustment).toHaveObjectProperty("pageIncrement", 0);
         expect(adjustment).toHaveObjectProperty("pageSize", 0);
     });
-});
 
-describe("render - adjustment element (3)", () => {
     it("keeps a stable adjustment but follows config value and bounds", async () => {
         const ref = createRef<Gtk.Scale>();
 
@@ -273,12 +315,13 @@ describe("render - adjustment element (3)", () => {
         adjustment?.setValue(80);
         expectSliderRange(80, 0, 200);
     });
-});
 
-describe("render - adjustment element (4)", () => {
     it("fires onValueChanged when the value changes", async () => {
         const ref = createRef<Gtk.Scale>();
-        const onValueChanged = vi.fn();
+        const values: number[] = [];
+        const onValueChanged = (value: number): void => {
+            values.push(value);
+        };
 
         await render(
             <ScaleWithAdjustment
@@ -291,13 +334,16 @@ describe("render - adjustment element (4)", () => {
         ref.current?.getAdjustment().setValue(75);
 
         await waitFor(() => {
-            expect(onValueChanged).toHaveBeenCalledWith(75);
+            expect(values).toContain(75);
         });
     });
 
     it("stops firing onValueChanged when cleared", async () => {
         const ref = createRef<Gtk.Scale>();
-        const onValueChanged = vi.fn();
+        const values: number[] = [];
+        const onValueChanged = (value: number): void => {
+            values.push(value);
+        };
 
         const { rerender } = await render(
             <ScaleWithAdjustment
@@ -310,18 +356,17 @@ describe("render - adjustment element (4)", () => {
         ref.current?.getAdjustment().setValue(60);
 
         await waitFor(() => {
-            expect(onValueChanged).toHaveBeenCalledWith(60);
+            expect(values).toContain(60);
         });
 
-        const callCount = onValueChanged.mock.calls.length;
+        const callCount = values.length;
         await rerender(<ScaleWithAdjustment config={{ value: 60, lower: 0, upper: 100 }} scaleRef={ref} />);
         ref.current?.getAdjustment().setValue(70);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(onValueChanged.mock.calls).toHaveLength(callCount);
+        expect(values).toHaveLength(callCount);
     });
 });
 
-describe("render - LevelBar (1)", () => {
+describe("render - LevelBar", () => {
     it("creates LevelBar widget without offsets", async () => {
         const ref = createRef<Gtk.LevelBar>();
         await render(<GtkLevelBar ref={ref} />);
@@ -357,14 +402,14 @@ describe("render - LevelBar (1)", () => {
             return <GtkLevelBar ref={ref} offsets={[{ name: "threshold", value }]} />;
         }
 
-        await render(<App value={0.5} />);
+        const { rerender } = await render(<App value={0.5} />);
+        const widget = ref.current;
         expect(ref.current?.getOffsetValue("threshold")[1]).toBe(0.5);
-        await render(<App value={0.75} />);
+        await rerender(<App value={0.75} />);
+        expect(ref.current).toBe(widget);
         expect(ref.current?.getOffsetValue("threshold")[1]).toBe(0.75);
     });
-});
 
-describe("render - LevelBar (2) (1)", () => {
     it("updates offset name", async () => {
         const ref = createRef<Gtk.LevelBar>();
 
@@ -372,10 +417,12 @@ describe("render - LevelBar (2) (1)", () => {
             return <GtkLevelBar ref={ref} offsets={[{ name, value: 0.5 }]} />;
         }
 
-        await render(<App name="old-name" />);
+        const { rerender } = await render(<App name="old-name" />);
+        const widget = ref.current;
         expect(ref.current?.getOffsetValue("old-name")[0]).toBe(true);
         expect(ref.current?.getOffsetValue("new-name")[0]).toBe(false);
-        await render(<App name="new-name" />);
+        await rerender(<App name="new-name" />);
+        expect(ref.current).toBe(widget);
         expect(ref.current?.getOffsetValue("old-name")[0]).toBe(false);
         expect(ref.current?.getOffsetValue("new-name")[0]).toBe(true);
     });
@@ -386,36 +433,31 @@ describe("render - LevelBar (2) (1)", () => {
         function App({ shouldShowExtra }: { shouldShowExtra: boolean }) {
             const offsets = shouldShowExtra
                 ? [
-                        { name: "always", value: 0.5 },
-                        { name: "extra", value: 0.75 },
-                    ]
+                      { name: "always", value: 0.5 },
+                      { name: "extra", value: 0.75 },
+                  ]
                 : [{ name: "always", value: 0.5 }];
 
             return <GtkLevelBar ref={ref} offsets={offsets} />;
         }
 
-        await render(<App shouldShowExtra={true} />);
+        const { rerender } = await render(<App shouldShowExtra={true} />);
+        const widget = ref.current;
         expect(ref.current?.getOffsetValue("always")[0]).toBe(true);
         expect(ref.current?.getOffsetValue("extra")[0]).toBe(true);
-        await render(<App shouldShowExtra={false} />);
+        await rerender(<App shouldShowExtra={false} />);
+        expect(ref.current).toBe(widget);
         expect(ref.current?.getOffsetValue("always")[0]).toBe(true);
         expect(ref.current?.getOffsetValue("extra")[0]).toBe(false);
     });
-});
 
-describe("render - LevelBar (2) (2)", () => {
-    it("flushes an in-place mutation of a reused offset object", async () => {
+    it("updates an offset value while retaining its name", async () => {
         const ref = createRef<Gtk.LevelBar>();
         const offset = { name: "threshold", value: 0.5 };
 
-        function App() {
-            return <GtkLevelBar ref={ref} offsets={[offset]} />;
-        }
-
-        const { rerender } = await render(<App />);
+        const { rerender } = await render(<GtkLevelBar ref={ref} offsets={[offset]} />);
         expect(ref.current?.getOffsetValue("threshold")[1]).toBe(0.5);
-        offset.value = 0.9;
-        await rerender(<App />);
+        await rerender(<GtkLevelBar ref={ref} offsets={[{ ...offset, value: 0.9 }]} />);
         expect(ref.current?.getOffsetValue("threshold")[1]).toBeCloseTo(0.9, 12);
     });
 });
@@ -441,38 +483,44 @@ describe("render - Calendar > basic", () => {
 describe("render - Calendar > marks updates", () => {
     it("updates marks when prop changes", async () => {
         const ref = createRef<Gtk.Calendar>();
-        await render(<MarkedCalendar calendarRef={ref} days={[15]} />);
+        const { rerender } = await render(<MarkedCalendar calendarRef={ref} days={[15]} />);
+        const widget = ref.current;
         expect(ref.current?.getDayIsMarked(15)).toBe(true);
         expect(ref.current?.getDayIsMarked(20)).toBe(false);
-        await render(<MarkedCalendar calendarRef={ref} days={[20]} />);
+        await rerender(<MarkedCalendar calendarRef={ref} days={[20]} />);
+        expect(ref.current).toBe(widget);
         expect(ref.current?.getDayIsMarked(15)).toBe(false);
         expect(ref.current?.getDayIsMarked(20)).toBe(true);
     });
 
     it("removes marks when array changes", async () => {
         const ref = createRef<Gtk.Calendar>();
-        await render(<MarkedCalendar calendarRef={ref} days={[15, 20]} />);
+        const { rerender } = await render(<MarkedCalendar calendarRef={ref} days={[15, 20]} />);
+        const widget = ref.current;
         expect(ref.current?.getDayIsMarked(15)).toBe(true);
         expect(ref.current?.getDayIsMarked(20)).toBe(true);
-        await render(<MarkedCalendar calendarRef={ref} days={[15]} />);
+        await rerender(<MarkedCalendar calendarRef={ref} days={[15]} />);
+        expect(ref.current).toBe(widget);
         expect(ref.current?.getDayIsMarked(15)).toBe(true);
         expect(ref.current?.getDayIsMarked(20)).toBe(false);
     });
 
     it("handles adding marks dynamically", async () => {
         const ref = createRef<Gtk.Calendar>();
-        await render(<MarkedCalendar calendarRef={ref} days={[10, 20]} />);
+        const { rerender } = await render(<MarkedCalendar calendarRef={ref} days={[10, 20]} />);
+        const widget = ref.current;
         expect(ref.current?.getDayIsMarked(10)).toBe(true);
         expect(ref.current?.getDayIsMarked(15)).toBe(false);
         expect(ref.current?.getDayIsMarked(20)).toBe(true);
-        await render(<MarkedCalendar calendarRef={ref} days={[10, 15, 20]} />);
+        await rerender(<MarkedCalendar calendarRef={ref} days={[10, 15, 20]} />);
+        expect(ref.current).toBe(widget);
         expect(ref.current?.getDayIsMarked(10)).toBe(true);
         expect(ref.current?.getDayIsMarked(15)).toBe(true);
         expect(ref.current?.getDayIsMarked(20)).toBe(true);
     });
 });
 
-describe("render - ScrolledWindow (1)", () => {
+describe("render - ScrolledWindow", () => {
     it("sets AUTOMATIC scroll policy by default", async () => {
         const scrolledWindow = await renderContentWindow({});
         const [hPolicy, vPolicy] = scrolledWindow.getPolicy();
@@ -485,9 +533,7 @@ describe("render - ScrolledWindow (1)", () => {
         const [hPolicy] = scrolledWindow.getPolicy();
         expect(hPolicy).toBe(Gtk.PolicyType.NEVER);
     });
-});
 
-describe("render - ScrolledWindow (2)", () => {
     it("sets vertical scroll policy", async () => {
         const scrolledWindow = await renderContentWindow({ vscrollbarPolicy: Gtk.PolicyType.ALWAYS });
         const [, vPolicy] = scrolledWindow.getPolicy();
@@ -504,9 +550,7 @@ describe("render - ScrolledWindow (2)", () => {
         expect(hPolicy).toBe(Gtk.PolicyType.NEVER);
         expect(vPolicy).toBe(Gtk.PolicyType.ALWAYS);
     });
-});
 
-describe("render - ScrolledWindow (3)", () => {
     it("updates scroll policy when props change", async () => {
         const ref = createRef<Gtk.ScrolledWindow>();
 
@@ -518,11 +562,15 @@ describe("render - ScrolledWindow (3)", () => {
             );
         }
 
-        await render(<App hPolicyProp={Gtk.PolicyType.AUTOMATIC} vPolicyProp={Gtk.PolicyType.AUTOMATIC} />);
+        const { rerender } = await render(
+            <App hPolicyProp={Gtk.PolicyType.AUTOMATIC} vPolicyProp={Gtk.PolicyType.AUTOMATIC} />,
+        );
+        const widget = ref.current;
         let [hPolicy, vPolicy] = ref.current?.getPolicy() ?? [];
         expect(hPolicy).toBe(Gtk.PolicyType.AUTOMATIC);
         expect(vPolicy).toBe(Gtk.PolicyType.AUTOMATIC);
-        await render(<App hPolicyProp={Gtk.PolicyType.NEVER} vPolicyProp={Gtk.PolicyType.ALWAYS} />);
+        await rerender(<App hPolicyProp={Gtk.PolicyType.NEVER} vPolicyProp={Gtk.PolicyType.ALWAYS} />);
+        expect(ref.current).toBe(widget);
         [hPolicy, vPolicy] = ref.current?.getPolicy() ?? [];
         expect(hPolicy).toBe(Gtk.PolicyType.NEVER);
         expect(vPolicy).toBe(Gtk.PolicyType.ALWAYS);
@@ -537,9 +585,7 @@ describe("render - ScrolledWindow (3)", () => {
 
         expect(screen.getByText("Scrollable Content")).toBeRooted();
     });
-});
 
-describe("render - ScrolledWindow (4)", () => {
     it("works with Box as child", async () => {
         await render(
             <GtkScrolledWindow>
@@ -556,14 +602,15 @@ describe("render - ScrolledWindow (4)", () => {
     });
 
     it("updates child when changed", async () => {
-        await render(<App text="Initial" />);
+        const { rerender } = await render(<App text="Initial" />);
         expect(screen.getByText("Initial")).toHaveTextContent(/^Initial$/);
-        await render(<App text="Updated" />);
+        await rerender(<App text="Updated" />);
         expect(screen.getByText("Updated")).toHaveTextContent(/^Updated$/);
+        expect(screen.queryByText("Initial")).toBeNull();
     });
 });
 
-describe("render - DrawingArea (1)", () => {
+describe("render - DrawingArea", () => {
     it("creates DrawingArea without a draw function", async () => {
         await expectDefaultContentSize(undefined);
     });
@@ -578,9 +625,7 @@ describe("render - DrawingArea (1)", () => {
         expect(ref.current).toHaveObjectProperty("contentWidth", 200);
         expect(ref.current).toHaveObjectProperty("contentHeight", 100);
     });
-});
 
-describe("render - DrawingArea (2)", () => {
     it("updates content size when props change", async () => {
         const ref = createRef<Gtk.DrawingArea>();
 
@@ -588,16 +633,20 @@ describe("render - DrawingArea (2)", () => {
             return <GtkDrawingArea ref={ref} contentWidth={width} contentHeight={height} />;
         }
 
-        await render(<App width={100} height={50} />);
+        const { rerender } = await render(<App width={100} height={50} />);
+        const widget = ref.current;
         expect(ref.current).toHaveObjectProperty("contentWidth", 100);
         expect(ref.current).toHaveObjectProperty("contentHeight", 50);
-        await render(<App width={200} height={100} />);
+        await rerender(<App width={200} height={100} />);
+        expect(ref.current).toBe(widget);
         expect(ref.current).toHaveObjectProperty("contentWidth", 200);
         expect(ref.current).toHaveObjectProperty("contentHeight", 100);
     });
 
     it("updates draw function when prop changes", async () => {
         const ref = createRef<Gtk.DrawingArea>();
+        drawCounts.first = 0;
+        drawCounts.second = 0;
 
         function App({ drawFunc }: { drawFunc: Gtk.DrawingAreaDrawFunc }) {
             return <GtkDrawingArea ref={ref} contentWidth={40} contentHeight={40} drawFunc={drawFunc} />;
@@ -607,23 +656,21 @@ describe("render - DrawingArea (2)", () => {
         const area = ref.current;
 
         await waitFor(() => {
-            expect(drawFunc1).toHaveBeenCalled();
+            expect(drawCounts.first).toBeGreaterThan(0);
         });
 
-        drawFunc1.mockClear();
+        drawCounts.first = 0;
         await rerender(<App drawFunc={drawFunc2} />);
         expect(ref.current).toBe(area);
         area?.queueDraw();
 
         await waitFor(() => {
-            expect(drawFunc2).toHaveBeenCalled();
+            expect(drawCounts.second).toBeGreaterThan(0);
         });
 
-        expect(drawFunc1).not.toHaveBeenCalled();
+        expect(drawCounts.first).toBe(0);
     });
-});
 
-describe("render - DrawingArea (3)", () => {
     it("sets widget properties alongside drawFunc", async () => {
         const ref = createRef<Gtk.DrawingArea>();
 

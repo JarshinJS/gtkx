@@ -1,9 +1,10 @@
 import { warn } from "@gtkx/utils";
 import type { DeploySettings, NodeRuntime, NoticeSection } from "../types.js";
-import { sourcePathFor } from "../node-runtime/index.js";
+import { resolveNodeVersion, sourcePathFor } from "../node-runtime/index.js";
 import { licenseBesideNode } from "../node-runtime/license.js";
 import { NODE_FILENAME } from "../payload/launcher.js";
 import { nodeLicenseDestination } from "../payload/stage.js";
+import { nodeExtensionFor } from "../targets/flatpak-sources.js";
 import { copyrightLines, readLicenseText } from "./text.js";
 
 const TITLE = "Node.js runtime";
@@ -29,10 +30,8 @@ const MISSING_LICENSE =
     'next to the binary, so point `deploy.node.path` at one, or use `deploy.node.source: "download"`, and ' +
     "the notices carry it.";
 
-const isSourceMode = (settings: DeploySettings): boolean => settings.deploy.flatpak?.mode === "source";
-
 const versionFor = (settings: DeploySettings, node: NodeRuntime | null): string =>
-    node?.version ?? settings.deploy.node?.version ?? process.versions.node;
+    node?.version ?? resolveNodeVersion(settings);
 
 const licenseFileFor = (settings: DeploySettings, node: NodeRuntime | null): string | null => {
     if (node !== null) {
@@ -59,17 +58,9 @@ const extensionSummary = (settings: DeploySettings): string[] => [
     "not in the package you received.",
 ];
 
-const carriedSummary = (settings: DeploySettings, text: string | null): string[] => {
-    if (isSourceMode(settings)) {
-        return [...MISSING_SUMMARY, ...extensionSummary(settings)];
-    }
-
-    return text === null ? MISSING_SUMMARY : CARRIED_SUMMARY;
-};
-
-const summaryFor = (settings: DeploySettings, text: string | null): string[] => [
+const summaryFor = (text: string | null): string[] => [
     ...SUMMARY,
-    ...carriedSummary(settings, text),
+    ...(text === null ? MISSING_SUMMARY : CARRIED_SUMMARY),
 ];
 
 const warnMissingLicense = (node: NodeRuntime | null, text: string | null): void => {
@@ -87,15 +78,32 @@ const nodeNotices = (settings: DeploySettings, node: NodeRuntime | null): Notice
     return {
         title: TITLE,
         files: [`lib/${settings.binaryName}/${NODE_FILENAME}`],
-        summary: summaryFor(settings, text),
-        notices: [{
-            subject: `Node.js ${versionFor(settings, node)}`,
-            license: LICENSE_NAME,
-            source: SOURCE_URL,
-            copyright: copyrightLines(text),
-            text,
-        }],
+        summary: summaryFor(text),
+        notices: [
+            {
+                subject: `Node.js ${versionFor(settings, node)}`,
+                license: LICENSE_NAME,
+                source: SOURCE_URL,
+                copyright: copyrightLines(text),
+                text,
+            },
+        ],
     };
 };
 
-export { nodeNotices };
+const sdkNodeNotices = (settings: DeploySettings): NoticeSection => ({
+    title: TITLE,
+    files: [`lib/${settings.binaryName}/${NODE_FILENAME}`],
+    summary: [...SUMMARY, ...MISSING_SUMMARY, ...extensionSummary(settings)],
+    notices: [
+        {
+            subject: `Node.js (${nodeExtensionFor(settings)})`,
+            license: LICENSE_NAME,
+            source: SOURCE_URL,
+            copyright: [],
+            text: null,
+        },
+    ],
+});
+
+export { nodeNotices, sdkNodeNotices };

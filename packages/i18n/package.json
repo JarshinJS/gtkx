@@ -1,0 +1,84 @@
+{
+    "name": "@gtkx/i18n",
+    "version": "2.1.0",
+    "description": "Gettext localization for GTK apps through react-i18next.",
+    "keywords": [
+        "gtkx",
+        "gtk",
+        "gtk4",
+        "adwaita",
+        "gnome",
+        "react",
+        "i18n",
+        "gettext",
+        "localization",
+        "linux",
+        "desktop",
+        "i18next",
+        "react-i18next"
+    ],
+    "homepage": "https://gtkx.dev",
+    "bugs": {
+        "url": "https://github.com/gtkx-org/gtkx/issues"
+    },
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/gtkx-org/gtkx.git",
+        "directory": "packages/i18n"
+    },
+    "license": "MPL-2.0",
+    "author": "Eugenio Depalo <eugeniodepalo@gmail.com>",
+    "type": "module",
+    "exports": {
+        "./package.json": "./package.json",
+        ".": {
+            "types": "./dist/index.d.ts",
+            "import": "./dist/index.js",
+            "require": null,
+            "default": "./dist/index.js"
+        },
+        "./bootstrap": {
+            "types": "./dist/bootstrap.d.ts",
+            "import": "./dist/bootstrap.js",
+            "require": null,
+            "default": "./dist/bootstrap.js"
+        }
+    },
+    "sideEffects": [
+        "./src/index.ts",
+        "./dist/index.js",
+        "./src/bootstrap.ts",
+        "./dist/bootstrap.js",
+        "./src/locale.ts",
+        "./dist/locale.js",
+        "./src/i18n.ts",
+        "./dist/i18n.js"
+    ],
+    "files": [
+        "dist",
+        "src"
+    ],
+    "scripts": {
+        "release": "node ../../scripts/release/publish-package.ts"
+    },
+    "engines": {
+        "node": ">=26.7.0"
+    },
+    "peerDependencies": {
+        "@gtkx/runtime": "workspace:*",
+        "@types/react": "^19.3",
+        "i18next": "^27",
+        "react": "^19.3",
+        "react-i18next": "^18"
+    },
+    "devDependencies": {
+        "@gtkx/config": "workspace:*",
+        "@gtkx/runtime": "workspace:*",
+        "@gtkx/testing": "workspace:*",
+        "@gtkx/vitest": "workspace:*",
+        "@types/react": "catalog:",
+        "i18next": "^27.2.11",
+        "react-i18next": "^18.0.2",
+        "vitest": "catalog:"
+    }
+}

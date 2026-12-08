@@ -1,28 +1,56 @@
-import type * as GObject from "@gtkx/gi/gobject";
+import type { ReadableProperties, WritableProperties } from "@gtkx/runtime/internal";
+import * as GObject from "@gtkx/gi/gobject";
 import { kebabCase } from "@gtkx/utils";
 import { getPropertyName } from "../reconciler/metadata.js";
-import { type RefProp, resolveRefProp } from "../utils/ref-prop.js";
 import { useObjectValue } from "./use-object-value.js";
 
-/** The property map `T` declares, from camelCase property name to value type. */
-type Properties<T extends GObject.Object> = NonNullable<T["__properties__"]>;
 /** Every property `T` declares that is also readable off the instance, in camelCase. */
-type PropertyName<T extends GObject.Object> = keyof Properties<T> & keyof T;
+type PropertyName<T extends Pick<GObject.Object, "__properties__" | "__type__">> = Extract<
+    keyof NoInfer<ReadableProperties<T>>,
+    string
+>;
+
+/** Every property `T` declares that is also writable on the instance, in camelCase. */
+type WritablePropertyName<T extends Pick<GObject.Object, "__properties__" | "__type__">> = Extract<
+    keyof NoInfer<WritableProperties<T>>,
+    string
+>;
 
 /**
- * Subscribes to a GObject property and returns its current value, re-rendering when the property changes.
+ * Subscribes to a GObject property and returns its current value, re-rendering when the property changes. Pass the
+ * instance itself, such as state set from a callback ref; a mutable ref object is not a subscription target. On a
+ * registered class, it takes the same property names and value types as the typed `GObject.getProperty`.
  *
  * @param propertyName The camelCase name of a readable property on the object.
- * @returns The current value, or `undefined` while the object is null or an unresolved ref.
+ * @returns The current value.
  */
-function useProperty<T extends GObject.Object, P extends PropertyName<T>>(
-    object: RefProp<T>,
-    propertyName: P & string,
-): T[P] | undefined {
-    const resolved = resolveRefProp(object);
+function useProperty<T extends Pick<GObject.Object, "__properties__" | "__type__">, P extends PropertyName<T>>(
+    object: T,
+    propertyName: P,
+): ReadableProperties<T>[P];
+/**
+ * Subscribes to a GObject property of an object that may be null and returns its current value, re-rendering when the
+ * property changes. Pass the instance itself, such as state set from a callback ref; a mutable ref object is not a
+ * subscription target. On a registered class, it takes the same property names and value types as the typed
+ * `GObject.getProperty`.
+ *
+ * @param propertyName The camelCase name of a readable property on the object.
+ * @returns The current value, or `undefined` while the object is null.
+ */
+function useProperty<T extends Pick<GObject.Object, "__properties__" | "__type__">, P extends PropertyName<T>>(
+    object: T | null | undefined,
+    propertyName: P,
+): ReadableProperties<T>[P] | undefined;
+function useProperty<T extends Pick<GObject.Object, "__properties__" | "__type__">, P extends PropertyName<T>>(
+    object: T | null | undefined,
+    propertyName: P,
+): ReadableProperties<T>[P] | undefined {
+    const resolved = object ?? null;
     const name = (resolved === null ? undefined : getPropertyName(resolved, propertyName)) ?? kebabCase(propertyName);
 
-    return useObjectValue(object, `notify::${name}`, (obj) => obj?.[propertyName]);
+    return useObjectValue(object, `notify::${name}`, (obj) =>
+        obj === null ? undefined : GObject.getProperty(obj, propertyName),
+    );
 }
 
-export { useProperty };
+export { useProperty, type WritablePropertyName };

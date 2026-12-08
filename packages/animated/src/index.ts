@@ -4,7 +4,7 @@ export { animated, type Animated } from "./animated.js";
 export { useReducedMotion } from "./reduced-motion.js";
 export type {
     AnimatedComponent,
-    AnimatedElements,
+    AnimatedElementMap,
     AnimatedItems,
     AnimatedProp,
     AnimatedProps,

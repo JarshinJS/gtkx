@@ -1,12 +1,12 @@
 ---
 title: Blog
-description: Announcements and release notes from the GTKX project.
+description: GTKX announcements and release notes.
 ---
 
 # Blog
 
+Follow new posts with the [RSS feed](/blog.rss){target="_self"}.
+
 ## Posts
 
-- [GTKX 1.3](/blog/gtkx-1-3) &middot; August 21, 2026
-- [GTKX 1.1](/blog/gtkx-1-1) &middot; August 11, 2026
-- [GTKX 1.0](/blog/gtkx-1-0) &middot; August 4, 2026
+<BlogPosts />

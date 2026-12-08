@@ -1,6 +1,37 @@
 {
+    "extends": "../../tsconfig.base.json",
     "files": [],
     "references": [
+        {
+            "path": "../native"
+        },
+        {
+            "path": "../utils"
+        },
+        {
+            "path": "../testing"
+        },
+        {
+            "path": "../runtime"
+        },
+        {
+            "path": "../css"
+        },
+        {
+            "path": "../codegen"
+        },
+        {
+            "path": "../cli"
+        },
+        {
+            "path": "../cairo"
+        },
+        {
+            "path": "../config"
+        },
+        {
+            "path": "../react"
+        },
         {
             "path": "./tsconfig.test.json"
         }

@@ -1,14 +1,27 @@
 import { sourceStringLiteral, toCamelIdentifier, uniqBy } from "@gtkx/utils";
 import type { GirClass } from "../../gir/class.js";
+import type { GirFunction } from "../../gir/function.js";
 import type { ModuleContext } from "../../writer/context.js";
+import { requiredConstructPropNames } from "../../analysis/construct-properties.js";
 import { renderDescriptor } from "../../analysis/descriptor-render.js";
 import { collectInterfaceProperties } from "../../analysis/inheritance.js";
-import { renderTsType } from "../../analysis/ts-type.js";
-import { ancestorChain } from "../../gir/ancestry.js";
+import { inputParameters, parameterIdentifier } from "../../analysis/param-structure.js";
+import { isEmittableProperty } from "../../analysis/property-admission.js";
+import { renderParameterTsType } from "../../analysis/ts-type.js";
+import { ancestorChain, resolveInterfaces } from "../../gir/ancestry.js";
 import { type GirProperty, isConstructableProperty } from "../../gir/property.js";
-import { renderBlock, renderBraced, renderBracedOrEmpty } from "../../writer/emit.js";
+import { privateName, renderBlock, renderBraced, renderBracedOrEmpty } from "../../writer/emit.js";
+import { type Callables, staticMembers } from "./callables.js";
 import { parentCompanionRef } from "./companion.js";
-import { propertyDoc } from "./property-accessor.js";
+import { getDoc } from "./doc-spec.js";
+import { isNullableProperty } from "./property-accessor.js";
+
+type ClassConstructorSpec = {
+    klass: GirClass;
+    className: string;
+    hasParent: boolean;
+    callables: Callables;
+};
 
 const constructablePropNames = (klass: GirClass): string[] =>
     klass.properties.filter(isConstructableProperty).map((property) => toCamelIdentifier(property.name));
@@ -44,21 +57,163 @@ const renderConstructorPropsInterface = (context: ModuleContext, klass: GirClass
     const parentRef = parentCompanionRef(context, klass, "ConstructorProps");
     const extendsClause = parentRef === undefined ? "" : ` extends ${parentRef}`;
 
-    const lines = collectConstructableProps(context, klass).map(
-        (property) =>
-            `${propertyDoc(property)}${toCamelIdentifier(property.name)}?: ` +
-            `${renderTsType(context, property.type, true)} | undefined;`,
-    );
+    const required = requiredConstructPropNames(context.library, klass, context.namespace.name);
+    const lines = collectConstructableProps(context, klass).map((property) => {
+        if (!isEmittableProperty(context.library, property)) {
+            return `${toCamelIdentifier(property.name)}?: never;`;
+        }
+
+        const isRequired = required.has(property.name);
+        const name = `${toCamelIdentifier(property.name)}${isRequired ? "" : "?"}`;
+        const type = renderParameterTsType(context, property.type, {
+            isNullable: !isRequired && isNullableProperty(context, property),
+            isValueWidened: false,
+            canAcceptTypedArrayViews: property.transferOwnership === "none",
+        });
+
+        return `${getDoc(property)}${name}: ${type}${isRequired ? "" : " | undefined"};`;
+    });
 
     return renderBracedOrEmpty(`export interface ${className}ConstructorProps${extendsClause}`, lines.join("\n"));
 };
 
-const renderClassConstructor = (
+const isFundamentalClass = (
     context: ModuleContext,
     klass: GirClass,
-    className: string,
-    hasParent: boolean,
-): string | undefined => {
+    namespaceName: string = context.namespace.name,
+): boolean => {
+    for (const { klass: ancestor } of ancestorChain(context.library, klass, namespaceName)) {
+        if (ancestor.fundamental) {
+            return true;
+        }
+    }
+
+    return false;
+};
+
+const isSelfReturning = (context: ModuleContext, klass: GirClass, callable: GirFunction): boolean => {
+    const ref = callable.returnValue.type;
+    const name = ref === undefined ? undefined : context.library.nameFor(ref);
+
+    return name?.namespaceName === context.namespace.name && name.typeName === klass.name;
+};
+
+const constructionHint = (context: ModuleContext, klass: GirClass, callables: Callables): string | undefined => {
+    const candidates = staticMembers(context, callables).filter(({ callable }) =>
+        isSelfReturning(context, klass, callable),
+    );
+
+    const candidate =
+        candidates.find(({ name }) => name === "newFull") ??
+        candidates.find(({ name }) => name === "new") ??
+        candidates[0];
+
+    if (candidate === undefined) {
+        return undefined;
+    }
+
+    const args = inputParameters(context.library, candidate.callable).map(({ parameter, index }) =>
+        parameterIdentifier(parameter, index),
+    );
+
+    return `${candidate.name}(${args.join(", ")})`;
+};
+
+const fundamentalMessage = (qualified: string, hint: string | undefined): string => {
+    const reason = `Cannot construct ${qualified} with new: it is a GType fundamental rather than a GObject`;
+
+    return hint === undefined
+        ? `${reason}, so its instances come from the functions that return them.`
+        : `${reason}; use ${qualified}.${hint} instead.`;
+};
+
+const SINGLETON_ACTIONS: Set<string> = new Set(["Gtk.ActivateAction", "Gtk.MnemonicAction", "Gtk.NothingAction"]);
+
+const INITIALIZATION_INTERFACES: Set<string> = new Set(["AsyncInitable", "Initable"]);
+const FACTORY_INITIALIZED_CLASSES: Set<string> = new Set(["Gtk.CallbackAction"]);
+
+const requiresFactoryInitialization = (
+    context: ModuleContext,
+    klass: GirClass,
+    namespaceName: string = context.namespace.name,
+): boolean => {
+    for (const ancestor of ancestorChain(context.library, klass, namespaceName)) {
+        if (FACTORY_INITIALIZED_CLASSES.has(`${ancestor.namespaceName}.${ancestor.klass.name}`)) {
+            return true;
+        }
+
+        const interfaces = resolveInterfaces(context.library, ancestor.namespaceName, ancestor.klass.implements);
+
+        if (
+            interfaces.some((entry) => entry.namespaceName === "Gio" && INITIALIZATION_INTERFACES.has(entry.klass.name))
+        ) {
+            return true;
+        }
+    }
+
+    return false;
+};
+
+const isAbstractClass = (
+    context: ModuleContext,
+    klass: GirClass,
+    namespaceName: string = context.namespace.name,
+): boolean =>
+    klass.isAbstract ||
+    isFundamentalClass(context, klass, namespaceName) ||
+    requiresFactoryInitialization(context, klass, namespaceName);
+
+const initializationMessage = (qualified: string, hint: string | undefined): string => {
+    const reason = `Cannot construct ${qualified} with new: it must be initialized by a factory`;
+
+    return hint === undefined ? `${reason}.` : `${reason}; use ${qualified}.${hint} instead.`;
+};
+
+const renderConstructionGuard = (spec: ClassConstructorSpec, message: string): string => {
+    const rejection = `throw new globalThis.Error(${sourceStringLiteral(message)});`;
+
+    if (!spec.hasParent) {
+        return renderBlock("constructor()", rejection);
+    }
+
+    // TypeScript requires a super call in a derived constructor, and rejects one after an unconditional throw as
+    // unreachable. new.target is always set in a constructor, so the guard still throws before the parent runs.
+    return renderBlock("constructor()", `${renderBlock("if (new.target)", rejection)}\nsuper();`);
+};
+
+const renderInitializationGuard = (context: ModuleContext, spec: ClassConstructorSpec): string => {
+    const qualified = `${context.namespace.name}.${spec.className}`;
+    const hint = constructionHint(context, spec.klass, spec.callables);
+
+    return renderConstructionGuard(spec, initializationMessage(qualified, hint));
+};
+
+const renderFundamentalGuard = (context: ModuleContext, spec: ClassConstructorSpec): string => {
+    const qualified = `${context.namespace.name}.${spec.className}`;
+    const hint = constructionHint(context, spec.klass, spec.callables);
+
+    return renderConstructionGuard(spec, fundamentalMessage(qualified, hint));
+};
+
+const renderClassConstructor = (context: ModuleContext, spec: ClassConstructorSpec): string | undefined => {
+    const { klass, className, hasParent } = spec;
+
+    if (isFundamentalClass(context, klass)) {
+        return renderFundamentalGuard(context, spec);
+    }
+
+    if (requiresFactoryInitialization(context, klass)) {
+        return renderInitializationGuard(context, spec);
+    }
+
+    if (SINGLETON_ACTIONS.has(`${context.namespace.name}.${klass.name}`)) {
+        context.addRuntimeInternalImport("registerConstructFactory");
+        const target = privateName(className);
+        context.collectRegistration(`registerConstructFactory(${target}, ${target}.get);`);
+
+        return undefined;
+    }
+
     if (!hasParent) {
         return renderRootConstructor(context);
     }
@@ -69,7 +224,7 @@ const renderClassConstructor = (
         return undefined;
     }
 
-    return renderTranslatingConstructor(context, props, className);
+    return renderTranslatingConstructor(context, props, spec);
 };
 
 const renderRootConstructor = (context: ModuleContext): string => {
@@ -92,13 +247,25 @@ const renderConstructBindings = (context: ModuleContext, props: GirProperty[]): 
     return renderBraced(entries.join("\n"));
 };
 
-const renderTranslatingConstructor = (context: ModuleContext, props: GirProperty[], className: string): string => {
-    context.addRuntimeImport("t");
-    context.addRuntimeImport("registerConstructProperties");
-    const bindings = renderConstructBindings(context, props);
-    context.module.appendRegistration(`registerConstructProperties(${className}, ${bindings});`, [className]);
+const renderTranslatingConstructor = (
+    context: ModuleContext,
+    props: GirProperty[],
+    spec: ClassConstructorSpec,
+): string => {
+    const { klass, className } = spec;
+    const required = requiredConstructPropNames(context.library, klass, context.namespace.name);
+    const defaultProps = required.size === 0 ? " = {}" : "";
+    const admitted = props.filter((property) => isEmittableProperty(context.library, property));
 
-    return renderBlock(`constructor(props: ${className}ConstructorProps = {})`, "super(props);");
+    if (admitted.length > 0) {
+        context.addRuntimeImport("t");
+        context.addRuntimeImport("registerConstructProperties");
+        const bindings = renderConstructBindings(context, admitted);
+        const target = privateName(className);
+        context.collectRegistration(`registerConstructProperties(${target}, ${bindings});`);
+    }
+
+    return renderBlock(`constructor(props: ${className}ConstructorProps${defaultProps})`, "super(props);");
 };
 
-export { renderConstructorPropsInterface, renderClassConstructor };
+export { isAbstractClass, isFundamentalClass, renderConstructorPropsInterface, renderClassConstructor };

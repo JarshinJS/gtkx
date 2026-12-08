@@ -1,14 +1,25 @@
 import * as Gio from "@gtkx/gi/gio";
 import * as Gtk from "@gtkx/gi/gtk";
-import { DEFAULT_SOCKET_PATH, ErrorCode, ProtocolConnection, ProtocolError, type Request } from "@gtkx/mcp/internal";
-import { error, errorMessage, info, normalizeError, warn } from "@gtkx/utils";
+import {
+    isConnectionClosedError,
+    type JSONRPCRequest,
+    ProtocolConnection,
+    RECONNECT_DELAY_MS,
+    resolveMcpSocketPath,
+    type Result,
+} from "@gtkx/mcp/internal";
+import { error, errorMessage, info, normalizeError } from "@gtkx/utils";
 import * as net from "node:net";
 import { dispatch } from "./handlers.js";
+import type { TestingModuleLoader } from "./testing-loader.js";
 import { WidgetRegistry } from "./widget-registry.js";
 
 type McpClientOptions = {
     socketPath?: string;
     applicationId: string;
+    lastApplicationError: () => string | null;
+    loadTesting: TestingModuleLoader;
+    reportUncaughtError: (cause: unknown) => void;
 };
 
 type ConnectCallbacks = {
@@ -21,14 +32,8 @@ type ConnectSettler = {
     fail: (error: Error) => void;
 };
 
-const RECONNECT_DELAY_MS = 2000;
 const REGISTER_TIMEOUT_MS = 30_000;
 const DISCONNECT_ERROR_CODES: Set<string> = new Set(["ENOENT", "ECONNREFUSED", "EPIPE", "ECONNRESET"]);
-
-const toResponseError = (error: unknown): { code: number; message: string; data?: unknown } =>
-    error instanceof ProtocolError
-        ? error.toErrorObject()
-        : { code: ErrorCode.INTERNAL_ERROR, message: errorMessage(error) };
 
 const connectSettler = (callbacks: ConnectCallbacks): ConnectSettler => {
     let isSettled = false;
@@ -62,10 +67,16 @@ class McpClient {
     private isStopping = false;
     private pendingConnectReject: ((error: Error) => void) | null = null;
     private registry = new WidgetRegistry();
+    private lastApplicationError: () => string | null;
+    private loadTesting: TestingModuleLoader;
+    private reportUncaughtError: (cause: unknown) => void;
 
     constructor(options: McpClientOptions) {
-        this.socketPath = options.socketPath ?? DEFAULT_SOCKET_PATH;
+        this.socketPath = resolveMcpSocketPath(options.socketPath);
         this.applicationId = options.applicationId;
+        this.lastApplicationError = options.lastApplicationError;
+        this.loadTesting = options.loadTesting;
+        this.reportUncaughtError = options.reportUncaughtError;
     }
 
     private handleClose(): void {
@@ -82,7 +93,7 @@ class McpClient {
     private handleSocketError(socketError: Error): void {
         const code = (socketError as NodeJS.ErrnoException).code;
 
-        if (code !== undefined && DISCONNECT_ERROR_CODES.has(code)) {
+        if (isConnectionClosedError(socketError) || (code !== undefined && DISCONNECT_ERROR_CODES.has(code))) {
             this.scheduleReconnect();
         } else {
             error("Socket error:", socketError.message);
@@ -95,7 +106,9 @@ class McpClient {
             info("Registered with MCP server");
             settle.succeed();
         } catch (registerError) {
-            error("Failed to register with MCP server:", errorMessage(registerError));
+            if (!isConnectionClosedError(registerError)) {
+                error("Failed to register with MCP server:", errorMessage(registerError));
+            }
             settle.fail(normalizeError(registerError));
         }
     }
@@ -119,14 +132,7 @@ class McpClient {
             },
         });
 
-        connection.on("request", (request) => {
-            void this.handleRequest(request);
-        });
-
-        connection.on("invalid", ({ error: parseError }) => {
-            warn(`Received invalid JSON from MCP server: ${parseError.message}`);
-        });
-
+        connection.fallbackRequestHandler = (request) => this.handleRequest(request);
         this.socket = socket;
         this.connection = connection;
     }
@@ -158,35 +164,33 @@ class McpClient {
         );
     }
 
-    private async respondToRequest(request: Request): Promise<void> {
-        const { id, method, params } = request;
-        const connection = this.connection;
+    private handleRequest(request: JSONRPCRequest): Promise<Result> {
+        const defaultApp = Gio.Application.getDefault();
 
-        if (!connection) {
-            return;
+        if (!(defaultApp instanceof Gtk.Application)) {
+            throw new TypeError(this.notRunningMessage());
         }
 
-        try {
-            const defaultApp = Gio.Application.getDefault();
+        this.registry.refresh();
 
-            if (!(defaultApp instanceof Gtk.Application)) {
-                throw new TypeError("Application not initialized");
-            }
-
-            this.registry.refresh();
-            const result = await dispatch(method, params, { app: defaultApp, registry: this.registry });
-            connection.write({ id, result });
-        } catch (dispatchError) {
-            connection.write({ id, error: toResponseError(dispatchError) });
-        }
+        return dispatch(request.method, request.params, {
+            registry: this.registry,
+            loadTesting: this.loadTesting,
+            reportUncaughtError: this.reportUncaughtError,
+        });
     }
 
-    private async handleRequest(request: Request): Promise<void> {
-        try {
-            await this.respondToRequest(request);
-        } catch (requestError) {
-            error("Error handling request:", requestError);
+    private notRunningMessage(): string {
+        const applicationError = this.lastApplicationError();
+
+        if (applicationError === null) {
+            return "Application not initialized";
         }
+
+        return (
+            "The application is not running. The last error gtkx dev reported for it was: " +
+            `${applicationError}\nFix the error and save the file; gtkx dev then restarts the application.`
+        );
     }
 
     async connect(): Promise<void> {
@@ -219,10 +223,8 @@ class McpClient {
             this.reconnectTimer = null;
         }
 
-        this.connection?.rejectPending(new Error("Client disconnected"));
-
         if (this.socket) {
-            this.connection?.write({ id: crypto.randomUUID(), method: "app.unregister" });
+            void Promise.allSettled([this.connection?.send("app.unregister")]);
             this.socket.destroy();
             this.socket = null;
         }

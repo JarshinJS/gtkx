@@ -1,0 +1,25 @@
+{
+    "name": "storybook-example",
+    "version": "0.0.0",
+    "private": true,
+    "license": "MPL-2.0",
+    "description": "Native component stories with controls, actions, and reusable tests",
+    "type": "module",
+    "scripts": {
+        "dev": "gtkx storybook",
+        "test": "vitest run"
+    },
+    "dependencies": {
+        "@gtkx/react": "workspace:*",
+        "@gtkx/storybook": "workspace:*",
+        "react": "catalog:"
+    },
+    "devDependencies": {
+        "@gtkx/cli": "workspace:*",
+        "@gtkx/config": "workspace:*",
+        "@gtkx/testing": "workspace:*",
+        "vite": "catalog:",
+        "vitest": "catalog:"
+    },
+    "author": "GTKX <hello@gtkx.dev>"
+}

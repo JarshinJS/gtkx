@@ -1,12 +1,12 @@
 import type { Config } from "@gtkx/config";
+import type { ExternalTool } from "@gtkx/utils";
+import type { ResolvedApplicationIcon } from "../internal/icon-path.js";
 
 type DeployConfig = NonNullable<Config["deploy"]>;
+type DeployArchName = NonNullable<DeployConfig["architectures"]>[number];
 type DeployTargetName = NonNullable<DeployConfig["targets"]>[number];
-type PackageFamily = "arch" | "debian" | "fedora" | "suse" | "unknown";
 
-type DeployTool = {
-    command: string;
-    purpose: string;
+type DeployTool = ExternalTool & {
     isOptional: boolean;
     isPresent?: () => boolean;
 };
@@ -93,7 +93,7 @@ type DeployArch = {
     rpm: string;
     flatpak: string;
     appimage: string;
-    node: string;
+    node: DeployArchName;
 };
 
 type DeployPaths = {
@@ -106,15 +106,14 @@ type DeployPaths = {
     overlay: string;
     targets: string;
     output: string;
-    dataDir: string | null;
-    iconsDir: string | null;
-    iconFile: string | null;
+    applicationIcon: ResolvedApplicationIcon;
     licenseFile: string | null;
     schemaFiles: string[];
 };
 
 type DeploySettings = {
     applicationId: string;
+    configFile: string;
     binaryName: string;
     name: string;
     genericName: string | null;
@@ -145,6 +144,7 @@ type DeploySettings = {
     arch: DeployArch;
     paths: DeployPaths;
     libraries: string[];
+    sharedLibraries: Record<string, string[]>;
     minimumLibraryVersions: Record<string, string>;
     deploy: DeployConfig;
 };
@@ -153,7 +153,7 @@ type DeployPayload = {
     settings: DeploySettings;
     node: NodeRuntime | null;
     stage: StagedFile[];
-    notices: NoticeSection[];
+    notices: Record<DeployTargetName, NoticeSection[]>;
     overlays: Record<DeployTargetName, StagedFile[]>;
 };
 
@@ -170,13 +170,15 @@ type DeployArtifact = {
 type DeployTarget = {
     name: DeployTargetName;
     prefix: string;
+    isHostOnly: boolean;
     tools: DeployTool[];
-    render: (payload: DeployPayload) => DeployManifest[];
+    render: (payload: DeployPayload) => Promise<DeployManifest[]>;
     pack: (payload: DeployPayload, manifests: DeployManifest[]) => Promise<DeployArtifact[]>;
 };
 
 export type {
     DeployArch,
+    DeployArchName,
     DeployArtifact,
     DeployConfig,
     DeployDesktopAction,
@@ -196,6 +198,5 @@ export type {
     NodeRuntime,
     Notice,
     NoticeSection,
-    PackageFamily,
     StagedFile,
 };

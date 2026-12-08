@@ -1,3 +1,4 @@
+import * as Adw from "@gtkx/gi/adw";
 import * as Gtk from "@gtkx/gi/gtk";
 import type {
     ByRoleOptions,
@@ -6,12 +7,14 @@ import type {
     MatcherOptions,
     NormalizerFn,
     QueryFamilies,
+    WaitForOptions,
 } from "./types.js";
 import { buildQueries, type BuiltQueries, type QueryAllBy } from "./build-queries.js";
 import { multipleFoundError, notFoundError } from "./errors.js";
 import { getDefaultNormalizer } from "./normalize.js";
 import { type Container, findAll, traverse } from "./traversal.js";
 import {
+    buildInaccessibilityCheck,
     getWidgetAccessibleName,
     getWidgetBusyState,
     getWidgetDescription,
@@ -26,7 +29,6 @@ import {
     getWidgetPressedState,
     getWidgetSelectedState,
     getWidgetValueText,
-    isInaccessible,
     isWidgetChecked,
     isWidgetValueMatch,
     namingLabelText,
@@ -39,7 +41,7 @@ type BuiltinQueries = QueryFamilies<[container: Container]>;
 const roleQueries = nameQueryFamily(
     "Role",
     queryAllByRole,
-    buildQueries<[role: Gtk.AccessibleRole, options?: ByRoleOptions]>(
+    buildQueries<[role: Gtk.AccessibleRole, options?: ByRoleOptions<Gtk.Widget>], Gtk.Widget>(
         queryAllByRole,
         (container, matches, role, options) =>
             multipleFoundError(container, { queryType: "role", role, options }, matches),
@@ -50,7 +52,7 @@ const roleQueries = nameQueryFamily(
 const labelTextQueries = nameQueryFamily(
     "LabelText",
     queryAllByLabelText,
-    buildQueries<[text: Matcher, options?: MatcherOptions]>(
+    buildQueries<[text: Matcher, options?: MatcherOptions<Gtk.Widget>], Gtk.Widget>(
         queryAllByLabelText,
         (container, matches, text) => multipleFoundError(container, { queryType: "labelText", text }, matches),
         (container, text) => notFoundError(container, { queryType: "labelText", text }),
@@ -60,7 +62,7 @@ const labelTextQueries = nameQueryFamily(
 const textQueries = nameQueryFamily(
     "Text",
     queryAllByText,
-    buildQueries<[text: Matcher, options?: MatcherOptions]>(
+    buildQueries<[text: Matcher, options?: MatcherOptions<Gtk.Widget>], Gtk.Widget>(
         queryAllByText,
         (container, matches, text) => multipleFoundError(container, { queryType: "text", text }, matches),
         (container, text) => notFoundError(container, { queryType: "text", text }),
@@ -70,7 +72,7 @@ const textQueries = nameQueryFamily(
 const nameQueries = nameQueryFamily(
     "Name",
     queryAllByName,
-    buildQueries<[name: Matcher, options?: MatcherOptions]>(
+    buildQueries<[name: Matcher, options?: MatcherOptions<Gtk.Widget>], Gtk.Widget>(
         queryAllByName,
         (container, matches, name) => multipleFoundError(container, { queryType: "name", name }, matches),
         (container, name) => notFoundError(container, { queryType: "name", name }),
@@ -80,7 +82,7 @@ const nameQueries = nameQueryFamily(
 const placeholderTextQueries = nameQueryFamily(
     "PlaceholderText",
     queryAllByPlaceholderText,
-    buildQueries<[text: Matcher, options?: MatcherOptions]>(
+    buildQueries<[text: Matcher, options?: MatcherOptions<Gtk.Widget>], Gtk.Widget>(
         queryAllByPlaceholderText,
         (container, matches, text) => multipleFoundError(container, { queryType: "placeholderText", text }, matches),
         (container, text) => notFoundError(container, { queryType: "placeholderText", text }),
@@ -90,7 +92,7 @@ const placeholderTextQueries = nameQueryFamily(
 const displayValueQueries = nameQueryFamily(
     "DisplayValue",
     queryAllByDisplayValue,
-    buildQueries<[value: Matcher, options?: MatcherOptions]>(
+    buildQueries<[value: Matcher, options?: MatcherOptions<Gtk.Widget>], Gtk.Widget>(
         queryAllByDisplayValue,
         (container, matches, value) => multipleFoundError(container, { queryType: "displayValue", value }, matches),
         (container, value) => notFoundError(container, { queryType: "displayValue", value }),
@@ -107,159 +109,112 @@ const builtinQueries = {
 } as BuiltinQueries;
 
 /**
- * Returns the single mapped widget with a matching accessible role and options, or null when none
- * match. Widgets that are not mapped are never matched. Throws when more than one matches.
+ * Queries one mapped widget by accessible role. An Adwaita dialog matches only once its content is shown, which
+ * libadwaita does a frame after the dialog opens.
  */
 const queryByRole: BuiltinQueries["queryByRole"] = builtinQueries.queryByRole;
 /**
- * Returns every mapped widget with a matching accessible role and options. Widgets that are not
- * mapped are never matched. Throws when none match.
+ * Gets all mapped widgets with an accessible role. An Adwaita dialog matches only once its content is shown, which
+ * libadwaita does a frame after the dialog opens.
  */
 const getAllByRole: BuiltinQueries["getAllByRole"] = builtinQueries.getAllByRole;
 /**
- * Returns the single mapped widget with a matching accessible role and options. Widgets that are not
- * mapped are never matched. Throws when none or more than one matches.
+ * Gets one mapped widget by accessible role. An Adwaita dialog matches only once its content is shown, which libadwaita
+ * does a frame after the dialog opens.
  */
 const getByRole: BuiltinQueries["getByRole"] = builtinQueries.getByRole;
 /**
- * Waits for and returns every mapped widget with a matching accessible role and options, retrying
- * until at least one appears or the timeout elapses. Widgets that are not mapped are never matched.
+ * Finds all mapped widgets with an accessible role. Wait options follow the query options, as in Testing Library, or go
+ * inside them, as in `findAllByRole(container, Gtk.AccessibleRole.BUTTON, { name: "Save", timeout: 3000 })`; the
+ * separate argument wins. An Adwaita dialog matches only once its content is shown, which libadwaita does a frame after
+ * the dialog opens, so a dialog it returns can be queried right away.
  */
 const findAllByRole: BuiltinQueries["findAllByRole"] = builtinQueries.findAllByRole;
 /**
- * Waits for and returns the single mapped widget with a matching accessible role and options,
- * retrying until it appears or the timeout elapses. Widgets that are not mapped are never matched.
- * Rejects when none or more than one matches.
+ * Finds one mapped widget by accessible role. Wait options follow the query options, as in Testing Library, or go
+ * inside them, as in `findByRole(container, Gtk.AccessibleRole.BUTTON, { name: "Save", timeout: 3000 })`; the separate
+ * argument wins. An Adwaita dialog matches only once its content is shown, which libadwaita does a frame after the
+ * dialog opens, so a dialog it returns can be queried right away.
  */
 const findByRole: BuiltinQueries["findByRole"] = builtinQueries.findByRole;
-/**
- * Returns the single mapped widget with matching associated label text, or null when none match.
- * Widgets that are not mapped are never matched. Throws when more than one matches.
- */
+/** Queries one mapped widget by label text. */
 const queryByLabelText: BuiltinQueries["queryByLabelText"] = builtinQueries.queryByLabelText;
-/**
- * Returns every mapped widget with matching associated label text. Widgets that are not mapped are
- * never matched. Throws when none match.
- */
+/** Gets all mapped widgets with label text. */
 const getAllByLabelText: BuiltinQueries["getAllByLabelText"] = builtinQueries.getAllByLabelText;
-/**
- * Returns the single mapped widget with matching associated label text. Widgets that are not mapped
- * are never matched. Throws when none or more than one matches.
- */
+/** Gets one mapped widget by label text. */
 const getByLabelText: BuiltinQueries["getByLabelText"] = builtinQueries.getByLabelText;
 /**
- * Waits for and returns every mapped widget with matching associated label text, retrying until at
- * least one appears or the timeout elapses. Widgets that are not mapped are never matched.
+ * Finds all mapped widgets with label text. Wait options follow the query options, as in Testing Library, or go inside
+ * them, as in `findAllByLabelText(container, "Name", { timeout: 3000 })`; the separate argument wins.
  */
 const findAllByLabelText: BuiltinQueries["findAllByLabelText"] = builtinQueries.findAllByLabelText;
 /**
- * Waits for and returns the single mapped widget with matching associated label text, retrying until
- * it appears or the timeout elapses. Widgets that are not mapped are never matched. Rejects when
- * none or more than one matches.
+ * Finds one mapped widget by label text. Wait options follow the query options, as in Testing Library, or go inside
+ * them, as in `findByLabelText(container, "Name", { timeout: 3000 })`; the separate argument wins.
  */
 const findByLabelText: BuiltinQueries["findByLabelText"] = builtinQueries.findByLabelText;
-/**
- * Returns the single mapped widget with matching rendered text content, or null when none match.
- * Widgets that are not mapped are never matched. Throws when more than one matches.
- */
+/** Queries one mapped widget by rendered text. */
 const queryByText: BuiltinQueries["queryByText"] = builtinQueries.queryByText;
-/**
- * Returns every mapped widget with matching rendered text content. Widgets that are not mapped are
- * never matched. Throws when none match.
- */
+/** Gets all mapped widgets with rendered text. */
 const getAllByText: BuiltinQueries["getAllByText"] = builtinQueries.getAllByText;
-/**
- * Returns the single mapped widget with matching rendered text content. Widgets that are not mapped
- * are never matched. Throws when none or more than one matches.
- */
+/** Gets one mapped widget by rendered text. */
 const getByText: BuiltinQueries["getByText"] = builtinQueries.getByText;
 /**
- * Waits for and returns every mapped widget with matching rendered text content, retrying until at
- * least one appears or the timeout elapses. Widgets that are not mapped are never matched.
+ * Finds all mapped widgets with rendered text. Wait options follow the query options, as in Testing Library, or go
+ * inside them, as in `findAllByText(container, "Save", { timeout: 3000 })`; the separate argument wins.
  */
 const findAllByText: BuiltinQueries["findAllByText"] = builtinQueries.findAllByText;
 /**
- * Waits for and returns the single mapped widget with matching rendered text content, retrying until
- * it appears or the timeout elapses. Widgets that are not mapped are never matched. Rejects when
- * none or more than one matches.
+ * Finds one mapped widget by rendered text. Wait options follow the query options, as in Testing Library, or go inside
+ * them, as in `findByText(container, "Save", { timeout: 3000 })`; the separate argument wins.
  */
 const findByText: BuiltinQueries["findByText"] = builtinQueries.findByText;
-/**
- * Returns the single mapped widget with a matching widget name, or null when none match. Widgets
- * that are not mapped are never matched. Throws when more than one matches.
- */
+/** Queries one mapped widget by GTK name. */
 const queryByName: BuiltinQueries["queryByName"] = builtinQueries.queryByName;
-/**
- * Returns every mapped widget with a matching widget name. Widgets that are not mapped are never
- * matched. Throws when none match.
- */
+/** Gets all mapped widgets with a GTK name. */
 const getAllByName: BuiltinQueries["getAllByName"] = builtinQueries.getAllByName;
-/**
- * Returns the single mapped widget with a matching widget name. Widgets that are not mapped are
- * never matched. Throws when none or more than one matches.
- */
+/** Gets one mapped widget by GTK name. */
 const getByName: BuiltinQueries["getByName"] = builtinQueries.getByName;
 /**
- * Waits for and returns every mapped widget with a matching widget name, retrying until at least one
- * appears or the timeout elapses. Widgets that are not mapped are never matched.
+ * Finds all mapped widgets with a GTK name. Wait options follow the query options, as in Testing Library, or go inside
+ * them, as in `findAllByName(container, "save-button", { timeout: 3000 })`; the separate argument wins.
  */
 const findAllByName: BuiltinQueries["findAllByName"] = builtinQueries.findAllByName;
 /**
- * Waits for and returns the single mapped widget with a matching widget name, retrying until it
- * appears or the timeout elapses. Widgets that are not mapped are never matched. Rejects when none
- * or more than one matches.
+ * Finds one mapped widget by GTK name. Wait options follow the query options, as in Testing Library, or go inside them,
+ * as in `findByName(container, "save-button", { timeout: 3000 })`; the separate argument wins.
  */
 const findByName: BuiltinQueries["findByName"] = builtinQueries.findByName;
-/**
- * Returns the single mapped widget with matching placeholder text, or null when none match. Widgets
- * that are not mapped are never matched. Throws when more than one matches.
- */
+/** Queries one mapped widget by placeholder text. */
 const queryByPlaceholderText: BuiltinQueries["queryByPlaceholderText"] = builtinQueries.queryByPlaceholderText;
-/**
- * Returns every mapped widget with matching placeholder text. Widgets that are not mapped are never
- * matched. Throws when none match.
- */
+/** Gets all mapped widgets with placeholder text. */
 const getAllByPlaceholderText: BuiltinQueries["getAllByPlaceholderText"] = builtinQueries.getAllByPlaceholderText;
-/**
- * Returns the single mapped widget with matching placeholder text. Widgets that are not mapped are
- * never matched. Throws when none or more than one matches.
- */
+/** Gets one mapped widget by placeholder text. */
 const getByPlaceholderText: BuiltinQueries["getByPlaceholderText"] = builtinQueries.getByPlaceholderText;
 /**
- * Waits for and returns every mapped widget with matching placeholder text, retrying until at least
- * one appears or the timeout elapses. Widgets that are not mapped are never matched.
+ * Finds all mapped widgets with placeholder text. Wait options follow the query options, as in Testing Library, or go
+ * inside them, as in `findAllByPlaceholderText(container, "Search", { timeout: 3000 })`; the separate argument wins.
  */
 const findAllByPlaceholderText: BuiltinQueries["findAllByPlaceholderText"] = builtinQueries.findAllByPlaceholderText;
 /**
- * Waits for and returns the single mapped widget with matching placeholder text, retrying until it
- * appears or the timeout elapses. Widgets that are not mapped are never matched. Rejects when none
- * or more than one matches.
+ * Finds one mapped widget by placeholder text. Wait options follow the query options, as in Testing Library, or go
+ * inside them, as in `findByPlaceholderText(container, "Search", { timeout: 3000 })`; the separate argument wins.
  */
 const findByPlaceholderText: BuiltinQueries["findByPlaceholderText"] = builtinQueries.findByPlaceholderText;
-/**
- * Returns the single mapped widget with a matching display value, or null when none match. Widgets
- * that are not mapped are never matched. Throws when more than one matches.
- */
+/** Queries one mapped widget by display value. */
 const queryByDisplayValue: BuiltinQueries["queryByDisplayValue"] = builtinQueries.queryByDisplayValue;
-/**
- * Returns every mapped widget with a matching display value. Widgets that are not mapped are never
- * matched. Throws when none match.
- */
+/** Gets all mapped widgets with a display value. */
 const getAllByDisplayValue: BuiltinQueries["getAllByDisplayValue"] = builtinQueries.getAllByDisplayValue;
-/**
- * Returns the single mapped widget with a matching display value. Widgets that are not mapped are
- * never matched. Throws when none or more than one matches.
- */
+/** Gets one mapped widget by display value. */
 const getByDisplayValue: BuiltinQueries["getByDisplayValue"] = builtinQueries.getByDisplayValue;
 /**
- * Waits for and returns every mapped widget with a matching display value, retrying until at least
- * one appears or the timeout elapses. Widgets that are not mapped are never matched.
+ * Finds all mapped widgets with a display value. Wait options follow the query options, as in Testing Library, or go
+ * inside them, as in `findAllByDisplayValue(container, "Ada", { timeout: 3000 })`; the separate argument wins.
  */
 const findAllByDisplayValue: BuiltinQueries["findAllByDisplayValue"] = builtinQueries.findAllByDisplayValue;
 /**
- * Waits for and returns the single mapped widget with a matching display value, retrying until it
- * appears or the timeout elapses. Widgets that are not mapped are never matched. Rejects when none
- * or more than one matches.
+ * Finds one mapped widget by display value. Wait options follow the query options, as in Testing Library, or go inside
+ * them, as in `findByDisplayValue(container, "Ada", { timeout: 3000 })`; the separate argument wins.
  */
 const findByDisplayValue: BuiltinQueries["findByDisplayValue"] = builtinQueries.findByDisplayValue;
 
@@ -273,8 +228,8 @@ const buildNormalizer = (options?: MatcherOptions): NormalizerFn => {
     if (trim !== undefined || collapseWhitespace !== undefined) {
         throw new Error(
             "trim and collapseWhitespace are not supported with a normalizer. " +
-            "If you want to use the default trim and collapseWhitespace logic in your normalizer, " +
-            "use \"getDefaultNormalizer({ trim, collapseWhitespace })\" and compose that into your normalizer",
+                "If you want to use the default trim and collapseWhitespace logic in your normalizer, " +
+                'use "getDefaultNormalizer({ trim, collapseWhitespace })" and compose that into your normalizer',
         );
     }
 
@@ -380,25 +335,45 @@ const hasMatchingAccessibleStates = (widget: Gtk.Widget, options: ByRoleOptions)
     hasMatchingDescriptionState(widget, options) &&
     hasMatchingValueState(widget, options);
 
-const isMatchingWidgetType = (widget: Gtk.Widget, options?: MatcherOptions): boolean =>
-    options?.as === undefined || widget instanceof options.as;
+const isDialogContentShown = (widget: Gtk.Widget): boolean => {
+    if (!(widget instanceof Adw.Dialog)) {
+        return true;
+    }
 
-const hasMatchingByRoleOptions = (widget: Gtk.Widget, options?: ByRoleOptions): boolean => {
+    const child = widget.getChild();
+
+    return child === null || child.getMapped();
+};
+
+const isMatchingWidgetType = <T extends Gtk.Accessible>(
+    widget: Gtk.Widget,
+    options?: MatcherOptions<T>,
+): widget is Gtk.Widget & T => options?.as === undefined || widget instanceof options.as;
+
+const hasMatchingAccessibleOptions = (widget: Gtk.Widget, options?: ByRoleOptions): boolean => {
     if (!options) {
         return true;
     }
 
-    return (
-        isMatchingWidgetType(widget, options) &&
-        hasMatchingAccessibleName(widget, options) &&
-        hasMatchingAccessibleStates(widget, options)
-    );
+    return hasMatchingAccessibleName(widget, options) && hasMatchingAccessibleStates(widget, options);
 };
 
-function nameQueryFamily<Args extends unknown[]>(
+function withWaitForOptions<Expected, Result>(
+    find: (container: Container, expected: Expected, options?: MatcherOptions<Gtk.Widget>) => Promise<Result>,
+) {
+    return (
+        container: Container,
+        expected: Expected,
+        options?: MatcherOptions<Gtk.Widget>,
+        waitForOptions?: WaitForOptions,
+    ): Promise<Result> =>
+        find(container, expected, waitForOptions === undefined ? options : { ...options, ...waitForOptions });
+}
+
+function nameQueryFamily<Expected, Element extends Gtk.Accessible>(
     suffix: string,
-    queryAllBy: QueryAllBy<Args>,
-    built: BuiltQueries<Args>,
+    queryAllBy: QueryAllBy<[expected: Expected, options?: MatcherOptions<Gtk.Widget>], Element>,
+    built: BuiltQueries<[expected: Expected, options?: MatcherOptions<Gtk.Widget>], Element>,
 ): Record<string, unknown> {
     const [queryBy, getAllBy, getBy, findAllBy, findBy] = built;
 
@@ -407,27 +382,34 @@ function nameQueryFamily<Args extends unknown[]>(
         [`queryAllBy${suffix}`]: queryAllBy,
         [`getBy${suffix}`]: getBy,
         [`getAllBy${suffix}`]: getAllBy,
-        [`findBy${suffix}`]: findBy,
-        [`findAllBy${suffix}`]: findAllBy,
+        [`findBy${suffix}`]: withWaitForOptions(findBy),
+        [`findAllBy${suffix}`]: withWaitForOptions(findAllBy),
     };
 }
 
 /**
  * Finds every widget under the container whose accessible role matches `role` and that satisfies the given options.
  * Widgets that are not mapped are never matched, and widgets excluded from the accessibility tree are
- * skipped unless `options.hidden` is set.
+ * skipped unless `options.hidden` is set. An Adwaita dialog matches once its content is shown, which
+ * libadwaita does a frame after the dialog opens.
  * @param container Widget subtree to search.
  * @param role Accessible role to match.
  * @param options Additional accessible name, state, and value constraints.
  * @returns Every matching widget, or an empty array when none match.
  */
-function queryAllByRole(
+function queryAllByRole<T extends Gtk.Accessible = Gtk.Widget>(
     container: Container,
     role: Gtk.AccessibleRole,
-    options?: ByRoleOptions,
-): Gtk.Widget[] {
-    return findAll(container, (widget) => {
-        if (widget.getAccessibleRole() !== role) {
+    options?: ByRoleOptions<T>,
+): T[] {
+    const isInaccessible = buildInaccessibilityCheck();
+
+    const matches = findAll(container, (widget) => {
+        if (widget.getAccessibleRole() !== role || !isDialogContentShown(widget)) {
+            return false;
+        }
+
+        if (!isMatchingWidgetType(widget, options)) {
             return false;
         }
 
@@ -435,8 +417,10 @@ function queryAllByRole(
             return false;
         }
 
-        return hasMatchingByRoleOptions(widget, options);
+        return hasMatchingAccessibleOptions(widget, options);
     });
+
+    return matches.filter((widget): widget is Gtk.Widget & T => isMatchingWidgetType(widget, options));
 }
 
 const collectMnemonicMatch = (
@@ -458,9 +442,10 @@ const collectMnemonicMatch = (
 };
 
 const labellingText = (widget: Gtk.Widget): string | null => {
-    const ownLabel = widget.getAccessibleRole() === Gtk.AccessibleRole.LABEL ? null : getWidgetOwnLabel(widget);
+    const ownLabel = getWidgetOwnLabel(widget);
+    const isOwnText = widget.getAccessibleRole() === Gtk.AccessibleRole.LABEL && ownLabel === namingLabelText(widget);
 
-    return ownLabel ?? getWidgetExternalLabelText(widget);
+    return (isOwnText ? null : ownLabel) ?? getWidgetExternalLabelText(widget);
 };
 
 const collectLabelMatches = (
@@ -490,14 +475,21 @@ const collectLabelMatches = (
  * @param options Text matching options.
  * @returns Every matching widget, or an empty array when none match.
  */
-function queryAllByLabelText(container: Container, text: Matcher, options?: MatcherOptions): Gtk.Widget[] {
+function queryAllByLabelText<T extends Gtk.Accessible = Gtk.Widget>(
+    container: Container,
+    text: Matcher,
+    options?: MatcherOptions<T>,
+): T[] {
     const results: Set<Gtk.Widget> = new Set();
+    const widgets = new Set(traverse(container));
 
-    for (const widget of traverse(container)) {
+    for (const widget of widgets) {
         collectLabelMatches(results, widget, text, options);
     }
 
-    return [...results].filter((widget) => isMatchingWidgetType(widget, options));
+    return [...results].filter(
+        (widget): widget is Gtk.Widget & T => widgets.has(widget) && isMatchingWidgetType(widget, options),
+    );
 }
 
 /**
@@ -507,12 +499,18 @@ function queryAllByLabelText(container: Container, text: Matcher, options?: Matc
  * @param options Text matching options.
  * @returns Every matching widget, or an empty array when none match.
  */
-function queryAllByText(container: Container, text: Matcher, options?: MatcherOptions): Gtk.Widget[] {
-    return findAll(
+function queryAllByText<T extends Gtk.Accessible = Gtk.Widget>(
+    container: Container,
+    text: Matcher,
+    options?: MatcherOptions<T>,
+): T[] {
+    const matches = findAll(
         container,
         (widget) =>
             isMatchingWidgetType(widget, options) && isTextMatch(getWidgetLabelText(widget), text, widget, options),
     );
+
+    return matches.filter((widget): widget is Gtk.Widget & T => isMatchingWidgetType(widget, options));
 }
 
 /**
@@ -522,11 +520,17 @@ function queryAllByText(container: Container, text: Matcher, options?: MatcherOp
  * @param options Text matching options.
  * @returns Every matching widget, or an empty array when none match.
  */
-function queryAllByName(container: Container, name: Matcher, options?: MatcherOptions): Gtk.Widget[] {
-    return findAll(
+function queryAllByName<T extends Gtk.Accessible = Gtk.Widget>(
+    container: Container,
+    name: Matcher,
+    options?: MatcherOptions<T>,
+): T[] {
+    const matches = findAll(
         container,
         (widget) => isMatchingWidgetType(widget, options) && isTextMatch(getWidgetName(widget), name, widget, options),
     );
+
+    return matches.filter((widget): widget is Gtk.Widget & T => isMatchingWidgetType(widget, options));
 }
 
 /**
@@ -536,17 +540,19 @@ function queryAllByName(container: Container, name: Matcher, options?: MatcherOp
  * @param options Text matching options.
  * @returns Every matching widget, or an empty array when none match.
  */
-function queryAllByPlaceholderText(
+function queryAllByPlaceholderText<T extends Gtk.Accessible = Gtk.Widget>(
     container: Container,
     text: Matcher,
-    options?: MatcherOptions,
-): Gtk.Widget[] {
-    return findAll(
+    options?: MatcherOptions<T>,
+): T[] {
+    const matches = findAll(
         container,
         (widget) =>
             isMatchingWidgetType(widget, options) &&
             isTextMatch(getWidgetPlaceholderText(widget), text, widget, options),
     );
+
+    return matches.filter((widget): widget is Gtk.Widget & T => isMatchingWidgetType(widget, options));
 }
 
 /**
@@ -556,13 +562,18 @@ function queryAllByPlaceholderText(
  * @param options Text matching options.
  * @returns Every matching widget, or an empty array when none match.
  */
-function queryAllByDisplayValue(container: Container, value: Matcher, options?: MatcherOptions): Gtk.Widget[] {
-    return findAll(
+function queryAllByDisplayValue<T extends Gtk.Accessible = Gtk.Widget>(
+    container: Container,
+    value: Matcher,
+    options?: MatcherOptions<T>,
+): T[] {
+    const matches = findAll(
         container,
         (widget) =>
-            isMatchingWidgetType(widget, options) &&
-            isTextMatch(getWidgetDisplayValue(widget), value, widget, options),
+            isMatchingWidgetType(widget, options) && isTextMatch(getWidgetDisplayValue(widget), value, widget, options),
     );
+
+    return matches.filter((widget): widget is Gtk.Widget & T => isMatchingWidgetType(widget, options));
 }
 
 export {

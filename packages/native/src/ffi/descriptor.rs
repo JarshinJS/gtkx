@@ -3,13 +3,17 @@ use std::cell::Cell;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
+use crate::api::bind::FunctionSignature;
 use crate::ffi::codec::{
-    ArrayBounds, ArrayCodec, ArrayKind, BigIntCodec, BooleanCodec, BoxedCodec, BufferCodec,
-    CallbackCodec, CallbackScope, Codec, DestroyNotifyKind, EnumFlagsCodec, EnumFlagsKind,
-    FloatCodec, FundamentalCodec, HashTableCodec, IntegerCodec, LeaseAction, LeaseCodec,
-    ObjectCodec, Ownership, RefCodec, ResourceAction, ResourceCodec, StringCodec, StructCodec,
-    UnicharCodec, VoidCodec,
+    ArrayBounds, ArrayCodec, ArrayKind, BigIntCodec, BoxedCodec, BoxedTypeSource, BufferCodec,
+    BytesCodec, CallbackCodec, CallbackReleasePolicy, CallbackScope, Codec, DestroyNotifyKind,
+    ElementOwnership, Encoder, FloatCodec, FundamentalCodec, HashTableCodec, IntegerCodec, Lending,
+    MatchInfoCodec, ObjectCodec, Ownership, RefCodec, StructCodec, VoidCodec,
 };
+use crate::ffi::lifecycle::{
+    FunctionResolver, RecordConverter, RecordConverterOptions, TypeResolver,
+};
+use crate::ffi::match_info::MatchInfoPlan;
 
 const MAX_DESCRIPTOR_DEPTH: u32 = 32;
 
@@ -65,7 +69,7 @@ impl FromNapiValue for Descriptors {
     }
 }
 
-fn string_length(length: Option<i64>) -> Result<Option<usize>> {
+fn byte_capacity(length: Option<i64>) -> Result<Option<usize>> {
     let Some(length) = length else {
         return Ok(None);
     };
@@ -76,6 +80,62 @@ fn string_length(length: Option<i64>) -> Result<Option<usize>> {
             format!("A string length must not be negative, got {length}"),
         )
     })
+}
+
+fn record_abi_fields(
+    fields: Option<Descriptors>,
+    size: Option<u32>,
+    ownership: Ownership,
+    caller_allocated: bool,
+) -> Result<Option<Vec<Codec>>> {
+    let Some(fields) = fields else {
+        return Ok(None);
+    };
+    let invalid = |message: &str| Error::new(Status::InvalidArg, message);
+    let size = size
+        .filter(|&size| size > 0)
+        .ok_or_else(|| invalid("A record passed by value requires a positive native size"))?;
+    if !ownership.is_borrowed() || caller_allocated {
+        return Err(invalid(
+            "A record passed by value requires borrowed input ownership",
+        ));
+    }
+    let fields = fields
+        .0
+        .into_iter()
+        .map(Descriptor::into_codec)
+        .collect::<Result<Vec<_>>>()?;
+    if fields.is_empty()
+        || !fields.iter().all(|field| {
+            matches!(
+                field,
+                Codec::Integer(_) | Codec::BigInt(_) | Codec::Float(_) | Codec::Buffer(_)
+            )
+        })
+    {
+        return Err(invalid(
+            "Record ABI fields must describe nonempty scalar or pointer storage",
+        ));
+    }
+    let mut layout = libffi::middle::Type::structure(fields.iter().map(Encoder::libffi_type));
+    layout
+        .struct_offsets(libffi::low::ffi_abi_FFI_DEFAULT_ABI)
+        .map_err(|error| {
+            Error::new(
+                Status::InvalidArg,
+                format!("Invalid record ABI layout: {error:?}"),
+            )
+        })?;
+    let native_size = unsafe { (*layout.as_raw_ptr()).size };
+    if native_size != size as usize {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!(
+                "Record ABI layout occupies {native_size} bytes, but its native size is {size}"
+            ),
+        ));
+    }
+    Ok(Some(fields))
 }
 
 /// Describes how a single native value (a function argument, a return value, or a struct field)
@@ -93,71 +153,108 @@ pub enum Descriptor {
     Uint16,
     Int32,
     Uint32,
-    Int64,
-    Uint64,
-    Bigint64,
-    Biguint64,
+    Bigint64 {
+        is_direct_word: bool,
+    },
+    Biguint64 {
+        is_direct_word: bool,
+        /// The value is a `GType`, so it encodes only as 0 or the id of a registered type.
+        is_type: Option<bool>,
+    },
     Float32,
     Float64,
-    Enum {
-        shared_library: String,
-        get_type_fn_name: String,
-        is_signed: bool,
-    },
-    Flags {
-        shared_library: String,
-        get_type_fn_name: String,
-        is_signed: bool,
-        mask: Option<u32>,
-    },
-    Boolean,
-    String {
+    Bytes {
         ownership: Ownership,
         length: Option<i64>,
+        /// Whether the instance holding the slot owns the string in it, so that a write releases
+        /// what it displaces. Set only on record fields GIR spells as a non-`const` `char *`.
+        has_owned_storage: bool,
     },
     Object {
         ownership: Ownership,
-        is_call_scoped: Option<bool>,
+        is_call_scoped: bool,
+        #[napi(ts_type = "() => bigint")]
+        type_resolver: Option<TypeResolver>,
     },
-    Unichar,
     Void,
-    Buffer,
+    /// An opaque pointer: a typed array's memory, a native handle, or null. With full ownership a
+    /// decoded handle owns its instance, and an encoded one must: the callee takes the instance
+    /// over and the handle ends, so a lent handle or a typed array is refused.
+    Buffer {
+        ownership: Ownership,
+    },
+    /// A `GMatchInfo` whose subject is retained in a private boxed holder. The optional index
+    /// names an enclosing outbound call's buffer argument, including in callback descriptors.
+    /// Inputs must be borrowed; full ownership is supported for received values only.
+    /// Array and hash table elements cannot use this descriptor.
+    MatchInfo {
+        ownership: Ownership,
+        subject_arg_index: Option<u32>,
+    },
     Boxed {
         ownership: Ownership,
         type_name: String,
-        shared_library: Option<String>,
-        get_type_fn_name: Option<String>,
-        free_fn_name: Option<String>,
-        is_caller_allocated: Option<bool>,
+        #[napi(ts_type = "() => bigint")]
+        type_resolver: TypeResolver,
+        has_type_getter: bool,
+        #[napi(ts_type = "() => ExternalObject<Handle>")]
+        free_resolver: Option<FunctionResolver>,
+        is_caller_allocated: bool,
+        /// The record's layout size, which bounds field access through a decoded value.
         size: Option<u32>,
-        is_inline: Option<bool>,
+        is_inline: bool,
+        is_value_safe: bool,
+        /// Copying an instance references it rather than duplicating it, so a callback may keep one
+        /// it is lent.
+        is_ref_counted: Option<bool>,
+        /// Native field layout for a record passed by value as a function input.
+        #[napi(ts_type = "Array<Descriptor>")]
+        abi_fields: Option<Descriptors>,
     },
     Struct {
         ownership: Ownership,
+        /// The record's layout size, which bounds field access through a decoded value. A record
+        /// whose layout is also value safe is copied byte for byte instead of borrowed.
         size: Option<u32>,
-        is_caller_allocated: Option<bool>,
-        is_inline: Option<bool>,
+        is_caller_allocated: bool,
+        is_inline: bool,
+        #[napi(ts_type = "() => ExternalObject<Handle>")]
+        copy_resolver: Option<FunctionResolver>,
+        #[napi(ts_type = "() => ExternalObject<Handle>")]
+        free_resolver: Option<FunctionResolver>,
+        copy_converter: Option<RecordConverterOptions>,
+        is_value_safe: bool,
+        /// Native field layout for a record passed by value as a function input.
+        #[napi(ts_type = "Array<Descriptor>")]
+        abi_fields: Option<Descriptors>,
     },
     Fundamental {
         ownership: Ownership,
-        shared_library: String,
-        ref_fn_name: String,
-        unref_fn_name: String,
-        type_name: Option<String>,
-        is_caller_allocated: Option<bool>,
-        is_inline: Option<bool>,
+        #[napi(ts_type = "() => ExternalObject<Handle>")]
+        ref_resolver: Option<FunctionResolver>,
+        #[napi(ts_type = "() => ExternalObject<Handle>")]
+        unref_resolver: Option<FunctionResolver>,
+        unref_label: String,
+        is_caller_allocated: bool,
+        is_inline: bool,
+        is_value_safe: bool,
+        /// The declared type, whose instance size bounds field access through a decoded value.
+        #[napi(ts_type = "() => bigint")]
+        type_resolver: Option<TypeResolver>,
     },
     Array {
         #[napi(ts_type = "Descriptor")]
         item_descriptor: NestedDescriptor,
         array_kind: ArrayKind,
         ownership: Ownership,
+        element_ownership: ElementOwnership,
         base_param_index: Option<u32>,
         size_param_index: Option<u32>,
         fixed_size: Option<u32>,
         element_size: Option<u32>,
-        is_bytes: Option<bool>,
-        is_caller_allocated: Option<bool>,
+        is_bytes: bool,
+        is_caller_allocated: bool,
+        is_zero_terminated: bool,
     },
     Hashtable {
         #[napi(ts_type = "Descriptor")]
@@ -167,46 +264,74 @@ pub enum Descriptor {
         ownership: Ownership,
     },
     Callback {
-        #[napi(ts_type = "Array<Descriptor>")]
-        arg_descriptors: Descriptors,
-        #[napi(ts_type = "Descriptor")]
-        return_descriptor: NestedDescriptor,
-        has_destroy: Option<bool>,
-        destroy_kind: Option<DestroyNotifyKind>,
-        has_user_data: Option<bool>,
-        user_data_index: Option<u32>,
-        can_throw: Option<bool>,
-        scope: Option<CallbackScope>,
+        #[napi(ts_type = "ExternalObject<FunctionSignature>")]
+        signature: FunctionSignature,
+        has_destroy: bool,
+        destroy_kind: DestroyNotifyKind,
+        has_user_data: bool,
+        scope: CallbackScope,
+        release_with_completion: bool,
     },
     Ref {
         #[napi(ts_type = "Descriptor")]
         inner_descriptor: NestedDescriptor,
-        inout: Option<bool>,
+        inout: bool,
     },
-    Lease {
-        #[napi(ts_type = "Descriptor")]
-        inner_descriptor: NestedDescriptor,
-        #[napi(ts_type = "'result' | 'end' | 'guard' | 'access' | 'alias'")]
-        action: String,
-        shared_library: String,
-        release_fn_name: String,
-        owner_param_index: Option<u32>,
-        get_user_data_fn_name: Option<String>,
-        set_user_data_fn_name: Option<String>,
-    },
-    Resource {
-        #[napi(ts_type = "Descriptor")]
-        inner_descriptor: NestedDescriptor,
-        #[napi(ts_type = "'result' | 'end'")]
-        action: String,
-        shared_library: String,
-        release_fn_name: String,
-    },
+}
+
+fn callback_lifetime(
+    scope: &CallbackScope,
+    has_destroy: bool,
+    has_user_data: bool,
+    release_with_completion: bool,
+) -> Result<CallbackReleasePolicy> {
+    if *scope == CallbackScope::Notified && !has_destroy {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "A notified callback requires a destroy notifier",
+        ));
+    }
+    if release_with_completion
+        && (*scope != CallbackScope::Forever || has_destroy || !has_user_data)
+    {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "A completion-tied callback requires retained scope, user data and no destroy notifier",
+        ));
+    }
+    let policy = if release_with_completion {
+        CallbackReleasePolicy::AsyncCompletion
+    } else {
+        CallbackReleasePolicy::Scope
+    };
+    Ok(policy)
 }
 
 impl NestedDescriptor {
     fn into_codec(self) -> Result<Box<Codec>> {
         Ok(Box::new((*self.0).into_codec()?))
+    }
+
+    fn into_hash_table_key(self) -> Result<Box<Codec>> {
+        let codec = self.into_container_item()?;
+        if matches!(codec.as_ref(), Codec::BigInt(kind) if !kind.is_direct_word()) {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "BigInt GHashTable keys have no supported storage contract",
+            ));
+        }
+        Ok(codec)
+    }
+
+    fn into_container_item(self) -> Result<Box<Codec>> {
+        let codec = self.into_codec()?;
+        if MatchInfoPlan::contains(&codec) {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "MatchInfo cannot be used in array or hash table descriptors",
+            ));
+        }
+        Ok(codec)
     }
 }
 
@@ -219,116 +344,127 @@ impl Descriptor {
             Self::Uint16 => Codec::Integer(IntegerCodec::U16),
             Self::Int32 => Codec::Integer(IntegerCodec::I32),
             Self::Uint32 => Codec::Integer(IntegerCodec::U32),
-            Self::Int64 => Codec::Integer(IntegerCodec::I64),
-            Self::Uint64 => Codec::Integer(IntegerCodec::U64),
-            Self::Bigint64 => Codec::BigInt(BigIntCodec::I64),
-            Self::Biguint64 => Codec::BigInt(BigIntCodec::U64),
+            Self::Bigint64 { is_direct_word } => Codec::BigInt(if is_direct_word {
+                BigIntCodec::I64Word
+            } else {
+                BigIntCodec::I64
+            }),
+            Self::Biguint64 {
+                is_direct_word,
+                is_type,
+            } => Codec::BigInt(match (is_type == Some(true), is_direct_word) {
+                (true, _) => BigIntCodec::Type,
+                (false, true) => BigIntCodec::U64Word,
+                (false, false) => BigIntCodec::U64,
+            }),
             Self::Float32 => Codec::Float(FloatCodec::F32),
             Self::Float64 => Codec::Float(FloatCodec::F64),
-            Self::Boolean => Codec::Boolean(BooleanCodec),
-            Self::Unichar => Codec::Unichar(UnicharCodec),
             Self::Void => Codec::Void(VoidCodec),
-            Self::Buffer => Codec::Buffer(BufferCodec),
-            Self::Enum {
-                shared_library,
-                get_type_fn_name,
-                is_signed,
-            } => Self::enum_flags(
-                EnumFlagsKind::Enum,
-                shared_library,
-                get_type_fn_name,
-                is_signed,
-                None,
-            ),
-            Self::Flags {
-                shared_library,
-                get_type_fn_name,
-                is_signed,
-                mask,
-            } => Self::enum_flags(
-                EnumFlagsKind::Flags,
-                shared_library,
-                get_type_fn_name,
-                is_signed,
-                mask,
-            ),
-            Self::String { ownership, length } => Codec::String(StringCodec {
+            Self::Buffer { ownership } => Codec::Buffer(BufferCodec { ownership }),
+            Self::MatchInfo {
                 ownership,
-                length: string_length(length)?,
+                subject_arg_index,
+            } => Codec::MatchInfo(MatchInfoCodec {
+                ownership,
+                subject_arg_index: subject_arg_index.map(|index| index as usize),
+            }),
+            Self::Bytes {
+                ownership,
+                length,
+                has_owned_storage,
+            } => Codec::Bytes(BytesCodec {
+                ownership,
+                length: byte_capacity(length)?,
+                has_owned_storage,
             }),
             Self::Object {
                 ownership,
                 is_call_scoped,
-            } => Codec::Object(ObjectCodec {
-                ownership,
-                is_call_scoped: is_call_scoped.unwrap_or(false),
-            }),
+                type_resolver,
+            } => Codec::Object(ObjectCodec::new(ownership, is_call_scoped, type_resolver)),
+            other => other.into_instance_codec()?,
+        })
+    }
+
+    /// Builds the codec of a descriptor whose value is an instance somebody owns, which the
+    /// descriptor names the copy and release functions of.
+    fn into_instance_codec(self) -> Result<Codec> {
+        Ok(match self {
             Self::Boxed {
                 ownership,
                 type_name,
-                shared_library,
-                get_type_fn_name,
-                free_fn_name,
+                type_resolver,
+                has_type_getter,
+                free_resolver,
                 is_caller_allocated,
                 size,
                 is_inline,
+                is_value_safe,
+                is_ref_counted,
+                abi_fields,
             } => Codec::Boxed(BoxedCodec {
                 ownership,
+                lending: if is_ref_counted.unwrap_or(false) || type_name == "GError" {
+                    Lending::Copy
+                } else {
+                    Lending::Borrow
+                },
                 type_name,
-                shared_library,
-                get_type_fn_name,
-                free_fn_name,
-                caller_allocated: is_caller_allocated.unwrap_or(false),
+                type_resolver,
+                type_source: if has_type_getter {
+                    BoxedTypeSource::TypeGetter
+                } else {
+                    BoxedTypeSource::RegisteredName
+                },
+                free_resolver,
+                caller_allocated: is_caller_allocated,
                 size: size.map(|n| n as usize),
-                inline: is_inline.unwrap_or(false),
+                inline: is_inline,
+                value_safe: is_value_safe,
+                abi_fields: record_abi_fields(abi_fields, size, ownership, is_caller_allocated)?,
             }),
             Self::Struct {
                 ownership,
                 size,
                 is_caller_allocated,
                 is_inline,
+                copy_resolver,
+                free_resolver,
+                copy_converter,
+                is_value_safe,
+                abi_fields,
             } => Codec::Struct(StructCodec {
                 ownership,
                 size: size.map(|n| n as usize),
-                caller_allocated: is_caller_allocated.unwrap_or(false),
-                inline: is_inline.unwrap_or(false),
+                caller_allocated: is_caller_allocated,
+                inline: is_inline,
+                copy_resolver,
+                free_resolver,
+                copy_converter: copy_converter.map(RecordConverter::new).transpose()?,
+                value_safe: is_value_safe,
+                abi_fields: record_abi_fields(abi_fields, size, ownership, is_caller_allocated)?,
             }),
             Self::Fundamental {
                 ownership,
-                shared_library,
-                ref_fn_name,
-                unref_fn_name,
-                type_name: _,
+                ref_resolver,
+                unref_resolver,
+                unref_label,
                 is_caller_allocated,
                 is_inline,
+                is_value_safe,
+                type_resolver,
             } => Codec::Fundamental(FundamentalCodec {
                 ownership,
-                shared_library,
-                ref_fn_name,
-                unref_fn_name,
-                caller_allocated: is_caller_allocated.unwrap_or(false),
-                inline: is_inline.unwrap_or(false),
+                ref_resolver,
+                unref_resolver,
+                unref_label,
+                caller_allocated: is_caller_allocated,
+                inline: is_inline,
+                value_safe: is_value_safe,
+                type_resolver,
             }),
             nested => nested.into_nested_codec()?,
         })
-    }
-
-    pub(crate) fn into_non_call_codec(self, context: &str) -> Result<Codec> {
-        let codec = self.into_codec()?;
-        if codec.contains_lease() {
-            return Err(Error::new(
-                Status::InvalidArg,
-                format!("{context} cannot use lease descriptors"),
-            ));
-        }
-        if codec.contains_resource() {
-            return Err(Error::new(
-                Status::InvalidArg,
-                format!("{context} cannot use resource descriptors"),
-            ));
-        }
-
-        Ok(codec)
     }
 
     fn into_nested_codec(self) -> Result<Codec> {
@@ -337,15 +473,17 @@ impl Descriptor {
                 item_descriptor,
                 array_kind,
                 ownership,
+                element_ownership,
                 base_param_index,
                 size_param_index,
                 fixed_size,
                 element_size,
                 is_bytes,
                 is_caller_allocated,
+                is_zero_terminated,
             } => {
                 let mut codec = ArrayCodec::new(
-                    item_descriptor.into_codec()?,
+                    item_descriptor.into_container_item()?,
                     array_kind,
                     ownership,
                     ArrayBounds {
@@ -354,10 +492,14 @@ impl Descriptor {
                         fixed_size,
                     },
                     element_size.map(|n| n as usize),
-                    is_bytes.unwrap_or(false),
+                    is_bytes,
+                    element_ownership,
                 )
                 .map_err(|error| Error::from_reason(error.to_string()))?;
-                if is_caller_allocated.unwrap_or(false) {
+                if is_zero_terminated {
+                    codec = codec.zero_terminated();
+                }
+                if is_caller_allocated {
                     codec = codec
                         .caller_allocated()
                         .map_err(|error| Error::from_reason(error.to_string()))?;
@@ -368,138 +510,35 @@ impl Descriptor {
                 key_descriptor,
                 value_descriptor,
                 ownership,
-            } => Self::hash_table_codec(key_descriptor, value_descriptor, ownership)?,
+            } => Codec::HashTable(HashTableCodec {
+                key_codec: key_descriptor.into_hash_table_key()?,
+                value_codec: value_descriptor.into_container_item()?,
+                ownership,
+            }),
             Self::Callback {
-                arg_descriptors,
-                return_descriptor,
+                signature,
                 has_destroy,
                 destroy_kind,
                 has_user_data,
-                user_data_index,
-                can_throw,
                 scope,
+                release_with_completion,
             } => {
-                let has_destroy = has_destroy.unwrap_or(false);
-                let has_user_data = has_user_data.unwrap_or(false);
+                let release_policy =
+                    callback_lifetime(&scope, has_destroy, has_user_data, release_with_completion)?;
                 Codec::Callback(CallbackCodec {
-                    arg_codecs: arg_descriptors
-                        .0
-                        .into_iter()
-                        .map(Self::into_codec)
-                        .collect::<Result<Vec<_>>>()?,
-                    return_codec: return_descriptor.into_codec()?,
+                    signature,
                     has_destroy,
-                    destroy_kind: destroy_kind.unwrap_or_default(),
+                    destroy_kind,
                     has_user_data,
-                    user_data_index: user_data_index.map(|n| n as usize),
-                    can_throw: can_throw.unwrap_or(false),
-                    scope: Self::callback_scope(scope, has_destroy, has_user_data),
+                    scope,
+                    release_policy,
                 })
             }
             Self::Ref {
                 inner_descriptor,
                 inout,
-            } => Self::ref_codec(inner_descriptor, inout)?,
-            Self::Lease {
-                inner_descriptor,
-                action,
-                shared_library,
-                release_fn_name,
-                owner_param_index,
-                get_user_data_fn_name,
-                set_user_data_fn_name,
-            } => Codec::Lease(
-                LeaseCodec::new(
-                    *inner_descriptor.into_codec()?,
-                    LeaseAction::parse(&action)
-                        .map_err(|error| Error::from_reason(error.to_string()))?,
-                    shared_library,
-                    release_fn_name,
-                    owner_param_index.map(|index| index as usize),
-                    get_user_data_fn_name,
-                    set_user_data_fn_name,
-                )
-                .map_err(|error| Error::from_reason(error.to_string()))?,
-            ),
-            Self::Resource {
-                inner_descriptor,
-                action,
-                shared_library,
-                release_fn_name,
-            } => Self::resource_codec(inner_descriptor, &action, shared_library, release_fn_name)?,
+            } => Codec::Ref(RefCodec::new(*inner_descriptor.into_codec()?, inout)?),
             _ => unreachable!("descriptors without nested descriptors are handled by into_codec"),
         })
-    }
-
-    fn enum_flags(
-        kind: EnumFlagsKind,
-        shared_library: String,
-        get_type_fn_name: String,
-        is_signed: bool,
-        mask: Option<u32>,
-    ) -> Codec {
-        Codec::EnumFlags(EnumFlagsCodec {
-            kind,
-            shared_library,
-            get_type_fn_name,
-            storage: if is_signed {
-                IntegerCodec::I32
-            } else {
-                IntegerCodec::U32
-            },
-            mask,
-        })
-    }
-
-    fn resource_codec(
-        inner_descriptor: NestedDescriptor,
-        action: &str,
-        shared_library: String,
-        release_fn_name: String,
-    ) -> Result<Codec> {
-        Ok(Codec::Resource(
-            ResourceCodec::new(
-                *inner_descriptor.into_codec()?,
-                ResourceAction::parse(action)
-                    .map_err(|error| Error::from_reason(error.to_string()))?,
-                shared_library,
-                release_fn_name,
-            )
-            .map_err(|error| Error::from_reason(error.to_string()))?,
-        ))
-    }
-
-    fn hash_table_codec(
-        key_descriptor: NestedDescriptor,
-        value_descriptor: NestedDescriptor,
-        ownership: Ownership,
-    ) -> Result<Codec> {
-        Ok(Codec::HashTable(HashTableCodec {
-            key_codec: key_descriptor.into_codec()?,
-            value_codec: value_descriptor.into_codec()?,
-            ownership,
-        }))
-    }
-
-    fn ref_codec(inner_descriptor: NestedDescriptor, inout: Option<bool>) -> Result<Codec> {
-        Ok(Codec::Ref(RefCodec::new(
-            *inner_descriptor.into_codec()?,
-            inout.unwrap_or(false),
-        )?))
-    }
-
-    fn callback_scope(
-        scope: Option<CallbackScope>,
-        has_destroy: bool,
-        has_user_data: bool,
-    ) -> CallbackScope {
-        if !has_user_data && !has_destroy {
-            return CallbackScope::Forever;
-        }
-        match scope {
-            Some(scope) => scope,
-            None if has_destroy => CallbackScope::Notified,
-            None => CallbackScope::Call,
-        }
     }
 }

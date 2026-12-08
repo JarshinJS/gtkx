@@ -1,3 +1,4 @@
+import type { Config } from "@gtkx/config";
 import type * as GObject from "@gtkx/gi/gobject";
 
 /** The props of a host element or node, as React passes them through the reconciler. */
@@ -11,93 +12,85 @@ type PlaceInfo = {
     index: number;
     /** Object of the preceding child in the slot, or null when the child comes first. */
     sibling: GObject.Object | null;
+    /** Objects in this slot, in their current JSX order. */
+    children: readonly GObject.Object[];
     /** Object adopted for this child by an earlier attach, or null before it has one. */
     adopted: GObject.Object | null;
     /** Props of the child element. */
     props: Props;
-    /** Value `initialize` returned for this behavior on the parent. */
-    context: unknown;
 };
 
 /** Per-child values a slot hook receives while removing one child. */
 type DetachInfo = {
+    index: number;
     /** Name of the slot the child is leaving. */
     slot: string;
     /** Object the container adopted for this child, or null when it adopted none. */
     adopted: GObject.Object | null;
     /** Props of the child element. */
     props: Props;
-    /** Value `initialize` returned for this behavior on the parent. */
-    context: unknown;
+    /** Objects the same behavior keeps attached in this slot after the child leaves, in their JSX order. */
+    remaining: readonly GObject.Object[];
+    /** Whether the parent is being removed with the child, rather than the child leaving a parent that stays. */
+    isParentRemoved: boolean;
 };
 
+type ProjectElementConfig = NonNullable<NonNullable<Config["elements"]>["config"]>[string];
+
 /**
- * Customizes how one element type places children and applies props. Hooks other than `create` receive the
- * GObject instance; `update` and `flush` also take the private per-node context `initialize` built, and
- * `attach`, `reorder` and `detach` read it off their info object. Subtypes inherit a type's behaviors,
- * except for `create`, which is consulted only for the type it is registered on.
+ * Hooks that customize how elements of one GLib type are built, place their children and apply their props.
+ *
+ * @typeParam T The GObject class the hooks receive, such as `Gtk.Window`.
+ * @typeParam P The element's props, such as `GtkWindowProps`. It types the props `create` and `update` receive, and
+ * the prop names `update` returns and `constructOnly` lists. A prop that `P` does not declare still reads as
+ * `unknown`.
  */
-type ElementBehavior<T extends GObject.Object = GObject.Object> = {
+type ElementBehavior<T extends GObject.Object = GObject.Object, P extends object = Props> = {
     /** Builds the GObject from its construct props, for types whose constructor does more than set properties. */
-    create?: (props: Props) => GObject.Object;
-    /** Builds the private per-node context the other hooks receive, once per node. */
-    initialize?: (object: T) => unknown;
+    create?: (props: P & Props) => GObject.Object;
     /** Places a child, claiming it by returning anything other than `undefined`. */
     attach?: (object: T, child: GObject.Object, info: PlaceInfo) => unknown;
-    /** Moves an already-attached child; without it, the whole slot is detached and re-attached in order. */
+    /**
+     * Moves an already-attached child. Without it, a child inserted before the end is attached after the others, and
+     * at the end of the commit the children from the first one out of order onwards are detached and re-attached in
+     * order, once for the whole commit; the widget among them that held the focus takes it back.
+     */
     reorder?: (object: T, child: GObject.Object, info: PlaceInfo) => unknown;
     /** Removes a child this behavior attached. */
     detach?: (object: T, child: GObject.Object, info: DetachInfo) => void;
     /** Returns the object the container adopts for a child, overriding whatever `attach` returned. */
     resolve?: (object: T, child: GObject.Object) => GObject.Object | null;
-    /** Applies changed props and returns the names it consumed, which are then not set as GObject properties. */
-    update?: (object: T, prev: Props, next: Props, context: unknown) => Iterable<string> | undefined;
-    /** Runs after the commit that touched the node, once every child has been placed. */
-    flush?: (object: T, context: unknown) => void;
-    /** Releases whatever `initialize` or a later hook acquired, once the node is destroyed. */
-    teardown?: (object: T, context: unknown) => void;
-    /** Props to withhold from the constructor, leaving them for a later hook to apply. */
-    deferred?: string[];
+    /**
+     * Applies changed props and returns the names it consumed, which are then not set as GObject properties.
+     * A prop that no behavior consumes and that is not a property of the element throws.
+     */
+    update?: (object: T, prev: P & Props, next: P & Props) => Iterable<keyof P & string> | undefined;
     /**
      * Props the behavior can only apply while the element is being built, because the library exposes no
      * counterpart to whatever applied them. Changing one after it has been applied throws instead of
      * silently applying the new value on top of the old.
      */
-    constructOnly?: string[];
+    constructOnly?: (keyof P & string)[];
 };
 
 /** A named export in a module, referenced as plain data (the module is never imported at runtime). */
-type ModuleExport = {
-    /** Specifier the export is imported from. */
-    module: string;
-    /** Identifier the module exports it under. */
-    export: string;
-};
+type ModuleExport = NonNullable<ProjectElementConfig["component"]>;
+type ElementPropsExport = NonNullable<ProjectElementConfig["props"]>;
 
-/**
- * How one GLib type is rendered. `component`, `props` and `omittedProps` are inert at runtime; they are
- * read only by codegen.
- */
-type ElementConfig<T extends GObject.Object = GObject.Object> = {
-    /** The element has no GObject of its own; its parent container creates one, as it does for pages. */
-    isLazy?: boolean;
-    /** Behaviors bound to the type, consulted in registration order and inherited by its subtypes. */
+/** How one GLib type is rendered. */
+type ElementConfig<T extends GObject.Object = GObject.Object> = ProjectElementConfig & {
+    /**
+     * Behaviors bound to the type, inherited by its subtypes. A child is offered to the behaviors of the element's
+     * own type first, then to those of its interfaces and ancestor classes; within one type, project behaviors come
+     * before the built-in ones, each in registration order. The first behavior whose `attach` returns anything other
+     * than `undefined` places it. Among GTKX's built-in slots for one prop, the slot declared for the child's most
+     * specific type places it.
+     */
     behaviors?: ElementBehavior<T>[];
-    /** Component that wraps the generated element. */
-    component?: ModuleExport;
-    /** Base props interface the generated props extend. */
-    props?: ModuleExport;
-    /** GObject properties to leave out of the generated props, such as those a behavior writes from children. */
-    omittedProps?: string[];
 };
 
-/**
- * Every registered element config, keyed by GLib type name. Adwaita entries appear once `@gtkx/react/adw`
- * is loaded.
- */
+/** Every registered element config, keyed by GLib type name. */
 const ELEMENTS: Record<string, ElementConfig> = {};
-
-const deferredProps = (behavior: ElementBehavior): string[] => behavior.deferred ?? [];
 
 const mergeBehaviors = (base: ElementConfig, added: ElementBehavior[], isPrepended: boolean): ElementBehavior[] => {
     const baseBehaviors = base.behaviors ?? [];
@@ -127,8 +120,8 @@ const mergeConfigEntry = (base: ElementConfig, added: ElementConfig<never>, isPr
 /**
  * Merges maps of {@link ElementConfig} keyed by GLib type name into one, concatenating each type's
  * behaviors and omitted props in the order the maps are given (an earlier map's behaviors come first),
- * taking the last component and props seen, and marking a type lazy if any map does. Use it to combine
- * an app's element config with its behaviors.
+ * taking the last component and props seen, and marking a type lazy if any map does. Use it in the module that
+ * `elements.behaviors` names to include the behaviors a component library exports beside the app's own.
  */
 const mergeElementConfigs = (...maps: Record<string, ElementConfig<never>>[]): Record<string, ElementConfig> => {
     const merged: Record<string, ElementConfig> = {};
@@ -142,26 +135,25 @@ const mergeElementConfigs = (...maps: Record<string, ElementConfig<never>>[]): R
     return merged;
 };
 
-const registerElements = (
-    map: Record<string, ElementConfig<never>>,
-    options: { isPrepended?: boolean } = {},
-): void => {
+const registerElements = (map: Record<string, ElementConfig<never>>, options: { isPrepended?: boolean } = {}): void => {
     for (const [type, config] of Object.entries(map)) {
         ELEMENTS[type] = mergeConfigEntry(ELEMENTS[type] ?? {}, config, options.isPrepended === true);
     }
 };
 
 /**
- * Identity helper that types the module named by `elements.behaviors` in `gtkx.config.ts`, enabling
- * editor autocompletion and type checking. Key each entry by GLib type name and write each behavior
- * with {@link defineBehavior} so its hooks receive the concrete GObject class.
+ * Identity helper that types the module named by `elements.behaviors` in `gtkx.config.ts`, or the map a
+ * component library exports for apps to include there, enabling editor autocompletion and type checking. Key
+ * each entry by GLib type name and write each behavior with {@link defineBehavior} so its hooks receive the
+ * concrete GObject class.
  */
 const defineElements = (elements: Record<string, ElementConfig<never>>): Record<string, ElementConfig<never>> =>
     elements;
 
 /**
  * Types one behavior against the GObject class it applies to, so every hook's object parameter is
- * inferred rather than annotated by hand. Pass the class as the type argument.
+ * inferred rather than annotated by hand. Pass the class as the first type argument, and the element's props as the
+ * second to type the props the hooks receive and the prop names they return.
  *
  * ```ts
  * defineElements({
@@ -169,26 +161,25 @@ const defineElements = (elements: Record<string, ElementConfig<never>>): Record<
  * });
  * ```
  */
-const defineBehavior = <T extends GObject.Object>(hooks: ElementBehavior<T>): ElementBehavior<never> => hooks;
+const defineBehavior = <T extends GObject.Object, P extends object = Props>(
+    hooks: ElementBehavior<T, P>,
+): ElementBehavior<never> => hooks as ElementBehavior<never>;
 
 const forTypes = (types: string[], config: ElementConfig<never>): Record<string, ElementConfig<never>> =>
     Object.fromEntries(types.map((type) => [type, config]));
 
-const internal = (name: string): ModuleExport => ({ module: "@gtkx/react/internal", export: name });
-
 export {
     ELEMENTS,
-    deferredProps,
     mergeElementConfigs,
     registerElements,
     defineElements,
     defineBehavior,
     forTypes,
-    internal,
     type Props,
     type PlaceInfo,
     type DetachInfo,
     type ElementBehavior,
     type ModuleExport,
+    type ElementPropsExport,
     type ElementConfig,
 };

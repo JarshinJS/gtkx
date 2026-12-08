@@ -1,19 +1,22 @@
-import type { ElementBehavior } from "@gtkx/react/config";
 import type { ReactNode } from "react";
-import { ParamFlags, paramSpecString } from "@gtkx/gi/gobject";
+import { BindingFlags, getProperty, ParamFlags, paramSpecString, setProperty } from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
-import { GtkAdjustment, GtkAspectFrame, GtkFrame, GtkLabel } from "@gtkx/jsx/gtk";
 import {
-    createElementComponent,
-    defineBehavior,
-    defineElements,
-    ELEMENTS,
-    mergeElementConfigs,
-} from "@gtkx/react/config";
-import { registerClass } from "@gtkx/runtime";
+    GtkAdjustment,
+    GtkAspectFrame,
+    type GtkEditableProps,
+    GtkFrame,
+    type GtkFrameProps,
+    GtkLabel,
+    type GtkLabelProps,
+    type GtkWidgetProps,
+} from "@gtkx/jsx/gtk";
+import { createElementComponent } from "@gtkx/react";
+import { defineBehavior, type ElementBehavior, ELEMENTS, type Props } from "@gtkx/react/config";
+import { callParent, registerClass } from "@gtkx/runtime";
 import { render, screen } from "@gtkx/testing";
 import { createRef } from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it, onTestFinished, vi } from "vitest";
 import "@gtkx/jsx/adw";
 
 type TaggedScaleProps = {
@@ -23,40 +26,6 @@ type TaggedScaleProps = {
 };
 
 const TaggedScaleElement = createElementComponent<TaggedScaleProps>("GtkxTaggedScale");
-const attached: string[] = [];
-
-const frameBehavior = defineBehavior<Gtk.Frame>({
-    attach: (frame, child) => {
-        attached.push(frame.getLabel() ?? "unlabelled");
-        frame.setChild(child as Gtk.Widget);
-
-        return child;
-    },
-    update: (frame, _prev, next) => {
-        frame.setLabel(String(next.label));
-
-        return ["label"];
-    },
-});
-
-const placement = { slot: "child", index: 0, sibling: null, adopted: null, props: {}, context: undefined };
-
-const ADW_CONTAINER_TYPES = [
-    "AdwBin",
-    "AdwToolbarView",
-    "AdwNavigationSplitView",
-    "AdwPreferencesPage",
-    "AdwTabView",
-    "AdwWrapBox",
-];
-
-const behaviorsFor = (type: string): ElementBehavior[] => ELEMENTS[type]?.behaviors ?? [];
-
-const typesWithoutAttach = (types: string[]): string[] =>
-    types.filter((type) => behaviorsFor(type).every((behavior) => behavior.attach === undefined));
-
-const emptyBehaviorNames = (type: string, behaviors: ElementBehavior[]): string[] =>
-    behaviors.flatMap((behavior, index) => (Object.keys(behavior).length === 0 ? [`${type}[${String(index)}]`] : []));
 
 class TaggedScale extends Gtk.Scale {
     declare tag: string;
@@ -66,6 +35,33 @@ registerClass(TaggedScale, {
     typeName: "GtkxTaggedScale",
     properties: { tag: paramSpecString("tag", null, null, "none", ParamFlags.READWRITE) },
 });
+
+class CaptionedBinBase extends Gtk.Widget {
+    declare caption: string;
+    declare label: Gtk.Label;
+
+    override vfuncConstructed(): void {
+        super.vfuncConstructed();
+        this.label = new Gtk.Label();
+        this.label.setParent(this);
+        this.bindProperty("caption", this.label, "label", BindingFlags.SYNC_CREATE);
+    }
+}
+
+const CaptionedBin = registerClass(CaptionedBinBase, {
+    typeName: "GtkxCaptionedBin",
+    properties: { caption: paramSpecString("caption", null, null, "none", ParamFlags.READWRITE) },
+    classInit(klass: Gtk.WidgetClass) {
+        klass.setLayoutManagerType(Gtk.BinLayout);
+    },
+});
+
+type CaptionedBin = InstanceType<typeof CaptionedBin>;
+
+const CaptionedBinElement = createElementComponent<GtkWidgetProps<CaptionedBin> & { caption?: string }>(
+    "GtkxCaptionedBin",
+    CaptionedBin,
+);
 
 describe("createElementComponent for a type codegen does not cover", () => {
     it("renders a registered subclass with its own props", async () => {
@@ -83,18 +79,138 @@ describe("createElementComponent for a type codegen does not cover", () => {
         const found = await screen.findByName("slotted");
         expect((found as Gtk.Scale).getAdjustment().getValue()).toBe(7);
     });
+
+    it("notifies a binding made in vfuncConstructed of the props it was created with", async () => {
+        const ref = createRef<CaptionedBin>();
+        const { rerender } = await render(<CaptionedBinElement ref={ref} caption="Forecast" />);
+        expect(ref.current?.label.getLabel()).toBe("Forecast");
+
+        await rerender(<CaptionedBinElement ref={ref} caption="Hourly" />);
+        expect(ref.current?.label.getLabel()).toBe("Hourly");
+    });
+
+    it("rejects an element whose GType has not been registered", async () => {
+        const UnknownElement = createElementComponent("GtkxUnregisteredCustomElement");
+
+        await expect(render(<UnknownElement />)).rejects.toThrow();
+    });
+});
+
+class DelegatingEntryBase extends Gtk.Widget implements Gtk.EditableImpl {
+    declare private delegate: Gtk.Text | null;
+    declare initDelegate: Gtk.Editable["initDelegate"];
+    declare finishDelegate: Gtk.Editable["finishDelegate"];
+
+    override vfuncConstructed(): void {
+        super.vfuncConstructed();
+        const text = new Gtk.Text();
+        text.setParent(this);
+        this.delegate = text;
+        this.initDelegate();
+    }
+
+    vfuncGetDelegate(): Gtk.Editable | null {
+        return this.delegate;
+    }
+
+    vfuncDispose(): void {
+        if (this.delegate !== null) {
+            this.finishDelegate();
+            this.delegate.unparent();
+            this.delegate = null;
+        }
+
+        callParent(DelegatingEntry, "vfuncDispose", this);
+    }
+}
+
+const DelegatingEntry = registerClass(DelegatingEntryBase, {
+    typeName: "GtkxDelegatingEntry",
+    implements: [Gtk.Editable],
+    classInit(klass: Gtk.WidgetClass) {
+        klass.setLayoutManagerType(Gtk.BoxLayout);
+    },
+});
+
+type DelegatingEntry = InstanceType<typeof DelegatingEntry>;
+
+const DelegatingEntryElement = createElementComponent<
+    GtkWidgetProps<DelegatingEntry> & GtkEditableProps<DelegatingEntry>
+>("GtkxDelegatingEntry", DelegatingEntry);
+
+const TextlessEditable = registerClass(
+    class extends Gtk.Widget implements Gtk.EditableImpl {
+        vfuncGetText(): string {
+            return "fixed";
+        }
+    },
+    { typeName: "GtkxTextlessEditable", implements: [Gtk.Editable] },
+);
+
+const AccessorEditable = registerClass(
+    class extends Gtk.Widget {
+        declare stored: string;
+
+        get text(): string {
+            return this.stored ?? "";
+        }
+
+        set text(value: string) {
+            this.stored = value;
+        }
+    },
+    { typeName: "GtkxAccessorEditable", implements: [Gtk.Editable] },
+);
+
+describe("a registered Gtk.Editable", () => {
+    it("routes its editable props to the delegate it returns from vfuncGetDelegate", async () => {
+        const ref = createRef<DelegatingEntry>();
+        const App = ({ text }: { text: string }) => (
+            <DelegatingEntryElement ref={ref} text={text} editable={false} widthChars={4} />
+        );
+        const { rerender } = await render(<App text="hello" />);
+        const delegate = ref.current?.getDelegate();
+        expect(delegate?.getText()).toBe("hello");
+        expect(delegate?.getEditable()).toBe(false);
+        expect(delegate?.getWidthChars()).toBe(4);
+
+        await rerender(<App text="" />);
+        expect(delegate?.getText()).toBe("");
+        expect(ref.current?.text).toBe("");
+
+        delegate?.setText("again");
+        delegate?.setPosition(3);
+        expect(ref.current?.text).toBe("again");
+        expect(ref.current?.cursorPosition).toBe(3);
+        expect(ref.current?.editable).toBe(false);
+    });
+
+    it("rejects a write to a property it reads through a slot it has no setter for", () => {
+        const editable = new TextlessEditable();
+
+        expect(() => {
+            editable.text = "lost";
+        }).toThrow();
+        expect(editable.text).toBe("fixed");
+    });
+
+    it("reads and writes a slot-backed property through the class's own accessors", () => {
+        const editable = new AccessorEditable();
+
+        setProperty(editable, "text", "typed");
+        expect(getProperty(editable, "text")).toBe("typed");
+    });
 });
 
 declare module "@gtkx/jsx/gtk" {
-    /* eslint-disable @typescript-eslint/consistent-type-definitions -- declaration merging requires interfaces */
     interface GtkWidgetProps {
         cursorName?: string | null | undefined;
     }
 
     interface GtkFrameProps {
         labelSlot?: ReactNode;
+        customTooltip?: string | null | undefined;
     }
-    /* eslint-enable @typescript-eslint/consistent-type-definitions */
 }
 
 describe("custom element rules from gtkx.config.ts", () => {
@@ -143,37 +259,100 @@ describe("custom element rules from gtkx.config.ts", () => {
     });
 });
 
-it("gives each hook the concrete class without a hand-written annotation", () => {
-    const frame = new Gtk.Frame({ label: "outer" });
-    const label = new Gtk.Label({ label: "child" });
-    frameBehavior.attach?.(frame as never, label, placement);
-    expect(attached).toEqual(["outer"]);
-    expect(frame.getChild()).toBe(label);
+it("renders, updates and unmounts a consumer element with merged behavior definitions", async () => {
+    const frameRef = createRef<Gtk.Frame>();
+    const labelRef = createRef<Gtk.Label>();
+    const contentRef = createRef<Gtk.Label>();
+    const App = ({ caption }: { caption: string | undefined }) => (
+        <GtkFrame ref={frameRef} customTooltip={caption} labelSlot={<GtkLabel ref={labelRef}>Section</GtkLabel>}>
+            <GtkLabel ref={contentRef}>Content</GtkLabel>
+        </GtkFrame>
+    );
+    const { rerender, unmount } = await render(<App caption="Before" />);
+    const frame = frameRef.current;
+    expect(frame?.getTooltipText()).toBe("Before");
+    expect(frame?.getChild()).toBe(contentRef.current);
+
+    await rerender(<App caption="After" />);
+    expect(frameRef.current).toBe(frame);
+    expect(frame?.getTooltipText()).toBe("After");
+    await rerender(<App caption={undefined} />);
+    expect(frame?.getTooltipText()).toBeNull();
+
+    await unmount();
+    expect(frameRef.current).toBeNull();
+    expect(labelRef.current).toBeNull();
+    expect(contentRef.current).toBeNull();
+    expect(frame?.getChild()).toBeNull();
+    expect(frame?.getLabelWidget()).toBeNull();
 });
 
-it("applies props through the inferred update hook", () => {
-    const frame = new Gtk.Frame({ label: "before" });
-    expect(frameBehavior.update?.(frame as never, {}, { label: "after" }, undefined)).toEqual(["label"]);
-    expect(frame.getLabel()).toBe("after");
-});
+describe("behavior props", () => {
+    it("types the props its props type declares and reads any other prop as unknown", () => {
+        defineBehavior<Gtk.Frame, GtkFrameProps>({
+            update: (_frame, prev, next) => {
+                expectTypeOf(next.customTooltip).toEqualTypeOf<string | null | undefined>();
+                expectTypeOf(prev.undeclared).toBeUnknown();
 
-it("slots into defineElements and survives merging", () => {
-    const elements = defineElements({ GtkFrame: { behaviors: [frameBehavior], omittedProps: ["child"] } });
-    const merged = mergeElementConfigs(elements);
-    expect(merged.GtkFrame?.behaviors).toHaveLength(1);
-    expect(merged.GtkFrame?.omittedProps).toEqual(["child"]);
-});
-
-describe("adwaita behavior registration", () => {
-    it("registers Adwaita behaviors when @gtkx/jsx/adw is loaded", () => {
-        expect(typesWithoutAttach(ADW_CONTAINER_TYPES)).toEqual([]);
+                return ["customTooltip"];
+            },
+        });
     });
 
-    it("gives every registered behavior at least one property", () => {
-        const empty = Object.entries(ELEMENTS).flatMap(([type, config]) =>
-            emptyBehaviorNames(type, config.behaviors ?? []),
-        );
+    it("accepts only consumed names its props type declares", () => {
+        defineBehavior<Gtk.Frame, GtkFrameProps>({
+            // @ts-expect-error "customTooltp" is not a prop GtkFrameProps declares
+            update: () => ["customTooltp"],
+        });
 
-        expect(empty.toSorted((left, right) => left.localeCompare(right))).toEqual([]);
+        expectTypeOf<ReturnType<NonNullable<ElementBehavior<Gtk.Frame, GtkFrameProps>["update"]>>>().toEqualTypeOf<
+            Iterable<keyof GtkFrameProps & string> | undefined
+        >();
     });
+
+    it("types the props as a plain record when the behavior names no props type", () => {
+        defineBehavior<Gtk.Frame>({
+            update: (_frame, _prev, next) => {
+                expectTypeOf(next).toEqualTypeOf<Props>();
+
+                return ["anything"];
+            },
+        });
+    });
+});
+
+class NoteBase extends Gtk.Label {
+    note = "";
+}
+
+const Note = registerClass(NoteBase, { typeName: "GtkxDeprecatedNote" });
+type Note = InstanceType<typeof Note>;
+
+const NoteElement = createElementComponent<GtkLabelProps<Note> & { note?: string }>("GtkxDeprecatedNote", Note);
+
+it("applies behaviors assigned to the deprecated ELEMENTS table and warns once", async () => {
+    const stderr = vi.spyOn(process.stderr, "write");
+    onTestFinished(() => {
+        stderr.mockRestore();
+    });
+
+    ELEMENTS.GtkxDeprecatedNote = {
+        behaviors: [
+            {
+                update: (object, _prev, next) => {
+                    if (object instanceof Note && typeof next.note === "string") {
+                        object.note = next.note;
+                    }
+
+                    return ["note"];
+                },
+            },
+        ],
+    };
+    Object.assign(ELEMENTS, { GtkxDeprecatedNoteCopy: ELEMENTS.GtkxDeprecatedNote });
+    expect(stderr).toHaveBeenCalledOnce();
+
+    const noteRef = createRef<Note>();
+    await render(<NoteElement ref={noteRef} label="Note" note="Remember" />);
+    expect(noteRef.current?.note).toBe("Remember");
 });

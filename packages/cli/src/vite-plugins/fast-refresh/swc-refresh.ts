@@ -1,28 +1,55 @@
 import type { Plugin } from "vite";
 import { type Output, type Options as SwcOptions, transform } from "@swc/core";
 import { fileURLToPath } from "node:url";
-import { REFRESH_REG, REFRESH_RUNTIME_SPECIFIER, REFRESH_SIG, shouldTransformForRefresh } from "./refresh-filter.js";
+import type { sourceLanguage } from "../../internal/source-imports.js";
+import {
+    REFRESH_ID_FILTER,
+    REFRESH_REG,
+    REFRESH_RUNTIME_ID_RE,
+    REFRESH_RUNTIME_SPECIFIER,
+    REFRESH_SIG,
+    refreshSourceLanguage,
+} from "./refresh-filter.js";
 
-const buildSwcOptions = (id: string): SwcOptions => {
-    const isTsx = id.endsWith(".tsx");
-    const isTs = id.endsWith(".ts") || isTsx;
+type SourceLanguage = NonNullable<ReturnType<typeof sourceLanguage>>;
+type RefreshLanguage = Exclude<SourceLanguage, "ts">;
 
-    return {
-        filename: id,
-        sourceFileName: id,
-        sourceMaps: true,
-        jsc: {
-            parser: isTs ? { syntax: "typescript", tsx: isTsx } : { syntax: "ecmascript", jsx: true },
-            transform: {
-                react: {
-                    runtime: "automatic",
-                    development: true,
-                    refresh: true,
-                },
+const buildTypeStripOptions = (id: string): SwcOptions => ({
+    filename: id,
+    sourceFileName: id,
+    sourceMaps: true,
+    jsc: {
+        parser: { syntax: "typescript", tsx: false },
+        target: "es2022",
+    },
+});
+
+const buildRefreshOptions = (id: string, language: RefreshLanguage, inputSourceMap?: string): SwcOptions => ({
+    ...(inputSourceMap !== undefined && { inputSourceMap }),
+    filename: id,
+    sourceFileName: id,
+    sourceMaps: true,
+    jsc: {
+        parser: language === "tsx" ? { syntax: "typescript", tsx: true } : { syntax: "ecmascript", jsx: true },
+        transform: {
+            react: {
+                runtime: "automatic",
+                development: true,
+                refresh: true,
             },
-            target: "es2022",
         },
-    };
+        target: "es2022",
+    },
+});
+
+const transformForRefresh = async (code: string, id: string, language: SourceLanguage): Promise<Output> => {
+    if (language !== "ts") {
+        return transform(code, buildRefreshOptions(id, language));
+    }
+
+    const stripped = await transform(code, buildTypeStripOptions(id));
+
+    return transform(stripped.code, buildRefreshOptions(id, "jsx", stripped.map));
 };
 
 const buildRefreshResult = (result: Output): { code: string; map?: string } =>
@@ -33,7 +60,7 @@ const injectRefreshRegistration = (
     id: string,
     transformOptions: { ssr?: boolean | undefined } | undefined,
 ): { code: string; map: null } | undefined => {
-    if (!shouldTransformForRefresh(id, transformOptions)) {
+    if (refreshSourceLanguage(id, transformOptions) === undefined) {
         return;
     }
 
@@ -41,10 +68,7 @@ const injectRefreshRegistration = (
         return;
     }
 
-    const header = `
-import { createModuleRegistration as __createModuleRegistration__ } from "${REFRESH_RUNTIME_SPECIFIER}";
-const { ${REFRESH_REG}, ${REFRESH_SIG} } = __createModuleRegistration__(${JSON.stringify(id)});
-`;
+    const header = `import { createModuleRegistration as __createModuleRegistration__ } from "${REFRESH_RUNTIME_SPECIFIER}"; const { ${REFRESH_REG}, ${REFRESH_SIG} } = __createModuleRegistration__(${JSON.stringify(id)}); `;
 
     return { code: header + code, map: null };
 };
@@ -55,14 +79,20 @@ function gtkxSwcRefresh(): Plugin {
         enforce: "pre",
         apply: "serve",
 
-        async transform(code, id, transformOptions) {
-            if (!shouldTransformForRefresh(id, transformOptions)) {
-                return;
-            }
+        transform: {
+            filter: { id: REFRESH_ID_FILTER },
 
-            const result = await transform(code, buildSwcOptions(id));
+            async handler(code, id, transformOptions) {
+                const language = refreshSourceLanguage(id, transformOptions);
 
-            return buildRefreshResult(result);
+                if (language === undefined) {
+                    return;
+                }
+
+                const result = await transformForRefresh(code, id, language);
+
+                return buildRefreshResult(result);
+            },
         },
     };
 }
@@ -73,16 +103,22 @@ function gtkxRefreshRuntime(): Plugin {
         enforce: "post",
         apply: "serve",
 
-        resolveId(id) {
-            if (id !== REFRESH_RUNTIME_SPECIFIER) {
-                return;
-            }
+        resolveId: {
+            filter: { id: REFRESH_RUNTIME_ID_RE },
 
-            return fileURLToPath(import.meta.resolve(REFRESH_RUNTIME_SPECIFIER));
+            handler(id) {
+                if (id !== REFRESH_RUNTIME_SPECIFIER) {
+                    return;
+                }
+
+                return fileURLToPath(import.meta.resolve(REFRESH_RUNTIME_SPECIFIER));
+            },
         },
 
-        transform(code, id, transformOptions) {
-            return injectRefreshRegistration(code, id, transformOptions);
+        transform: {
+            filter: { id: REFRESH_ID_FILTER, code: { include: [REFRESH_REG, REFRESH_SIG] } },
+
+            handler: injectRefreshRegistration,
         },
     };
 }

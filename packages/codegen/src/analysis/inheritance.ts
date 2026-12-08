@@ -1,13 +1,21 @@
-import { lowerFirst, pascalCase, sanitizeTypeIdentifier, toCamelIdentifier } from "@gtkx/utils";
+import { sanitizeTypeIdentifier, toCamelIdentifier } from "@gtkx/utils";
 import type { GirClass } from "../gir/class.js";
 import type { GirFunction } from "../gir/function.js";
 import type { Library } from "../gir/library.js";
 import type { GirParameter } from "../gir/parameter.js";
 import type { GirProperty } from "../gir/property.js";
+import type { GirRecord } from "../gir/record.js";
 import type { TypeId } from "../gir/type-id.js";
 import type { ModuleContext } from "../writer/context.js";
 import { ancestorChain, type ResolvedAncestor, resolveInterfaces } from "../gir/ancestry.js";
 import { isEmittableEntity } from "../gir/emittable.js";
+import { IMPLEMENTER_METHOD_OVERRIDES } from "../gir/implementer-method-overrides.js";
+import {
+    type InstanceScope,
+    instanceScope,
+    isEmittableCallable,
+    renderInstanceMethodReturnType,
+} from "../store/gi/callables.js";
 import { memberName, methodExportName } from "../store/gi/method.js";
 import { type InheritedAccessorTypes, resolveAccessorTypes } from "../store/gi/property-accessor.js";
 import { vfuncMemberNames } from "../store/gi/vtable.js";
@@ -21,40 +29,20 @@ type AncestryContext = {
 };
 
 type OwnedProperty = { owner: GirClass; property: GirProperty };
+type PropertyFilter = (owner: GirClass, property: GirProperty) => boolean;
 type DeclaredAccessorType = { type: string; owner: string };
 type DeclaredAccessorTypes = { read: DeclaredAccessorType | undefined; write: DeclaredAccessorType | undefined };
 type MethodSignature = { returnType: string; arity: number };
 
-type InheritedMethod = {
-    method: GirFunction;
-    namespaceName: string;
-};
-
-type InheritedMethods = {
-    returnTypes: Map<string, string>;
-    definitions: Map<string, InheritedMethod>;
-};
+type InheritedMethod = { method: GirFunction; returnType: string };
+type InheritedMethods = Map<string, InheritedMethod>;
 
 type ParameterPair = {
     own: GirParameter;
     inherited: GirParameter;
 };
 
-type InheritedMatch = {
-    inheritedReturn: string;
-    inheritedMethod: InheritedMethod;
-};
-
-const RESERVED_SIGNAL_MEMBERS = new Set([
-    "connect",
-    "disconnect",
-    "emit",
-    "on",
-    "once",
-    "off",
-    "addEventListener",
-    "removeEventListener",
-]);
+const RESERVED_SIGNAL_MEMBERS = new Set(["connect", "disconnect", "emit", "on", "once", "off"]);
 
 const resolveDirectInterfaces = (
     context: AncestryContext,
@@ -148,13 +136,17 @@ const collectSeenPropertyNames = (context: ModuleContext, klass: GirClass): Set<
     return seen;
 };
 
-const collectNewInterfaceProperties = (iface: ResolvedAncestor, seen: Set<string>): OwnedProperty[] => {
+const collectNewInterfaceProperties = (
+    iface: ResolvedAncestor,
+    seen: Set<string>,
+    shouldInclude: PropertyFilter,
+): OwnedProperty[] => {
     const result: OwnedProperty[] = [];
 
     for (const property of iface.klass.properties) {
         const name = toCamelIdentifier(property.name);
 
-        if (seen.has(name)) {
+        if (!shouldInclude(iface.klass, property) || seen.has(name)) {
             continue;
         }
 
@@ -165,12 +157,16 @@ const collectNewInterfaceProperties = (iface: ResolvedAncestor, seen: Set<string
     return result;
 };
 
-const collectInterfaceProperties = (context: ModuleContext, klass: GirClass): OwnedProperty[] => {
+const collectInterfaceProperties = (
+    context: ModuleContext,
+    klass: GirClass,
+    shouldInclude: PropertyFilter = () => true,
+): OwnedProperty[] => {
     const seen = collectSeenPropertyNames(context, klass);
     const result: OwnedProperty[] = [];
 
     for (const iface of resolveDirectInterfaces(context, klass, context.namespace.name)) {
-        result.push(...collectNewInterfaceProperties(iface, seen));
+        result.push(...collectNewInterfaceProperties(iface, seen, shouldInclude));
     }
 
     return result;
@@ -181,15 +177,17 @@ const recordAncestorSignatures = (
     klass: GirClass,
     signatures: Map<string, MethodSignature>,
 ): void => {
+    const scope = instanceScope(klass.name, klass);
+
     for (const method of klass.methods) {
         const name = memberName(method.name);
 
-        if (!method.introspectable || signatures.has(name)) {
+        if (!isEmittableCallable(context, method) || signatures.has(name)) {
             continue;
         }
 
         signatures.set(name, {
-            returnType: renderTsType(context, method.returnValue.type, method.returnValue.nullable),
+            returnType: renderInstanceMethodReturnType(comparisonContextFor(context), method, scope),
             arity: inputParameters(context.library, method).length,
         });
     }
@@ -211,9 +209,10 @@ const ancestorClassMethodNames = (context: ModuleContext, klass: GirClass): Set<
 const mergeOmissionName = (
     context: ModuleContext,
     method: GirFunction,
+    scope: InstanceScope,
     ancestors: Map<string, MethodSignature>,
 ): string | undefined => {
-    if (!method.introspectable) {
+    if (!isEmittableCallable(context, method)) {
         return undefined;
     }
 
@@ -224,7 +223,7 @@ const mergeOmissionName = (
         return undefined;
     }
 
-    const returnType = renderTsType(context, method.returnValue.type, method.returnValue.nullable);
+    const returnType = renderInstanceMethodReturnType(comparisonContextFor(context), method, scope);
     const arity = inputParameters(context.library, method).length;
 
     return ancestor.returnType !== returnType || ancestor.arity !== arity ? name : undefined;
@@ -244,9 +243,10 @@ const classChainVfuncNames = (context: ModuleContext, klass: GirClass): Set<stri
 
 const methodMergeOmissions = (context: ModuleContext, klass: GirClass, iface: GirClass): string[] => {
     const ancestors = ancestorClassMethodSignatures(context, klass);
+    const scope = instanceScope(iface.name, iface);
 
     return iface.methods
-        .map((method) => mergeOmissionName(context, method, ancestors))
+        .map((method) => mergeOmissionName(context, method, scope, ancestors))
         .filter((name): name is string => name !== undefined);
 };
 
@@ -260,12 +260,35 @@ const vfuncMergeOmissions = (
     return vfuncMemberNames(context, iface.namespaceName, iface.klass).filter((name) => claimed.has(name));
 };
 
+const propertyMergeOmissions = (context: ModuleContext, klass: GirClass, iface: GirClass): string[] => {
+    const declared = new Map(klass.properties.map((property) => [property.name, property]));
+    const omitted: string[] = [];
+
+    for (const property of iface.properties) {
+        const own = declared.get(property.name);
+
+        if (own === undefined) {
+            continue;
+        }
+
+        const ownTypes = resolveAccessorTypes(context, own);
+        const interfaceTypes = resolveAccessorTypes(context, property);
+
+        if (ownTypes?.readType !== interfaceTypes?.readType || ownTypes?.writeType !== interfaceTypes?.writeType) {
+            omitted.push(toCamelIdentifier(property.name));
+        }
+    }
+
+    return omitted;
+};
+
 const collectInterfaceMergeOmissions = (
     context: ModuleContext,
     klass: GirClass,
     iface: { klass: GirClass; namespaceName: string },
 ): string[] => [
     ...methodMergeOmissions(context, klass, iface.klass),
+    ...propertyMergeOmissions(context, klass, iface.klass),
     ...vfuncMergeOmissions(context, klass, iface),
 ];
 
@@ -288,8 +311,8 @@ const reconcileAccessorType = (
 
     throw new Error(
         `Cannot type the ${direction} accessor of ${jsName}: ${declared.owner} declares it as ${declared.type} ` +
-        `and ${candidate.owner} declares it as ${candidate.type}. Both are bases of the same class, so no single ` +
-        "member satisfies them; correct the GIR the disagreeing base comes from.",
+            `and ${candidate.owner} declares it as ${candidate.type}. Both are bases of the same class, so no single ` +
+            "member satisfies them; correct the GIR the disagreeing base comes from.",
     );
 };
 
@@ -299,7 +322,7 @@ const recordInheritedPropertyType = (
     owner: GirClass,
     property: GirProperty,
 ): void => {
-    const accessorTypes = resolveAccessorTypes(context, property, owner.methods);
+    const accessorTypes = resolveAccessorTypes(context, property);
 
     if (accessorTypes === undefined) {
         return;
@@ -334,149 +357,94 @@ const collectInheritedPropertyTypes = (
 };
 
 const collectInheritedMethods = (context: ModuleContext, klass: GirClass): InheritedMethods => {
-    const accumulator: InheritedMethods = {
-        returnTypes: new Map<string, string>(),
-        definitions: new Map<string, InheritedMethod>(),
-    };
-
-    for (const iface of resolveDirectInterfaces(context, klass, context.namespace.name)) {
-        absorbInheritedMethods(context, iface, accumulator);
-    }
+    const accumulator: InheritedMethods = new Map();
+    const inheritedInterfaces: ResolvedAncestor[][] = [];
 
     forEachAncestor(context, klass, (ancestor, interfaces) => {
-        absorbInheritedMethods(context, ancestor, accumulator);
+        absorbInheritedMethods(context, ancestor.klass, accumulator);
+        inheritedInterfaces.push(interfaces);
 
-        for (const iface of interfaces) {
-            absorbInheritedMethods(context, iface, accumulator);
+        if (context.library.future.v3InterfaceMethodPrecedence) {
+            for (const iface of interfaces) {
+                absorbInheritedMethods(context, iface.klass, accumulator, canTakeInheritedName);
+            }
         }
     });
+
+    for (const interfaces of inheritedInterfaces.toReversed()) {
+        for (const iface of interfaces) {
+            absorbInheritedMethods(context, iface.klass, accumulator);
+        }
+    }
+
+    const typeInstance = context.library.resolveType("GObject", "TypeInstance");
+
+    if (typeInstance?.kind === "record") {
+        absorbInheritedMethods(context, typeInstance.value, accumulator);
+    }
 
     return accumulator;
 };
 
+/** Whether an interface method may replace a method of the same name a class inherits, as GJS lets it. */
+const canTakeInheritedName = (method: GirFunction): boolean =>
+    method.cIdentifier === undefined || !IMPLEMENTER_METHOD_OVERRIDES.has(method.cIdentifier);
+
 const absorbInheritedMethods = (
     context: ModuleContext,
-    resolved: { klass: GirClass; namespaceName: string },
+    owner: GirClass | GirRecord,
     accumulator: InheritedMethods,
+    isAbsorbed: (method: GirFunction) => boolean = () => true,
 ): void => {
-    const { returnTypes, definitions } = accumulator;
+    const scope = instanceScope(owner.name, owner);
 
-    for (const method of resolved.klass.methods) {
-        if (!method.introspectable) {
+    for (const method of owner.methods) {
+        if (!isEmittableCallable(context, method) || !isAbsorbed(method)) {
             continue;
         }
 
-        const name = memberName(method.name);
+        const name = methodExportName(method);
 
-        if (returnTypes.has(name)) {
+        if (accumulator.has(name)) {
             continue;
         }
 
-        definitions.set(name, { method, namespaceName: resolved.namespaceName });
-        returnTypes.set(name, renderTsType(context, method.returnValue.type, method.returnValue.nullable));
+        accumulator.set(name, {
+            method,
+            returnType: renderInstanceMethodReturnType(comparisonContextFor(context), method, scope),
+        });
     }
-};
-
-const inheritedMatch = (inherited: InheritedMethods, name: string): InheritedMatch | undefined => {
-    const inheritedReturn = inherited.returnTypes.get(name);
-    const inheritedMethod = inherited.definitions.get(name);
-
-    if (inheritedReturn === undefined || inheritedMethod === undefined) {
-        return undefined;
-    }
-
-    return { inheritedReturn, inheritedMethod };
-};
-
-const hasMethodConflict = (options: {
-    context: ModuleContext;
-    callable: GirFunction;
-    inheritedReturn: string;
-    inheritedMethod: InheritedMethod;
-}): boolean => {
-    const { context, callable, inheritedReturn, inheritedMethod } = options;
-    const ownReturn = renderTsType(context, callable.returnValue.type, callable.returnValue.nullable);
-
-    return (
-        inheritedReturn !== ownReturn ||
-        hasParameterEnumConflict(context, callable, inheritedMethod) ||
-        hasParameterTypeConflict(context, callable, inheritedMethod.method)
-    );
 };
 
 const isCallbackType = (context: ModuleContext, ref: TypeId | undefined): boolean =>
     ref !== undefined && context.library.typeFor(ref)?.kind === "callback";
 
 const areParametersComparable = (context: ModuleContext, pair: ParameterPair): boolean => {
-    if (isCallbackType(context, pair.own.type) && isCallbackType(context, pair.inherited.type)) {
-        return true;
-    }
-
     const scratch = comparisonContextFor(context);
 
-    return renderTsType(scratch, pair.own.type, false) === renderTsType(scratch, pair.inherited.type, false);
+    return renderTsType(scratch, pair.own.type) === renderTsType(scratch, pair.inherited.type);
 };
 
 const inputParameterPairs = (context: ModuleContext, own: GirFunction, inherited: GirFunction): ParameterPair[] => {
     const ownParams = inputParameters(context.library, own);
     const inheritedParams = inputParameters(context.library, inherited);
-    const pairs: ParameterPair[] = [];
 
-    for (const [index, entry] of ownParams.entries()) {
-        const other = inheritedParams[index];
+    return ownParams.flatMap((entry, index) => {
+        const inherited = inheritedParams[index];
 
-        if (other !== undefined) {
-            pairs.push({ own: entry.parameter, inherited: other.parameter });
-        }
-    }
-
-    return pairs;
+        return inherited === undefined ? [] : [{ own: entry.parameter, inherited: inherited.parameter }];
+    });
 };
 
-const hasParameterTypeConflict = (context: ModuleContext, own: GirFunction, inherited: GirFunction): boolean => {
-    const ownCount = inputParameters(context.library, own).length;
-
-    if (ownCount !== inputParameters(context.library, inherited).length) {
-        return true;
-    }
-
-    return inputParameterPairs(context, own, inherited).some((pair) => !areParametersComparable(context, pair));
-};
-
-const conflictRename = (
-    context: ModuleContext,
-    callable: GirFunction,
-    inherited: InheritedMethods,
-    className: string,
-): string | undefined => {
-    if (!callable.introspectable) {
+const enumIdentity = (context: ModuleContext, ref: TypeId | undefined): string | undefined => {
+    if (ref === undefined) {
         return undefined;
     }
 
-    const name = methodExportName(callable);
+    const resolved = context.library.typeFor(ref);
 
-    if (RESERVED_SIGNAL_MEMBERS.has(name)) {
-        return conflictingMethodName(className, callable.name);
-    }
-
-    const match = inheritedMatch(inherited, name);
-
-    if (match === undefined) {
-        return undefined;
-    }
-
-    const hasConflict = hasMethodConflict({ context, callable, ...match });
-
-    return hasConflict ? conflictingMethodName(className, callable.name) : undefined;
+    return resolved?.kind === "enum" ? `${resolved.namespace.name}.${resolved.value.name}` : undefined;
 };
-
-const conflictingMethodName = (className: string, methodName: string): string =>
-    `${lowerFirst(className)}${pascalCase(methodName)}`;
-
-const reservedSignalMemberRename = (className: string, callable: GirFunction): string | undefined =>
-    RESERVED_SIGNAL_MEMBERS.has(methodExportName(callable))
-        ? conflictingMethodName(className, callable.name)
-        : undefined;
 
 const hasEnumConflict = (
     context: ModuleContext,
@@ -489,33 +457,153 @@ const hasEnumConflict = (
     return ownEnum !== undefined && inheritedEnum !== undefined && ownEnum !== inheritedEnum;
 };
 
-const hasParameterEnumConflict = (context: ModuleContext, own: GirFunction, inherited: InheritedMethod): boolean =>
-    inputParameterPairs(context, own, inherited.method).some(
-        (pair) => hasEnumConflict(context, pair.own.type, pair.inherited.type));
+const hasDroppedCallbackParameter = (context: ModuleContext, own: GirFunction, inherited: GirFunction): boolean => {
+    const ownCount = inputParameters(context.library, own).length;
 
-const enumIdentity = (context: ModuleContext, ref: TypeId | undefined): string | undefined => {
-    if (ref === undefined) {
+    return inputParameters(context.library, inherited)
+        .slice(ownCount)
+        .some((entry) => isCallbackType(context, entry.parameter.type));
+};
+
+const hasParameterConflict = (context: ModuleContext, own: GirFunction, inherited: GirFunction): boolean => {
+    const ownCount = inputParameters(context.library, own).length;
+
+    if (ownCount > inputParameters(context.library, inherited).length) {
+        return true;
+    }
+
+    if (hasDroppedCallbackParameter(context, own, inherited)) {
+        return true;
+    }
+
+    return inputParameterPairs(context, own, inherited).some(
+        (pair) =>
+            hasEnumConflict(context, pair.own.type, pair.inherited.type) || !areParametersComparable(context, pair),
+    );
+};
+
+const hasMethodConflict = (
+    context: ModuleContext,
+    callable: GirFunction,
+    scope: InstanceScope,
+    inherited: InheritedMethod,
+): boolean => {
+    const scratch = comparisonContextFor(context);
+
+    return (
+        inherited.returnType !== renderInstanceMethodReturnType(scratch, callable, scope) ||
+        hasParameterConflict(context, callable, inherited.method)
+    );
+};
+
+const shadowedInstanceMemberName = (
+    context: ModuleContext,
+    callable: GirFunction,
+    scope: InstanceScope,
+    inherited: InheritedMethods,
+): string | undefined => {
+    if (!isEmittableCallable(context, callable)) {
         return undefined;
     }
 
-    const resolved = context.library.typeFor(ref);
+    const name = methodExportName(callable);
+    const match = inherited.get(name);
 
-    if (resolved?.kind !== "enum") {
-        return undefined;
+    return RESERVED_SIGNAL_MEMBERS.has(name) ||
+        (match !== undefined && hasMethodConflict(context, callable, scope, match))
+        ? name
+        : undefined;
+};
+
+const naturalSignalMemberNames = (context: ModuleContext, klass: GirClass): string[] =>
+    klass.methods
+        .filter((method) => isEmittableCallable(context, method))
+        .map(methodExportName)
+        .filter((name) => RESERVED_SIGNAL_MEMBERS.has(name));
+
+const hasOwnNaturalMember = (context: ModuleContext, klass: GirClass, name: string): boolean =>
+    klass.methods.some((method) => isEmittableCallable(context, method) && methodExportName(method) === name);
+
+const hasNaturalInterfaceMember = (
+    context: ModuleContext,
+    iface: ResolvedAncestor,
+    name: string,
+    visited: Set<string>,
+): boolean => {
+    const key = `${iface.namespaceName}.${iface.klass.name}`;
+
+    if (visited.has(key)) {
+        return false;
     }
 
-    return `${resolved.namespace.name}.${resolved.value.name}`;
+    visited.add(key);
+
+    if (hasOwnNaturalMember(context, iface.klass, name)) {
+        return true;
+    }
+
+    return iface.klass.prerequisites.some((prerequisite) => {
+        const resolved = context.library.resolveType(iface.namespaceName, prerequisite);
+
+        return (
+            resolved?.kind === "interface" &&
+            hasNaturalInterfaceMember(
+                context,
+                { klass: resolved.value, namespace: resolved.namespace, namespaceName: resolved.namespace.name },
+                name,
+                visited,
+            )
+        );
+    });
+};
+
+const hasNaturalAncestorMember = (
+    context: ModuleContext,
+    ancestor: ResolvedAncestor,
+    name: string,
+    visited: Set<string>,
+): boolean =>
+    hasOwnNaturalMember(context, ancestor.klass, name) ||
+    resolveDirectInterfaces(context, ancestor.klass, ancestor.namespaceName).some((iface) =>
+        hasNaturalInterfaceMember(context, iface, name, visited),
+    );
+
+const hasNaturalMember = (context: ModuleContext, klass: GirClass, name: string): boolean => {
+    const visited: Set<string> = new Set();
+
+    return ancestorChain(context.library, klass, context.namespace.name).some((ancestor) =>
+        hasNaturalAncestorMember(context, ancestor, name, visited),
+    );
+};
+
+const effectiveNaturalSignalMemberNames = (context: ModuleContext, klass: GirClass): string[] =>
+    [...RESERVED_SIGNAL_MEMBERS].filter((name) => hasNaturalMember(context, klass, name));
+
+const hasNaturalClassChainMember = (context: ModuleContext, klass: GirClass, name: string): boolean => {
+    const visited: Set<string> = new Set();
+
+    return ancestorChain(context.library, klass, context.namespace.name).some(
+        (ancestor, index) =>
+            hasOwnNaturalMember(context, ancestor.klass, name) ||
+            (index > 0 &&
+                resolveDirectInterfaces(context, ancestor.klass, ancestor.namespaceName).some((iface) =>
+                    hasNaturalInterfaceMember(context, iface, name, visited),
+                )),
+    );
 };
 
 export {
     ancestorClassMethodNames,
+    canTakeInheritedName,
     resolvePrerequisiteReference,
     forEachAncestor,
     collectInterfaceProperties,
     collectInterfaceMergeOmissions,
     collectInheritedPropertyTypes,
     collectInheritedMethods,
-    conflictRename,
-    reservedSignalMemberRename,
-    type InheritedMethods,
+    effectiveNaturalSignalMemberNames,
+    hasNaturalMember,
+    hasNaturalClassChainMember,
+    naturalSignalMemberNames,
+    shadowedInstanceMemberName,
 };

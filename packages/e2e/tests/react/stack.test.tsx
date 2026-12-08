@@ -1,7 +1,7 @@
 import type { RefObject } from "react";
 import * as Gtk from "@gtkx/gi/gtk";
-import { GtkLabel, GtkStack, GtkStackPage } from "@gtkx/jsx/gtk";
-import { render, screen, waitFor } from "@gtkx/testing";
+import { GtkBox, GtkButton, GtkLabel, GtkStack, GtkStackPage } from "@gtkx/jsx/gtk";
+import { render, screen, userEvent, waitFor } from "@gtkx/testing";
 import { renderChildren } from "@gtkx/testing/internal";
 import { createRef, useState } from "react";
 import { describe, expect, it } from "vitest";
@@ -17,7 +17,21 @@ const buildTitledPages = (stackRef: RefObject<Gtk.Stack | null>) => (pages: { ke
     </GtkStack>
 );
 
-describe("render - Stack (1)", () => {
+const pageNames = (stack: Gtk.Stack | null): (string | null)[] => {
+    if (stack === null) {
+        throw new Error("expected the stack ref to be assigned");
+    }
+
+    const pages = stack.getPages();
+
+    return Array.from({ length: pages.getNItems() }, (_, index) => {
+        const page = pages.getItem(index);
+
+        return page instanceof Gtk.StackPage ? page.getName() : null;
+    });
+};
+
+describe("render - Stack", () => {
     it("creates Stack widget", async () => {
         const ref = createRef<Gtk.Stack>();
         await render(<GtkStack ref={ref} />);
@@ -52,47 +66,44 @@ describe("render - Stack (1)", () => {
         await screen.findByText("Titled Content");
         expect(pageNamed(stackRef.current, "titled")).toHaveObjectProperty("title", "Page Title");
     });
-});
 
-describe("render - Stack (2)", () => {
-    describe("StackPage (2)", () => {
-        it("sets page properties (iconName, needsAttention, etc.)", async () => {
-            const stackRef = createRef<Gtk.Stack>();
+    it("sets page properties (iconName, needsAttention, etc.)", async () => {
+        const stackRef = createRef<Gtk.Stack>();
 
-            await render(
-                <GtkStack ref={stackRef}>
-                    <GtkStackPage name="props-test" iconName="dialog-information" needsAttention={true}>
-                        <GtkLabel>With Props</GtkLabel>
-                    </GtkStackPage>
-                </GtkStack>,
-            );
+        await render(
+            <GtkStack ref={stackRef}>
+                <GtkStackPage name="props-test" iconName="dialog-information" needsAttention={true}>
+                    <GtkLabel>With Props</GtkLabel>
+                </GtkStackPage>
+            </GtkStack>,
+        );
 
-            await screen.findByText("With Props");
-            const page = pageNamed(stackRef.current, "props-test");
-            expect(page).toHaveObjectProperty("iconName", "dialog-information");
-            expect(page).toHaveObjectProperty("needsAttention", true);
-        });
+        await screen.findByText("With Props");
+        const page = pageNamed(stackRef.current, "props-test");
+        expect(page).toHaveObjectProperty("iconName", "dialog-information");
+        expect(page).toHaveObjectProperty("needsAttention", true);
     });
-});
 
-describe("render - Stack (3)", () => {
     describe("page management", () => {
         it("inserts page before existing page", async () => {
             const stackRef = createRef<Gtk.Stack>();
             const { rerender } = await renderChildren(["first", "last"], buildNamedPages(stackRef));
+            const stack = stackRef.current;
+            expect(pageNames(stack)).toEqual(["first", "last"]);
             await rerender(["first", "middle", "last"]);
-            expect(stackRef.current?.getChildByName("first")).not.toBeNull();
-            expect(stackRef.current?.getChildByName("middle")).not.toBeNull();
-            expect(stackRef.current?.getChildByName("last")).not.toBeNull();
+            expect(stackRef.current).toBe(stack);
+            expect(pageNames(stack)).toEqual(["first", "middle", "last"]);
         });
 
         it("removes page", async () => {
             const stackRef = createRef<Gtk.Stack>();
             const { rerender } = await renderChildren(["a", "b", "c"], buildNamedPages(stackRef));
+            const stack = stackRef.current;
+            expect(pageNames(stack)).toEqual(["a", "b", "c"]);
             await rerender(["a", "c"]);
-            expect(stackRef.current?.getChildByName("a")).not.toBeNull();
-            expect(stackRef.current?.getChildByName("b")).toBeNull();
-            expect(stackRef.current?.getChildByName("c")).not.toBeNull();
+            expect(stackRef.current).toBe(stack);
+            expect(pageNames(stack)).toEqual(["a", "c"]);
+            expect(stack?.getChildByName("b")).toBeNull();
         });
 
         it("updates page properties when props change", async () => {
@@ -114,9 +125,7 @@ describe("render - Stack (3)", () => {
             expect(pageNamed(stackRef.current, "dynamic")).toHaveObjectProperty("iconName", "dialog-warning");
         });
     });
-});
 
-describe("render - Stack (4)", () => {
     describe("visibleChild", () => {
         it("sets visible child by name", async () => {
             const stackRef = createRef<Gtk.Stack>();
@@ -158,30 +167,46 @@ describe("render - Stack (4)", () => {
             });
         });
     });
-});
 
-describe("render - Stack (5)", () => {
     describe("page navigation with waitFor", () => {
         it("changes visible page with controlled state", async () => {
             const stackRef = createRef<Gtk.Stack>();
 
             function NavigableStack() {
-                const [page] = useState("page1");
+                const [page, setPage] = useState("page1");
 
                 return (
-                    <GtkStack ref={stackRef} visibleChildName={page}>
-                        <GtkStackPage name="page1">
-                            <GtkLabel>First Page</GtkLabel>
-                        </GtkStackPage>
-                        <GtkStackPage name="page2">
-                            <GtkLabel>Second Page</GtkLabel>
-                        </GtkStackPage>
-                    </GtkStack>
+                    <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                        <GtkButton
+                            label="Show second page"
+                            onClicked={() => {
+                                setPage("page2");
+                            }}
+                        />
+                        <GtkStack ref={stackRef} visibleChildName={page}>
+                            <GtkStackPage name="page1">
+                                <GtkLabel>First Page</GtkLabel>
+                            </GtkStackPage>
+                            <GtkStackPage name="page2">
+                                <GtkLabel>Second Page</GtkLabel>
+                            </GtkStackPage>
+                        </GtkStack>
+                    </GtkBox>
                 );
             }
 
             await render(<NavigableStack />);
-            expect(stackRef.current).toHaveObjectProperty("visibleChildName", "page1");
+            const stack = stackRef.current;
+            expect(stack).toHaveObjectProperty("visibleChildName", "page1");
+            expect(screen.getByText("First Page")).toBeVisible();
+            expect(screen.queryByText("Second Page")).toBeNull();
+            await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Show second page" }));
+            await waitFor(() => {
+                expect(stackRef.current).toBe(stack);
+                expect(stack).toHaveObjectProperty("visibleChildName", "page2");
+                expect(screen.getByText("Second Page")).toBeVisible();
+                expect(screen.queryByText("First Page")).toBeNull();
+            });
         });
 
         it("finds content in currently visible page", async () => {
@@ -202,11 +227,16 @@ describe("render - Stack (5)", () => {
             );
 
             expect(stackRef.current).toHaveObjectProperty("visibleChildName", "settings");
+            const content = screen.getByText("Settings Panel");
+            expect(content).toBeVisible();
+            expect(stackRef.current?.getVisibleChild()).toBe(content);
+            expect(screen.queryByText("Welcome Home")).toBeNull();
+            expect(screen.queryByText("About This App")).toBeNull();
         });
     });
 });
 
-describe("render - StackPage (1)", () => {
+describe("render - StackPage", () => {
     it("adds named page to Stack", async () => {
         const stack = await renderSinglePage({ name: "test-page" });
         expect(stack.getChildByName("test-page")).not.toBeNull();
@@ -225,13 +255,14 @@ describe("render - StackPage (1)", () => {
     it("removes page from Stack", async () => {
         const stackRef = createRef<Gtk.Stack>();
         const { rerender } = await renderChildren(["a", "b"], buildNamedPages(stackRef));
-        expect(stackRef.current?.getChildByName("b")).not.toBeNull();
+        const stack = stackRef.current;
+        expect(pageNames(stack)).toEqual(["a", "b"]);
         await rerender(["a"]);
-        expect(stackRef.current?.getChildByName("b")).toBeNull();
+        expect(stackRef.current).toBe(stack);
+        expect(pageNames(stack)).toEqual(["a"]);
+        expect(stack?.getChildByName("b")).toBeNull();
     });
-});
 
-describe("render - StackPage (2)", () => {
     it("keeps updated page props after a reorder-triggered rebuild", async () => {
         const stackRef = createRef<Gtk.Stack>();
 

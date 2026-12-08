@@ -6,19 +6,41 @@ import type { TypeId } from "../../gir/type-id.js";
 import type { ModuleContext } from "../../writer/context.js";
 import { renderDescriptor } from "../../analysis/descriptor-render.js";
 import { inputParameters, parameterIdentifier } from "../../analysis/param-structure.js";
+import { renderParameterTsType } from "../../analysis/ts-type.js";
+import { renderJsDoc } from "../../writer/doc.js";
 import { renderBlock, renderBracedOrEmpty } from "../../writer/emit.js";
-import { type Callables, staticMembers } from "./callables.js";
+import { callableNote, callableSpec } from "./callable-doc.js";
+import {
+    type Callables,
+    constructorMemberName,
+    dedupeCallables,
+    getEmittableCIdentifier,
+    isEmittableCallable,
+    matchStaticFinishFunction,
+    staticMembers,
+} from "./callables.js";
 import { getDoc } from "./doc-spec.js";
-import { renderSourceGtype } from "./gtype-binding.js";
+import { nativeBindingName } from "./function.js";
+import { renderMethodSignature, returnedOutParameters } from "./method.js";
 import {
     emitFieldWrite,
-    fieldTsType,
+    hasOwnedFieldStorage,
+    isEmbeddedPointerRecordField,
     isEmittableField,
     isInlineField,
+    isPublicField,
     isStorableFieldType,
+    isValueField,
+    isVisibleField,
 } from "./record-field-accessor.js";
 import { computeRecordFieldSlots, type RecordFieldSlot } from "./record-layout.js";
-import { isConstructibleRecord } from "./value-marshalable.js";
+import {
+    defaultRecordConstructor,
+    hasBoxedZeroInitialization,
+    hasOwnCopySemantics,
+    isConstructibleRecord,
+    isValueMarshalable,
+} from "./value-marshalable.js";
 
 type WritableFieldSlot = RecordFieldSlot & { field: GirField & { type: TypeId } };
 
@@ -32,7 +54,28 @@ type RecordConstructorSpec = {
 const isWritableFieldSlot = (context: ModuleContext, entry: RecordFieldSlot): entry is WritableFieldSlot =>
     entry.field.writable &&
     isEmittableField(context, entry.field) &&
+    !isEmbeddedPointerRecordField(context, entry.field) &&
     isStorableFieldType(context, entry.field.type);
+
+const renderRecordConstructorProp = (context: ModuleContext, entry: RecordFieldSlot): string | undefined => {
+    const { field } = entry;
+
+    if (!field.writable || !isVisibleField(field)) {
+        return undefined;
+    }
+
+    const name = toCamelIdentifier(field.name);
+
+    if (!isPublicField(context, field)) {
+        return `${name}?: never;`;
+    }
+
+    if (!isWritableFieldSlot(context, entry)) {
+        return undefined;
+    }
+
+    return `${getDoc(field)}${name}?: ${renderParameterTsType(context, field.type, { isValueWidened: false })};`;
+};
 
 const renderRecordConstructorPropsInterface = (
     context: ModuleContext,
@@ -41,35 +84,40 @@ const renderRecordConstructorPropsInterface = (
 ): string => {
     const head = `export interface ${className}ConstructorProps`;
     const { slots } = computeRecordFieldSlots(context, record.fields, record.isUnion);
-
     const lines = slots
-        .filter((entry): entry is WritableFieldSlot => isWritableFieldSlot(context, entry))
-        .map(
-            (entry) =>
-                `${getDoc(entry.field)}${toCamelIdentifier(entry.field.name)}?: ` +
-                `${fieldTsType(context, entry.field.type, true)};`,
-        );
+        .map((entry) => renderRecordConstructorProp(context, entry))
+        .filter((line) => line !== undefined);
 
     return renderBracedOrEmpty(head, lines.join("\n"));
 };
 
-const isSelfReturning = (context: ModuleContext, record: GirRecord, callable: GirFunction): boolean => {
+const returnsRecord = (
+    context: ModuleContext,
+    namespaceName: string,
+    record: GirRecord,
+    callable: GirFunction,
+): boolean => {
     const ref = callable.returnValue.type;
     const name = ref === undefined ? undefined : context.library.nameFor(ref);
 
-    return name?.namespaceName === context.namespace.name && name.typeName === record.name;
+    return name?.namespaceName === namespaceName && name.typeName === record.name;
 };
+
+const isSelfReturning = (context: ModuleContext, record: GirRecord, callable: GirFunction): boolean =>
+    returnsRecord(context, context.namespace.name, record, callable);
 
 const renderStaticCall = (context: ModuleContext, callable: GirFunction, name: string): string => {
     const args = inputParameters(context.library, callable).map(({ parameter, index }) =>
-        parameterIdentifier(parameter, index));
+        parameterIdentifier(parameter, index),
+    );
 
     return `${name}(${args.join(", ")})`;
 };
 
 const constructionHint = (context: ModuleContext, spec: RecordConstructorSpec): string | undefined => {
     const candidates = staticMembers(context, spec.callables).filter(({ callable }) =>
-        isSelfReturning(context, spec.record, callable));
+        isSelfReturning(context, spec.record, callable),
+    );
 
     const candidate = candidates.find(({ name }) => name === "new") ?? candidates[0];
 
@@ -85,11 +133,82 @@ const unconstructibleMessage = (context: ModuleContext, spec: RecordConstructorS
         : `Cannot construct ${qualified} with new: use ${qualified}.${hint} instead.`;
 };
 
+const isDelegableConstructor = (
+    context: ModuleContext,
+    namespaceName: string,
+    record: GirRecord,
+    callable: GirFunction,
+): boolean =>
+    constructorMemberName(callable.name) === "new" &&
+    isEmittableCallable(context, callable) &&
+    returnsRecord(context, namespaceName, record, callable) &&
+    returnedOutParameters(context, callable).length === 0 &&
+    matchStaticFinishFunction(context, callable, [...record.constructors, ...record.functions]) === undefined;
+
+/**
+ * The `new` constructor that `new Record(...)` delegates to, following GJS (`gi/boxed.cpp`): a boxed record
+ * that GTKX cannot build itself calls its zero-argument constructor when it has one, and otherwise its `new`
+ * constructor with the given arguments unless it can be allocated directly.
+ */
+const delegatedRecordConstructor = (
+    context: ModuleContext,
+    namespaceName: string,
+    record: GirRecord,
+): GirFunction | undefined => {
+    if (isConstructibleRecord(context, namespaceName, record) || !hasOwnCopySemantics(record)) {
+        return undefined;
+    }
+
+    const constructors = dedupeCallables(record.constructors).filter((callable) => callable.introspectable);
+    const candidate =
+        constructors.find((callable) => callable.parameters.length === 0) ??
+        (isValueMarshalable(context, namespaceName, record)
+            ? undefined
+            : constructors.find((callable) => callable.name === "new"));
+
+    return candidate !== undefined && isDelegableConstructor(context, namespaceName, record, candidate)
+        ? candidate
+        : undefined;
+};
+
+const renderDelegatingConstructor = (
+    context: ModuleContext,
+    spec: RecordConstructorSpec,
+    callable: GirFunction,
+): string => {
+    const header = `constructor(${renderMethodSignature(context, callable)})`;
+    const call = `${spec.className}.${renderStaticCall(context, callable, "new")}`;
+    const superCall = spec.isErrorSubclass ? ["super();"] : [];
+    const qualified = `${context.namespace.name}.${spec.className}`;
+    const nullMessage = sourceStringLiteral(`Cannot construct ${qualified}: ${qualified}.new returned null.`);
+    const statements = callable.returnValue.nullable
+        ? [
+              `const __instance = ${call};`,
+              renderBlock("if (__instance === null)", `throw new globalThis.Error(${nullMessage});`),
+              "return __instance;",
+          ]
+        : [`return ${call};`];
+
+    const doc = renderJsDoc(callable.doc, callableNote(context, callable, undefined), {
+        ...callableSpec(context, callable, {}),
+        returns: undefined,
+    });
+
+    return `${doc}${renderBlock(header, [...superCall, ...statements].join("\n"))}`;
+};
+
 const renderUnconstructibleGuard = (context: ModuleContext, spec: RecordConstructorSpec): string => {
     const superCall = spec.isErrorSubclass ? ["super();"] : [];
     const message = sourceStringLiteral(unconstructibleMessage(context, spec));
 
     return renderBlock("constructor()", [...superCall, `throw new globalThis.Error(${message});`].join("\n"));
+};
+
+const defaultConstructorCall = (context: ModuleContext, spec: RecordConstructorSpec): string | undefined => {
+    const constructor = defaultRecordConstructor(context, context.namespace.name, spec.record);
+    const cIdentifier = constructor === undefined ? undefined : getEmittableCIdentifier(context, constructor);
+
+    return cIdentifier === undefined ? undefined : `${nativeBindingName(cIdentifier)}()`;
 };
 
 const renderEmptyConstructor = (className: string, isErrorSubclass: boolean): string =>
@@ -109,20 +228,48 @@ const renderFieldWrites = (context: ModuleContext, slots: RecordFieldSlot[]): st
     return statements;
 };
 
+const renderConstructedRecord = (
+    context: ModuleContext,
+    spec: RecordConstructorSpec,
+    constructorCall: string,
+    slots: RecordFieldSlot[],
+): string => {
+    context.addRuntimeImport("getHandle");
+    context.addRuntimeImport("setHandle");
+
+    const statements = [
+        ...(spec.isErrorSubclass ? ["super();"] : []),
+        `const __handle = getHandle(${constructorCall} as ${spec.className});`,
+        ...renderFieldWrites(context, slots),
+        "setHandle(this, __handle);",
+    ];
+
+    return renderBlock(`constructor(props: ${spec.className}ConstructorProps = {})`, statements.join("\n"));
+};
+
 const renderRecordConstructor = (context: ModuleContext, spec: RecordConstructorSpec): string => {
     const { record, className, isErrorSubclass } = spec;
 
     if (!isConstructibleRecord(context, context.namespace.name, record)) {
-        return renderUnconstructibleGuard(context, spec);
+        const delegated = delegatedRecordConstructor(context, context.namespace.name, record);
+
+        return delegated === undefined
+            ? renderUnconstructibleGuard(context, spec)
+            : renderDelegatingConstructor(context, spec, delegated);
     }
 
-    const superCall = isErrorSubclass ? ["super();"] : [];
     const { slots, size } = computeRecordFieldSlots(context, record.fields, record.isUnion);
+    const constructorCall = defaultConstructorCall(context, spec);
+
+    if (constructorCall !== undefined) {
+        return renderConstructedRecord(context, spec, constructorCall, slots);
+    }
 
     if (size === 0) {
         return renderEmptyConstructor(className, isErrorSubclass);
     }
 
+    const superCall = isErrorSubclass ? ["super();"] : [];
     context.addRuntimeImport("alloc");
     context.addRuntimeImport("setHandle");
 
@@ -138,8 +285,7 @@ const renderRecordConstructor = (context: ModuleContext, spec: RecordConstructor
 
 const allocArgs = (context: ModuleContext, record: GirRecord, size: number): string[] => {
     const args = [String(size)];
-
-    if (renderSourceGtype(context, record) !== undefined) {
+    if (hasBoxedZeroInitialization(context.namespace.name, record)) {
         args.push("this.__type__");
     }
 
@@ -150,13 +296,17 @@ const renderFieldWrite = (context: ModuleContext, entry: WritableFieldSlot): str
     context.addRuntimeImport("t");
 
     const descriptor = context.hoistDescriptor(
-        renderDescriptor(context, entry.field.type, "none", { isInline: isInlineField(context, entry.field) }),
+        renderDescriptor(context, entry.field.type, "none", {
+            isInline: isInlineField(context, entry.field),
+            hasOwnedStorage: hasOwnedFieldStorage(entry.field),
+        }),
     );
 
     const name = toCamelIdentifier(entry.field.name);
 
     const write = emitFieldWrite(context, {
         descriptor,
+        isValue: isValueField(context, entry.field),
         slot: entry.slot,
         targetExpr: "__handle",
         valueExpr: `props.${name}`,
@@ -165,4 +315,4 @@ const renderFieldWrite = (context: ModuleContext, entry: WritableFieldSlot): str
     return `if (props.${name} !== undefined) ${write}`;
 };
 
-export { renderRecordConstructorPropsInterface, renderRecordConstructor };
+export { delegatedRecordConstructor, renderRecordConstructorPropsInterface, renderRecordConstructor };

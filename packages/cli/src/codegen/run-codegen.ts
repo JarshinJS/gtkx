@@ -1,70 +1,60 @@
-import { runCodegen as runCodegenCore } from "@gtkx/codegen";
-import { getShadowingStorePaths, sweepProjectStaging } from "@gtkx/codegen/internal";
-import { type Config, loadConfig } from "@gtkx/config";
+import { resolveStore } from "@gtkx/codegen";
 import {
-    resolveElementComponents,
-    resolveElementProps,
-    resolveLazyElements,
-    resolveOmittedProps,
-} from "@gtkx/config/internal";
-import { info, warn } from "@gtkx/utils";
-import { rmSync } from "node:fs";
-import { resolve } from "node:path";
-import { resolveDataDir } from "../internal/data-dir.js";
+    type CodegenInputs,
+    generateBindings,
+    getShadowingStorePaths,
+    isCodegenStale,
+    readGiStoreInputFiles,
+    resolveCodegenInputs,
+    sweepProjectStaging,
+} from "@gtkx/codegen/internal";
+import type { Config, LoadConfigOptions } from "@gtkx/config";
+import { createConfigReloader, isAgentReferenceEnabled, isAgentRulesEnabled } from "@gtkx/config/internal";
+import { info } from "@gtkx/utils";
+import { existsSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { packageManagers } from "nypm";
+import { resolveCatalogProject, synchronizeCatalogs } from "../i18n/catalogs.js";
+import { extractSourceCatalog } from "../i18n/source-messages.js";
+import { clearI18nTypes, emitI18nTypes } from "../i18n/types.js";
+import { removeAgentRules, upsertAgentRules } from "../internal/agent-rules.js";
+import { discoverSourceFilesIn } from "../internal/source-imports.js";
 import { emitSchemaEnv } from "../settings/schema.js";
-import { type CodegenInputs, isCodegenStale, resolveCodegenInputs } from "./freshness.js";
-import { type CodegenContext, type CodegenStore, resolveCodegenContext } from "./store-resolver.js";
+import { warnMissingSchemaTypesOption } from "../settings/schema-types-option.js";
+import { type ReferenceResult, writeReference } from "./reference.js";
+import { type CodegenContext, resolveCodegenContext } from "./store-resolver.js";
 
 type RunCodegenOptions = {
-    cwd?: string;
-    mode?: string | undefined;
+    cwd: string;
+    resolved: LoadedConfig;
     isForced?: boolean;
+    lockTimeoutMs?: number | undefined;
     inputs?: CodegenInputs;
-    resolved?: LoadedConfig;
+    shouldPreserveI18nMetadata?: boolean | undefined;
+    onRegenerate?: (() => void) | undefined;
 };
 
-type LoadedConfig = {
-    config: Config;
-    configFile: string;
-};
+type LoadedConfig = Pick<CodegenContext, "config" | "configFile" | "isApplication" | "translationDomain">;
 
 type RunCodegenResult = {
     isRegenerated: boolean;
     namespaces: number;
     intrinsicElements: number;
-    notices: string[];
     duration: number;
-    girPath?: string[] | undefined;
-    configFile?: string | undefined;
-    libraries?: string[] | undefined;
-    future?: string[] | undefined;
-};
-
-type CodegenOptionsInput = {
-    store: CodegenStore;
-    libraries: string[];
     girPath: string[];
-    elements: Config["elements"];
-    isByteArrayTyped: boolean;
-    isValueUnwrapped: boolean;
-    isFinishTrimmed: boolean;
-    isInoutInPlace: boolean;
+    configFile: string;
+    libraries: string[];
+    reference?: ReferenceResult | undefined;
 };
 
-type PreparedCodegen = CodegenInputs & { isForced: boolean };
-type EnsureGeneratedOptions = { shouldAnnounce?: boolean; mode?: string };
-
-type RunOptionsInput = {
-    root: string;
-    mode: string | undefined;
-    inputs: CodegenInputs | null;
-    resolved: LoadedConfig;
+type EnsureGeneratedOptions = {
+    shouldAnnounce?: boolean;
+    lockTimeoutMs?: number | undefined;
+    mode?: string;
+    configFile?: string | undefined;
+    defaultApplicationId?: string | undefined;
+    shouldPreserveI18nMetadata?: boolean | undefined;
 };
-
-const GIR_PATH_MISSING_MESSAGE =
-    "No GIR search paths available. Install gobject-introspection " +
-    "(Linux: `sudo dnf install gobject-introspection-devel` or `sudo apt install libgirepository1.0-dev`), " +
-    "or set `girPath` in gtkx.config.ts.";
 
 const removeStores = (paths: string[]): void => {
     for (const path of paths) {
@@ -72,144 +62,88 @@ const removeStores = (paths: string[]): void => {
     }
 };
 
-const removeShadowingStores = (cwd: string): void => {
+const removeShadowingStores = (cwd: string, config: Config): void => {
     sweepProjectStaging(cwd);
-    removeStores(getShadowingStorePaths(cwd));
+    removeStores(getShadowingStorePaths(cwd, config.codegen !== false));
 };
-
-const codegenOptions = ({ store, libraries, girPath, elements, ...future }: CodegenOptionsInput) => ({
-    libraries,
-    girPath,
-    isByteArrayTyped: future.isByteArrayTyped,
-    isValueUnwrapped: future.isValueUnwrapped,
-    isFinishTrimmed: future.isFinishTrimmed,
-    isInoutInPlace: future.isInoutInPlace,
-    gi: {
-        storeDir: store.giStoreDir,
-        linkDir: store.giLinkDir,
-        version: store.runtimeVersion,
-    },
-    jsx:
-        store.react === null
-            ? undefined
-            : {
-                    storeDir: store.jsxStoreDir,
-                    linkDir: store.jsxLinkDir,
-                    version: store.react.version,
-                },
-    reactSubexports: store.react?.subexports ?? [],
-    userComponents: resolveElementComponents(elements),
-    userProps: resolveElementProps(elements),
-    userLazyElements: resolveLazyElements(elements),
-    userOmittedProps: resolveOmittedProps(elements),
-});
-
-const enabledFutureFlags = (config: Config): string[] =>
-    Object.entries(config.future ?? {})
-        .filter(([, value]) => value === true)
-        .map(([name]) => name);
 
 const disabledCodegenResult = (configFile: string): RunCodegenResult => ({
     isRegenerated: false,
     namespaces: 0,
     intrinsicElements: 0,
-    notices: [],
     duration: 0,
     girPath: [],
     configFile,
     libraries: [],
 });
 
-const warnNotices = (notices: string[]): void => {
-    for (const notice of notices) {
-        warn(notice);
-    }
-};
+const runCodegen = async (options: RunCodegenOptions): Promise<RunCodegenResult> => {
+    const { cwd } = options;
+    const { config, configFile, isApplication, translationDomain } = options.resolved;
+    await syncI18n(cwd, translationDomain, options.shouldPreserveI18nMetadata);
+    const { schemaFiles } = emitSchemaEnv(cwd, config.settingsSchemas ?? []);
 
-const regeneratedStorePaths = (store: CodegenStore): string[] => {
-    if (store.react === null) {
-        return [store.giStoreDir, store.giLinkDir];
-    }
-
-    return [store.giStoreDir, store.giLinkDir, store.jsxStoreDir, store.jsxLinkDir];
-};
-
-const clearGeneratedStores = (store: CodegenStore): void => {
-    removeStores(regeneratedStorePaths(store));
-};
-
-const resolveLoadedConfig = async (options: RunCodegenOptions, cwd: string): Promise<LoadedConfig> =>
-    options.resolved ?? (await loadConfig(cwd, { mode: options.mode }));
-
-const prepareCodegen = (options: RunCodegenOptions, cwd: string, config: Config): PreparedCodegen => {
-    const { girPath, libraries, store } = options.inputs ?? resolveCodegenInputs(cwd, config);
-
-    if (girPath.length === 0) {
-        throw new Error(GIR_PATH_MISSING_MESSAGE);
+    if (schemaFiles.length > 0) {
+        warnMissingSchemaTypesOption(cwd);
     }
 
-    const isForced = options.isForced === true || isCodegenStale({ girPath, libraries, store });
-
-    return { girPath, libraries, store, isForced };
-};
-
-const runCodegen = async (options: RunCodegenOptions = {}): Promise<RunCodegenResult> => {
-    const cwd = options.cwd ?? process.cwd();
-    const { config, configFile } = await resolveLoadedConfig(options, cwd);
+    removeShadowingStores(cwd, config);
 
     if (config.codegen === false) {
-        removeShadowingStores(cwd);
-
         return disabledCodegenResult(configFile);
     }
 
-    const { girPath, libraries, store, isForced } = prepareCodegen(options, cwd, config);
+    const result = await generateBindings({
+        cwd,
+        config,
+        ...(options.inputs !== undefined && { inputs: options.inputs }),
+        isForced: options.isForced === true,
+        lockTimeoutMs: options.lockTimeoutMs,
+        onRegenerate: options.onRegenerate,
+    });
+    const { girPath, libraries, store, isForced } = result;
 
-    if (options.isForced) {
-        clearGeneratedStores(store);
-    }
-
-    const result = await runCodegenCore({
-        ...codegenOptions({
-            store,
-            libraries,
-            girPath,
-            elements: config.elements,
-            isByteArrayTyped: config.future?.v2ByteArrays === true,
-            isValueUnwrapped: config.future?.v2ValueReturns === true,
-            isFinishTrimmed: config.future?.v2FinishResults === true,
-            isInoutInPlace: config.future?.v2InoutReturns === true,
-        }),
+    const reference = await writeReference({
+        root: cwd,
+        config,
+        girPath,
+        libraries,
         isForced,
+        isEnabled: isAgentReferenceEnabled(config, isApplication),
+        declarationDir: store.giStoreDir,
     });
 
-    warnNotices(result.notices);
+    if (isAgentRulesEnabled(config, isApplication)) {
+        await upsertAgentRules(cwd, isAgentReferenceEnabled(config, isApplication));
+    } else {
+        removeAgentRules(cwd);
+    }
 
     return {
         isRegenerated: result.isRegenerated,
         namespaces: result.namespaces,
         intrinsicElements: result.intrinsicElements,
-        notices: result.notices,
         duration: result.duration,
         girPath,
         configFile,
         libraries,
-        future: enabledFutureFlags(config),
+        reference,
     };
 };
 
-const isCodegenDisabled = async (cwd: string, mode?: string): Promise<boolean> => {
-    try {
-        const { config } = await loadConfig(cwd, { mode });
+const syncI18n = async (root: string, domain: string, shouldPreserveMetadataMessages = true): Promise<void> => {
+    const project = resolveCatalogProject(root, domain);
 
-        return config.codegen === false;
-    } catch {
-        return false;
+    if (project === null) {
+        clearI18nTypes(root);
+
+        return;
     }
-};
 
-const syncSchemaEnv = (cwd: string): void => {
-    emitSchemaEnv(cwd, resolveDataDir(cwd));
+    const sourceFiles = discoverSourceFilesIn(project.sourceDirs);
+    await extractSourceCatalog(project, sourceFiles, shouldPreserveMetadataMessages);
+    synchronizeCatalogs(project);
+    await emitI18nTypes(root);
 };
 
 const resolveInputsOrNull = (cwd: string, config: Config): CodegenInputs | null => {
@@ -220,75 +154,97 @@ const resolveInputsOrNull = (cwd: string, config: Config): CodegenInputs | null 
     }
 };
 
-const maybeAnnounceStale = (shouldAnnounce: boolean | undefined, inputs: CodegenInputs | null): void => {
+const regenerationAnnouncement = (
+    shouldAnnounce: boolean | undefined,
+    inputs: CodegenInputs | null,
+): (() => void) | undefined => {
     if (!shouldAnnounce) {
-        return;
+        return undefined;
     }
 
-    if (inputs === null || isCodegenStale(inputs)) {
-        info("generated bindings missing; running codegen...");
-    }
+    const state = inputs === null || isCodegenStale(inputs) ? "missing" : "out of date";
+
+    return () => info(`generated bindings ${state}; running codegen...`);
 };
 
-const getRunOptions = ({ root, mode, inputs, resolved }: RunOptionsInput): RunCodegenOptions => {
-    if (inputs === null) {
-        return { cwd: root, mode, resolved };
-    }
-
-    return { cwd: root, mode, inputs, resolved };
-};
-
-const isPreflightSkipped = (options: EnsureGeneratedOptions): boolean =>
-    options.shouldAnnounce === true && process.env.GTKX_DISABLE_PREFLIGHT === "1";
-
-/* eslint-disable-next-line unicorn/consistent-boolean-name -- the boolean reports whether codegen ran */
 const generate = async (context: CodegenContext, options: EnsureGeneratedOptions): Promise<boolean> => {
-    syncSchemaEnv(context.root);
-
     if (context.config.codegen === false) {
-        removeShadowingStores(context.root);
+        const result = await runCodegen({
+            cwd: context.root,
+            lockTimeoutMs: options.lockTimeoutMs,
+            resolved: context,
+            shouldPreserveI18nMetadata: options.shouldPreserveI18nMetadata,
+        });
 
-        return false;
+        return result.isRegenerated;
     }
 
     const inputs = resolveInputsOrNull(context.root, context.config);
-    maybeAnnounceStale(options.shouldAnnounce, inputs);
-    const resolved = { config: context.config, configFile: context.configFile };
-    const result = await runCodegen(getRunOptions({ root: context.root, mode: options.mode, inputs, resolved }));
+
+    const result = await runCodegen({
+        cwd: context.root,
+        lockTimeoutMs: options.lockTimeoutMs,
+        resolved: context,
+        shouldPreserveI18nMetadata: options.shouldPreserveI18nMetadata,
+        onRegenerate: regenerationAnnouncement(options.shouldAnnounce, inputs),
+        ...(inputs !== null && { inputs }),
+    });
 
     return result.isRegenerated;
 };
 
-/* eslint-disable-next-line unicorn/consistent-boolean-name -- the boolean reports whether codegen ran */
-const ensureGeneratedIn = async (
-    context: CodegenContext,
-    options: EnsureGeneratedOptions = {},
-): Promise<boolean> => (isPreflightSkipped(options) ? false : generate(context, options));
+const ensureGeneratedIn = async (context: CodegenContext, options: EnsureGeneratedOptions = {}): Promise<boolean> =>
+    generate(context, options);
 
-/* eslint-disable-next-line unicorn/consistent-boolean-name -- the boolean reports whether codegen ran */
 const ensureGenerated = async (cwd: string, options: EnsureGeneratedOptions = {}): Promise<boolean> =>
-    isPreflightSkipped(options) ? false : generate(await resolveCodegenContext(cwd, options.mode), options);
+    generate(
+        await resolveCodegenContext(cwd, {
+            mode: options.mode,
+            configFile: options.configFile,
+            defaultApplicationId: options.defaultApplicationId,
+        }),
+        options,
+    );
+
+const LOCKFILE_NAMES = packageManagers.flatMap(({ lockFile }) => lockFile ?? []);
+
+const findLockfiles = (cwd: string): string[] => {
+    const directory = resolve(cwd);
+    const found = LOCKFILE_NAMES.map((name) => join(directory, name)).filter(existsSync);
+    const parent = dirname(directory);
+
+    return found.length > 0 || parent === directory ? found : findLockfiles(parent);
+};
 
 const resolveConfigWatch = async (
     cwd: string,
-    mode?: string,
-): Promise<{ paths: string[]; regenerate: () => Promise<void> }> => {
-    const { configFile, root } = await loadConfig(cwd, { mode });
+    options: Pick<LoadConfigOptions, "configFile" | "defaultApplicationId" | "mode">,
+    initialDependencies: string[] = [],
+): Promise<{
+    paths: string[];
+    inputs: string[];
+    resolvePaths: () => string[];
+    resolveInputs: () => string[];
+    regenerate: () => Promise<string[]>;
+}> => {
+    const { reload, resolvePaths } = await createConfigReloader(cwd, options, initialDependencies);
+    const resolveInputs = (): string[] => [
+        ...readGiStoreInputFiles(resolveStore(cwd).gi.storeDir),
+        ...findLockfiles(cwd),
+    ];
 
     return {
-        paths: [resolve(root, configFile)],
+        paths: resolvePaths(),
+        inputs: resolveInputs(),
+        resolvePaths,
+        resolveInputs,
         regenerate: async () => {
-            await runCodegen({ cwd: root, mode });
+            const loaded = await reload();
+            await runCodegen({ cwd, resolved: loaded, onRegenerate: () => info("regenerating bindings...") });
+
+            return resolvePaths();
         },
     };
 };
 
-export {
-    runCodegen,
-    isCodegenDisabled,
-    syncSchemaEnv,
-    ensureGenerated,
-    ensureGeneratedIn,
-    resolveConfigWatch,
-    type RunCodegenResult,
-};
+export { runCodegen, ensureGenerated, ensureGeneratedIn, resolveConfigWatch, type RunCodegenResult };

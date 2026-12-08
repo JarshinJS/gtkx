@@ -1,115 +1,840 @@
-import type * as GObject from "@gtkx/gi/gobject";
+import * as Adw from "@gtkx/gi/adw";
 import * as Gio from "@gtkx/gi/gio";
 import * as GLib from "@gtkx/gi/glib";
+import * as GObject from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
 import type {
     ActionAccel,
+    AlertDialogResponse,
+    AboutDialogLink,
+    AboutDialogSection,
+    AboutDialogLegalSection,
+    AboutDialogOtherApp,
     CreditSection,
     DragSourceIcon,
     LevelBarOffset,
     MainOption,
-    MenuItem,
     ScaleMark,
-    VflConstraints,
+    TabExtraDropTarget,
 } from "./prop-types.js";
-import { BUILTIN_ELEMENTS, SINGLE_CHILD_TYPES } from "./element-config.js";
 import {
-    addRemoveSlot,
-    adoptedChildrenSlot,
+    BUILTIN_ELEMENTS,
+    CONTENT_SETTER_TYPES,
+    MENU_ITEM_ATTRIBUTES,
+    SINGLE_CHILD_TYPES,
+} from "@gtkx/config/elements";
+import { getHandle, onceSignal, type SignalHandlerId } from "@gtkx/runtime";
+import { findNativeSignalHandler } from "@gtkx/runtime/internal";
+import { future } from "virtual:gtkx-config";
+import { customChildId } from "./components/menu.js";
+import {
     applicationCreator,
+    attachingOnCommit,
     boxSlot,
+    childMatcher,
     childSetterSlot,
+    contentSetterSlot,
     controlledText,
-    deferred,
+    holdingOneChild,
+    indexedSlot,
+    keyedList,
     list,
+    methodSlot,
+    rowHooks,
+    rowSlot,
+    setterSlot,
     slot,
     value,
-    wrappingIndexedSlot,
 } from "./reconciler/behaviors.js";
 import {
     type ElementBehavior,
     type ElementConfig,
-    forTypes,
+    type PlaceInfo,
     type Props,
+    forTypes,
     registerElements,
 } from "./reconciler/registry.js";
-import { applyWrite } from "./reconciler/signals.js";
-import { applyStyle, CSS_CLASSES_PROP, styleClass } from "./reconciler/style.js";
+import { recordWhileHidden, revealedVisibility, screenWait } from "./reconciler/on-screen.js";
+import { applyWrite, isApplyingWrite } from "./reconciler/signals.js";
+import { charLength } from "./reconciler/text.js";
+import { describeElement, typeNameOf, warnDismissal, watchDismissal } from "./utils/dismissal.js";
 
-type SelectedIndexState = { desired: number | undefined; isScheduled: boolean; disconnect: (() => void) | null };
+type AdwChildSetter =
+    | Adw.Bin
+    | Adw.BreakpointBin
+    | Adw.Clamp
+    | Adw.Dialog
+    | Adw.NavigationPage
+    | Adw.SplitButton
+    | Adw.StatusPage
+    | Adw.TabOverview
+    | Adw.ToastOverlay
+    | Adw.Toggle;
 
-const SELECTED_INDEX_PROP = "selectedIndex";
-const SELECTION_SIGNAL = "selected-rows-changed";
-const NO_SELECTION = -1;
+type AdwContentSetter = Adw.ApplicationWindow | Adw.BottomSheet | Adw.OverlaySplitView | Adw.Window;
+type BreakpointHost = Adw.ApplicationWindow | Adw.Window | Adw.Dialog;
+type PrefixSuffixRow = Adw.ActionRow | Adw.EntryRow | Adw.ExpanderRow;
+type PackingBar = Gtk.HeaderBar | Gtk.ActionBar | Adw.HeaderBar;
+type PreferencesPageHost = Adw.PreferencesDialog | Adw.PreferencesWindow;
+
+const ROW_LAYOUTS = [
+    childMatcher(Adw.ActionRow),
+    childMatcher(Adw.EntryRow),
+    childMatcher(Adw.ExpanderRow),
+    childMatcher(Adw.ButtonRow),
+];
+const isPlainRow = (row: Gtk.ListBoxRow): boolean => !ROW_LAYOUTS.some((isLayoutRow) => isLayoutRow(row));
+
+const SLOT_SUFFIX = "Slot";
+const childSetter = childSetterSlot<AdwChildSetter>();
+const contentSetter = contentSetterSlot<AdwContentSetter>(Gtk.Widget);
+const breakpoints = methodSlot<BreakpointHost, Adw.Breakpoint>("breakpoints", Adw.Breakpoint, "addBreakpoint");
+
+const prefixSuffix = [
+    methodSlot<PrefixSuffixRow, Gtk.Widget>("prefix", Gtk.Widget, "addPrefix", "remove"),
+    methodSlot<PrefixSuffixRow, Gtk.Widget>("suffix", Gtk.Widget, "addSuffix", "remove"),
+];
+
+const suffixChildren = methodSlot<Adw.ActionRow | Adw.EntryRow, Gtk.Widget>(
+    "children",
+    Gtk.Widget,
+    "addSuffix",
+    "remove",
+);
+
+const expanderRows = slot<Adw.ExpanderRow, Gtk.Widget>(
+    "children",
+    Gtk.Widget,
+    rowHooks<Adw.ExpanderRow>(Gtk.ListBoxRow, (expander, row) => {
+        expander.addRow(row);
+    }),
+);
+
+const barPacking = [
+    methodSlot<PackingBar, Gtk.Widget>("start", Gtk.Widget, "packStart", "remove"),
+    methodSlot<PackingBar, Gtk.Widget>("end", Gtk.Widget, "packEnd", "remove"),
+    methodSlot<PackingBar, Gtk.Widget>("children", Gtk.Widget, "packStart", "remove"),
+];
+
+const notebookActionWidget = (slotName: string, packType: Gtk.PackType): ElementBehavior =>
+    holdingOneChild(
+        slot<Gtk.Notebook, Gtk.Widget>(slotName, Gtk.Widget, {
+            attach: (notebook, widget) => {
+                notebook.setActionWidget(widget, packType);
+            },
+            detach: (notebook, widget, info) => {
+                if (notebook.getActionWidget(packType) === widget) {
+                    notebook.setActionWidget(info.remaining.at(-1) ?? null, packType);
+                }
+            },
+        }),
+    );
+
+const setPageTab = (page: Gtk.NotebookPage, tab: Gtk.Widget | null): void => {
+    const notebook = page.getChild().getParent()?.getAncestor(Gtk.Notebook);
+
+    if (!(notebook instanceof Gtk.Notebook)) {
+        return;
+    }
+
+    notebook.setTabLabel(page.getChild(), tab);
+    const text = page.tabLabel;
+
+    if (tab === null && text !== null) {
+        applyWrite("tabLabel", () => {
+            page.tabLabel = text;
+        });
+    }
+};
+
+const preferencesPages = methodSlot<PreferencesPageHost, Adw.PreferencesPage>(
+    "children",
+    Adw.PreferencesPage,
+    "add",
+    "remove",
+);
+
+const alertDialogExtraChild = setterSlot<Adw.AlertDialog, Gtk.Widget>("children", Gtk.Widget, "setExtraChild");
+const applyResponseState = (dialog: Adw.AlertDialog, response: AlertDialogResponse): void => {
+    dialog.setResponseAppearance(response.id, response.appearance ?? Adw.ResponseAppearance.DEFAULT);
+    dialog.setResponseEnabled(response.id, response.isEnabled ?? true);
+};
+const sidebarSections = indexedSlot<Adw.Sidebar, Adw.SidebarSection>("children", Adw.SidebarSection);
+const sidebarItems = indexedSlot<Adw.SidebarSection, Adw.SidebarItem>("children", Adw.SidebarItem);
+const isWidget = childMatcher(Gtk.Widget);
+const TEXT_CHILD_ANCHOR_PROP = "textChildAnchor";
+const ACTION_GROUP_PREFIX_PROP = "prefix";
+const tabExtraDropTarget = value<Adw.TabBar | Adw.TabOverview, TabExtraDropTarget | null>(
+    "extraDropTarget",
+    (tabs, target) => tabs.setupExtraDropTarget(target?.actions ?? 0, target?.types ?? null),
+    null,
+);
+
+/**
+ * GTK 4.22 updates the label widget's mnemonic mode without refreshing the check button's
+ * accessible label. Reassigning the existing label refreshes that native accessibility property.
+ * https://github.com/GNOME/gtk/blob/4.22.4/gtk/gtkcheckbutton.c#L1161
+ */
+const checkButtonUnderline = value<Gtk.CheckButton, boolean>(
+    "useUnderline",
+    (button, useUnderline) => {
+        button.setUseUnderline(useUnderline);
+        const label = button.getLabel();
+        if (label !== null) {
+            applyWrite("label", () => button.setLabel(label));
+        }
+    },
+    false,
+);
+
+const inputMethodClients: WeakMap<Gtk.IMContext, () => void> = new WeakMap();
+
+const followClientWidget = (controller: Gtk.EventControllerKey, im: Gtk.IMContext): void => {
+    const widget = controller.getWidget();
+
+    if (widget === null || controller.getImContext() !== im || inputMethodClients.has(im)) {
+        return;
+    }
+
+    const handlers = [
+        widget.connect("realize", () => im.setClientWidget(widget)),
+        widget.connect("unrealize", () => im.setClientWidget(null)),
+    ];
+
+    if (widget.getRealized()) {
+        im.setClientWidget(widget);
+    }
+
+    inputMethodClients.set(im, () => {
+        for (const handler of handlers) {
+            widget.disconnect(handler);
+        }
+
+        im.setClientWidget(null);
+    });
+};
+
+/**
+ * Sets the controller's input method, and once React has placed the controller in its widget, makes that widget the
+ * input method's client while it is realized, as GTK's own text widgets do.
+ */
+const keyControllerInputMethod = holdingOneChild(
+    slot<Gtk.EventControllerKey, Gtk.IMContext>("children", Gtk.IMContext, {
+        attach: (controller, im) => {
+            controller.setImContext(im);
+            queueMicrotask(() => {
+                followClientWidget(controller, im);
+            });
+        },
+        detach: (controller, im, info) => {
+            inputMethodClients.get(im)?.();
+            inputMethodClients.delete(im);
+            controller.setImContext(info.remaining.at(-1) ?? null);
+        },
+    }),
+);
+
+const tabViewParent = (child: Gtk.Widget): Adw.TabView | null => {
+    for (let parent = child.getParent(); parent !== null; parent = parent.getParent()) {
+        if (parent instanceof Adw.TabView) {
+            return parent;
+        }
+    }
+
+    return null;
+};
+
+const tabInsertionPosition = (view: Adw.TabView, info: PlaceInfo): number => {
+    const successor = info.children
+        .slice(info.index + 1)
+        .find(
+            (child) => child instanceof Gtk.Widget && tabViewParent(child) === view && !view.getPage(child).getPinned(),
+        );
+
+    return successor instanceof Gtk.Widget ? view.getPagePosition(view.getPage(successor)) : view.getNPages();
+};
+
+const selectedReplacedPages: WeakSet<Props> = new WeakSet();
+
+const renderedTabPages: WeakSet<Adw.TabPage> = new WeakSet();
+const refusingTabViews: WeakSet<Adw.TabView> = new WeakSet();
+
+const warnRefusedTabClose = (view: Adw.TabView, page: Adw.TabPage): void => {
+    warnDismissal(
+        "AdwTabView:close-page",
+        `<AdwTabPage title="${page.getTitle()}"> was asked to close, but its ${describeElement(view, {})} has no ` +
+            "onClosePage handler, so the tab stays. Remove the page from your state in onClosePage and call " +
+            "closePageFinish(page, true), or return false to let libadwaita close it.",
+    );
+};
+
+const hasOtherClosePageHandler = (view: Adw.TabView, ownHandler: SignalHandlerId): boolean => {
+    GObject.signalHandlerBlock(view, ownHandler);
+
+    try {
+        const match = GObject.SignalMatchType.ID | GObject.SignalMatchType.UNBLOCKED;
+
+        return (
+            findNativeSignalHandler(
+                getHandle(view),
+                match,
+                GObject.signalLookup("close-page", Adw.TabView),
+                0,
+                null,
+            ) !== 0n
+        );
+    } finally {
+        GObject.signalHandlerUnblock(view, ownHandler);
+    }
+};
+
+const refuseUnansweredTabCloses = (view: Adw.TabView): void => {
+    if (refusingTabViews.has(view)) {
+        return;
+    }
+
+    refusingTabViews.add(view);
+    const ownHandler = view.connect("close-page", (page) => {
+        if (isApplyingWrite() || !renderedTabPages.has(page) || page.getPinned()) {
+            return false;
+        }
+
+        if (hasOtherClosePageHandler(view, ownHandler)) {
+            return false;
+        }
+
+        view.closePageFinish(page, false);
+
+        if (process.env.NODE_ENV !== "production") {
+            warnRefusedTabClose(view, page);
+        }
+
+        return true;
+    });
+};
+
+const attachTabPage = (view: Adw.TabView, child: Gtk.Widget, info: PlaceInfo): Adw.TabPage => {
+    const page =
+        info.props.parent instanceof Adw.TabPage
+            ? view.addPage(child, info.props.parent)
+            : view.insert(child, tabInsertionPosition(view, info));
+
+    if (selectedReplacedPages.delete(info.props)) {
+        view.setSelectedPage(page);
+    }
+
+    refuseUnansweredTabCloses(view);
+    renderedTabPages.add(page);
+
+    return page;
+};
+
+const closeTabPage = (view: Adw.TabView, page: Adw.TabPage, props: Props): void => {
+    if (view.getSelectedPage() === page) {
+        selectedReplacedPages.add(props);
+    }
+
+    renderedTabPages.delete(page);
+    view.setPagePinned(page, false);
+    view.closePage(page);
+
+    if (tabViewParent(page.getChild()) === view) {
+        view.closePageFinish(page, true);
+    }
+};
+
+const reorderTabPages = (view: Adw.TabView, children: readonly GObject.Object[]): void => {
+    const pages = children
+        .filter((child): child is Gtk.Widget => child instanceof Gtk.Widget && tabViewParent(child) === view)
+        .map((child) => view.getPage(child));
+    const ordered = [...pages.filter((page) => page.getPinned()), ...pages.filter((page) => !page.getPinned())];
+    const known = new Set(pages);
+    const positions = Array.from({ length: view.getNPages() }, (_, index) => index).filter((index) =>
+        known.has(view.getNthPage(index)),
+    );
+
+    for (const [index, position] of positions.entries()) {
+        const page = ordered[index];
+        if (page !== undefined && view.getPagePosition(page) !== position) {
+            view.reorderPage(page, position);
+        }
+    }
+};
+
+// GTK 4.22 places the header and cells of a column moved to a later position, or inserted before others, one
+// widget too far, so their focus and accessible order disagree with the column order. Moving a column to an
+// earlier position orders them correctly, so columns are only appended or moved toward the start.
+const orderColumns = (view: Gtk.ColumnView, children: readonly GObject.Object[]): void => {
+    const columns = view.getColumns();
+
+    for (const [index, child] of children.entries()) {
+        if (child instanceof Gtk.ColumnViewColumn && columns.getItem(index) !== child) {
+            view.insertColumn(index, child);
+        }
+    }
+};
+
+const textViewAnchorChildren: ElementBehavior<Gtk.TextView> = {
+    attach: (view, child, info) => {
+        const anchor = info.props[TEXT_CHILD_ANCHOR_PROP];
+
+        if (!isWidget(child) || !(anchor instanceof Gtk.TextChildAnchor)) {
+            return;
+        }
+
+        view.addChildAtAnchor(child, anchor);
+
+        return true;
+    },
+    detach: (view, child) => {
+        if (isWidget(child) && child.getParent() === view) {
+            view.remove(child);
+        }
+    },
+};
+
+const scrollableWidget = {
+    [Symbol.hasInstance]: (value: unknown): value is Gtk.Scrollable & Gtk.Widget =>
+        value instanceof Gtk.Scrollable && value instanceof Gtk.Widget,
+};
+
+const multiLayoutSlots: ElementBehavior<Adw.MultiLayoutView> = {
+    attach: (view, child, info) => {
+        const id = getSlotId(info.slot);
+
+        if (id === null || !isWidget(child)) {
+            return;
+        }
+
+        view.setChild(id, child);
+
+        return true;
+    },
+    detach: (view, child, info) => {
+        const id = getSlotId(info.slot);
+
+        if (id === null || !isWidget(child)) {
+            return;
+        }
+
+        if (view.getChild(id) === child) {
+            child.unparent();
+        }
+    },
+};
+
+const overlaySlot = (name: string) =>
+    slot<Gtk.Overlay, Gtk.Widget>(name, Gtk.Widget, {
+        attach: (overlay, child) => {
+            overlay.addOverlay(child);
+        },
+        detach: (overlay, child) => {
+            overlay.removeOverlay(child);
+        },
+        resolve: layoutChild,
+    });
+
+const multiLayoutLayouts = slot<Adw.MultiLayoutView, Gtk.Widget>("layouts", Gtk.Widget, {
+    attach: (view, content) => {
+        const layout = new Adw.Layout({ content });
+        view.addLayout(layout);
+
+        return layout;
+    },
+    reorder: (_view, _content, info) => info.adopted,
+    detach: (view, _content, info) => {
+        if (info.adopted instanceof Adw.Layout) {
+            view.removeLayout(info.adopted);
+        }
+    },
+});
+
+const menuAttributeValue = (value: string | boolean | null): GLib.Variant | null => {
+    if (value === null) {
+        return null;
+    }
+
+    return typeof value === "boolean" ? GLib.Variant.newBoolean(value) : GLib.Variant.newString(value);
+};
+
+const menuItemAttributes = Object.entries(MENU_ITEM_ATTRIBUTES).map(([prop, attribute]) =>
+    value<Gio.MenuItem, string | boolean | null>(prop, (item, next) => {
+        item.setAttributeValue(attribute, menuAttributeValue(next));
+    }),
+);
+
+type CustomChildHost = Gtk.PopoverMenu | Gtk.PopoverMenuBar | Gtk.MenuButton;
+type CustomChildMenu = Gtk.PopoverMenu | Gtk.PopoverMenuBar;
+
+type CustomChildren = {
+    ids: Map<Gtk.Widget, string>;
+    connections: [GObject.Object, SignalHandlerId][];
+    models: Set<Gio.MenuModel>;
+    isSyncing: boolean;
+};
+
+const MENU_LINKS = [Gio.MENU_LINK_SECTION, Gio.MENU_LINK_SUBMENU];
+const customChildren: WeakMap<CustomChildHost, CustomChildren> = new WeakMap();
+
+const customChildMenu = (host: CustomChildHost): CustomChildMenu | null => {
+    if (!(host instanceof Gtk.MenuButton)) {
+        return host;
+    }
+
+    const popover = host.getPopover();
+
+    return popover instanceof Gtk.PopoverMenu ? popover : null;
+};
+
+const linkedMenuModels = (model: Gio.MenuModel, index: number): Gio.MenuModel[] =>
+    MENU_LINKS.flatMap((link) => model.getItemLink(index, link) ?? []);
+
+const itemRange = (position: number, count: number): number[] =>
+    Array.from({ length: count }, (_, offset) => position + offset);
+
+const hasCustomItem = (model: Gio.MenuModel, position: number, count: number): boolean =>
+    itemRange(position, count).some(
+        (index) =>
+            model.getItemAttributeValue(index, MENU_ITEM_ATTRIBUTES.custom, null) !== null ||
+            linkedMenuModels(model, index).some((linked) => hasCustomItem(linked, 0, linked.getNItems())),
+    );
+
+const disconnectAll = (state: CustomChildren): void => {
+    for (const [object, handlerId] of state.connections.splice(0)) {
+        object.disconnect(handlerId);
+    }
+
+    state.models.clear();
+};
+
+const watchLinkedModels = (
+    host: CustomChildHost,
+    state: CustomChildren,
+    model: Gio.MenuModel,
+    position: number,
+    count: number,
+): void => {
+    for (const index of itemRange(position, count)) {
+        for (const linked of linkedMenuModels(model, index)) {
+            watchMenuModel(host, state, linked);
+        }
+    }
+};
+
+const watchMenuModel = (host: CustomChildHost, state: CustomChildren, model: Gio.MenuModel): void => {
+    if (state.models.has(model)) {
+        return;
+    }
+
+    state.models.add(model);
+    const handlerId = model.connect("items-changed", (position, _removed, added) => {
+        if (hasCustomItem(model, position, added)) {
+            syncCustomChildren(host, state);
+        } else {
+            watchLinkedModels(host, state, model, position, added);
+        }
+    });
+    state.connections.push([model, handlerId]);
+    watchLinkedModels(host, state, model, 0, model.getNItems());
+};
+
+/**
+ * TODO: GTK 4.22 never prunes its table of custom item slots: removing a `custom` item from a shown model frees
+ * the slot and its ID but leaves both in the table, and the next lookup reads freed memory. The `items-changed`
+ * handlers connected here run before GTK's own, so a change that adds custom items rebuilds the menu with a new
+ * table before GTK applies it. Remove once a GTK release prunes the table and GTKX requires it.
+ * https://gitlab.gnome.org/GNOME/gtk/-/blob/4.22.4/gtk/gtkmenusectionbox.c#L210
+ */
+const syncCustomChildren = (host: CustomChildHost, state: CustomChildren): void => {
+    if (state.isSyncing) {
+        return;
+    }
+
+    state.isSyncing = true;
+
+    try {
+        disconnectAll(state);
+
+        for (const child of state.ids.keys()) {
+            child.unparent();
+        }
+
+        rebuildCustomChildMenu(host, state);
+    } finally {
+        state.isSyncing = false;
+    }
+};
+
+const rebuildCustomChildMenu = (host: CustomChildHost, state: CustomChildren): void => {
+    const menu = customChildMenu(host);
+    const model = menu?.getMenuModel() ?? null;
+    const onReplaced = () => {
+        if (customChildMenu(host) !== menu || menu?.getMenuModel() !== model) {
+            syncCustomChildren(host, state);
+        }
+    };
+
+    state.connections.push([
+        host,
+        host instanceof Gtk.MenuButton
+            ? host.connect("notify::popover", onReplaced)
+            : host.connect("notify::menu-model", onReplaced),
+    ]);
+
+    if (menu === null) {
+        return;
+    }
+
+    if (menu !== host) {
+        state.connections.push([menu, menu.connect("notify::menu-model", onReplaced)]);
+    }
+
+    if (model === null) {
+        return;
+    }
+
+    applyWrite("menuModel", () => {
+        menu.setMenuModel(null);
+        watchMenuModel(host, state, model);
+        menu.setMenuModel(model);
+    });
+
+    for (const [child, id] of state.ids) {
+        menu.addChild(child, id);
+    }
+};
+
+const customChildSlots: ElementBehavior<CustomChildHost> = {
+    attach: (host, child, info) => {
+        const id = customChildId(info.slot);
+
+        if (id === null || !isWidget(child)) {
+            return;
+        }
+
+        const state = customChildren.getOrInsertComputed(host, () => ({
+            ids: new Map(),
+            connections: [],
+            models: new Set(),
+            isSyncing: false,
+        }));
+        state.ids.set(child, id);
+        syncCustomChildren(host, state);
+
+        return true;
+    },
+    detach: (host, child) => {
+        const state = customChildren.get(host);
+
+        if (state === undefined || !isWidget(child)) {
+            return;
+        }
+
+        state.ids.delete(child);
+        child.unparent();
+
+        if (state.ids.size === 0) {
+            disconnectAll(state);
+        }
+    },
+};
+
+const openPopovers: WeakSet<Gtk.Popover> = new WeakSet();
+const waitingPopovers: WeakSet<Gtk.Popover> = new WeakSet();
+const mountedPopovers: WeakSet<Gtk.Popover> = new WeakSet();
+
+const showOnceOnScreen = (popover: Gtk.Popover): void => {
+    if (!openPopovers.has(popover) || waitingPopovers.has(popover)) {
+        return;
+    }
+
+    if (recordWhileHidden(popover, "visible", true)) {
+        openPopovers.delete(popover);
+
+        return;
+    }
+
+    const parent = popover.getParent();
+    const wait: [GObject.Object, string] | null = parent === null ? [popover, "notify::parent"] : screenWait(parent);
+
+    if (wait === null) {
+        applyWrite("visible", () => {
+            popover.setVisible(true);
+        });
+    } else {
+        showAfter(popover, ...wait);
+    }
+};
+
+const showAfterCommit = (popover: Gtk.Popover): void => {
+    queueMicrotask(() => {
+        showOnceOnScreen(popover);
+    });
+};
+
+function showAfter(popover: Gtk.Popover, instance: GObject.Object, signal: string): void {
+    waitingPopovers.add(popover);
+    onceSignal(instance, signal, () => {
+        waitingPopovers.delete(popover);
+        showAfterCommit(popover);
+    });
+}
+
+const opensByDefault = (popover: Gtk.Popover, next: Props): boolean => {
+    const isMounting = !mountedPopovers.has(popover);
+    mountedPopovers.add(popover);
+
+    return isMounting && next.visible === undefined && next.defaultVisible === true;
+};
+
+const openPopover = (popover: Gtk.Popover): void => {
+    openPopovers.add(popover);
+    showAfterCommit(popover);
+};
+
+const closePopover = (popover: Gtk.Popover, isWritten: boolean): void => {
+    openPopovers.delete(popover);
+
+    if (isWritten && !recordWhileHidden(popover, "visible", false)) {
+        applyWrite("visible", () => {
+            popover.setVisible(false);
+        });
+    }
+};
+
+/**
+ * GTK can only show a popover whose parent's window is on screen: a popover shown without a parent crashes, and one
+ * shown before the compositor has shown its window blocks the application, waiting for a placement that never comes.
+ * A popover also closes when its content outgrows the size it was placed at, so it opens after the commit has applied
+ * its content. `defaultVisible` opens it the same way when it is created, and `visible={false}` closes it and cancels
+ * an opening that is still waiting. While an `Activity` boundary hides the popover, opening and closing it only
+ * update what the boundary reveals, and the reveal opens it the same way. Under `future.v3ControlledRestore`, removing
+ * `visible` leaves the popover as it is.
+ */
+const popoverVisibility: ElementBehavior<Gtk.Popover> = {
+    update: (popover, prev, next) => {
+        const revealed = revealedVisibility(popover);
+
+        if (revealed !== undefined) {
+            if (revealed) {
+                openPopover(popover);
+            }
+        } else if (opensByDefault(popover, next) || (next.visible === true && prev.visible !== true)) {
+            openPopover(popover);
+        } else if (next.visible === false) {
+            closePopover(popover, true);
+        } else if (next.visible === undefined && prev.visible !== undefined) {
+            closePopover(popover, !future.v3ControlledRestore);
+        }
+
+        return ["visible", "defaultVisible"];
+    },
+};
+
+const glAreaRender: ElementBehavior<Gtk.GLArea> = {
+    update: (area, prev, next) => {
+        if (!Object.is(prev.onRender, next.onRender)) {
+            area.queueRender();
+        }
+
+        return undefined;
+    },
+};
 
 const BUILTIN_BEHAVIORS: Record<string, ElementConfig<never>> = {
-    ...forTypes(SINGLE_CHILD_TYPES, {
-        behaviors: [childSetterSlot()],
-    }),
-    ...forTypes(["GtkHeaderBar", "GtkActionBar"], {
+    ...forTypes(
+        SINGLE_CHILD_TYPES.filter((type) => type !== "GtkListBoxRow"),
+        {
+            behaviors: [childSetterSlot()],
+        },
+    ),
+    GtkListBoxRow: {
+        behaviors: [childSetterSlot<Gtk.ListBoxRow>(isPlainRow)],
+    },
+    GtkHeaderBar: {
+        behaviors: barPacking,
+    },
+    GtkActionBar: {
+        behaviors: [...barPacking, setterSlot<Gtk.ActionBar, Gtk.Widget>("center", Gtk.Widget, "setCenterWidget")],
+    },
+    GtkWindow: {
         behaviors: [
-            addRemoveSlot<Gtk.Widget, Gtk.HeaderBar | Gtk.ActionBar>(
-                "start",
-                "GtkWidget",
-                (bar, child) => {
-                    bar.packStart(child);
-                },
-                (bar, child) => {
-                    bar.remove(child);
-                },
-            ),
-            addRemoveSlot<Gtk.Widget, Gtk.HeaderBar | Gtk.ActionBar>(
-                "end",
-                "GtkWidget",
-                (bar, child) => {
-                    bar.packEnd(child);
-                },
-                (bar, child) => {
-                    bar.remove(child);
-                },
+            childSetterSlot(),
+            holdingOneChild(
+                slot<Gtk.Window, Gtk.Widget>("titlebar", Gtk.Widget, {
+                    attach: (window, titlebar) => {
+                        window.setTitlebar(titlebar);
+                    },
+                    detach: (window, _titlebar, info) => {
+                        if (!info.isParentRemoved) {
+                            window.setTitlebar(info.remaining.at(-1) ?? null);
+                        }
+                    },
+                }),
             ),
         ],
-    }),
-    GtkWindow: {
-        behaviors: [childSetterSlot()],
+    },
+    GtkMenuButton: {
+        behaviors: [
+            setterSlot<Gtk.MenuButton, Gtk.Popover>("children", Gtk.Popover, "setPopover"),
+            childSetterSlot<Gtk.MenuButton>(),
+            customChildSlots,
+        ],
+    },
+    GtkPopover: {
+        behaviors: [childSetterSlot(), popoverVisibility],
+    },
+    GtkPopoverMenu: {
+        behaviors: [customChildSlots],
+    },
+    GtkPopoverMenuBar: {
+        behaviors: [customChildSlots],
+    },
+    GtkCheckButton: {
+        behaviors: [checkButtonUnderline, childSetterSlot<Gtk.CheckButton>()],
     },
     GtkWidget: {
         behaviors: [
-            slot<Gtk.Widget, Gtk.Popover>("children", "GtkPopover", {
-                attach: (parent, popover) => {
-                    popover.setParent(parent);
-                },
-                detach: (_parent, popover) => {
-                    popover.unparent();
-                },
-            }),
-            addRemoveSlot<Gtk.EventController, Gtk.Widget>(
-                "controllers",
-                "GtkEventController",
-                (widget, controller) => {
-                    widget.addController(controller);
-                },
-                (widget, controller) => {
-                    widget.removeController(controller);
-                },
+            value<Gtk.Widget, Gtk.TextDirection | null>(
+                "textDirection",
+                (widget, direction) => widget.setDirection(direction ?? Gtk.TextDirection.NONE),
+                Gtk.TextDirection.NONE,
             ),
-            slot<Gtk.Widget, Gtk.LayoutManager>("layoutManager", "GtkLayoutManager", {
-                attach: (widget, manager) => {
-                    widget.setLayoutManager(manager);
-                },
-                detach: (widget) => {
-                    widget.setLayoutManager(null);
-                },
-            }),
-            slot<Gtk.Widget, Gio.ActionGroup>("actionGroups", "GActionGroup", {
+            {
+                update: () => [TEXT_CHILD_ANCHOR_PROP],
+            },
+            attachingOnCommit(
+                slot<Gtk.Widget, Gtk.Popover>("children", Gtk.Popover, {
+                    attach: (parent, popover) => {
+                        popover.setParent(parent);
+                    },
+                    detach: (_parent, popover) => {
+                        popover.unparent();
+                    },
+                }),
+            ),
+            methodSlot<Gtk.Widget, Gtk.EventController>(
+                "controllers",
+                Gtk.EventController,
+                "addController",
+                "removeController",
+            ),
+            setterSlot<Gtk.Widget, Gtk.LayoutManager>("layoutManager", Gtk.LayoutManager, "setLayoutManager"),
+            slot<Gtk.Widget, Gio.ActionGroup>("actionGroups", Gio.ActionGroup, {
                 attach: (widget, group, info) => {
-                    widget.insertActionGroup((info.props.prefix as string | null) ?? "", group);
+                    widget.insertActionGroup((info.props[ACTION_GROUP_PREFIX_PROP] as string | null) ?? "", group);
                 },
                 detach: (widget, _group, info) => {
-                    widget.insertActionGroup((info.props.prefix as string | null) ?? "", null);
+                    widget.insertActionGroup((info.props[ACTION_GROUP_PREFIX_PROP] as string | null) ?? "", null);
                 },
             }),
-            styleBehavior(),
+        ],
+    },
+    GActionGroup: {
+        behaviors: [
+            {
+                update: () => [ACTION_GROUP_PREFIX_PROP],
+            },
         ],
     },
     GtkBox: {
@@ -117,65 +842,118 @@ const BUILTIN_BEHAVIORS: Record<string, ElementConfig<never>> = {
     },
     GtkListBox: {
         behaviors: [
-            wrappingIndexedSlot(Gtk.ListBoxRow, (row, inner) => {
-                row.setChild(inner);
-            }),
-            selectedIndexBehavior(),
+            rowSlot<Gtk.ListBox>(Gtk.ListBoxRow),
+            setterSlot<Gtk.ListBox, Gtk.Widget>("placeholder", Gtk.Widget, "setPlaceholder"),
         ],
     },
     GtkFlowBox: {
-        behaviors: [
-            wrappingIndexedSlot(Gtk.FlowBoxChild, (child, inner) => {
-                child.setChild(inner);
-            }),
-        ],
+        behaviors: [rowSlot<Gtk.FlowBox>(Gtk.FlowBoxChild)],
     },
     GtkOverlay: {
-        behaviors: [
-            childSetterSlot<Gtk.Overlay>(),
-            slot<Gtk.Overlay, Gtk.Widget>("overlays", "GtkWidget", {
-                attach: (overlay, child) => {
-                    overlay.addOverlay(child);
-                },
-                detach: (overlay, child) => {
-                    overlay.removeOverlay(child);
-                },
-                resolve: layoutChild,
-            }),
-        ],
+        behaviors: [childSetterSlot<Gtk.Overlay>(), overlaySlot("overlay")],
     },
-    GtkShortcutController: {
+    GtkSearchBar: {
         behaviors: [
-            addRemoveSlot<Gtk.Shortcut, Gtk.ShortcutController>(
-                "shortcuts",
-                "GtkShortcut",
-                (controller, shortcut) => {
-                    controller.addShortcut(shortcut);
+            childSetterSlot(),
+            value<Gtk.SearchBar, Gtk.Editable | null>(
+                "entry",
+                (bar, entry) => {
+                    bar.connectEntry(entry);
                 },
-                (controller, shortcut) => {
-                    controller.removeShortcut(shortcut);
-                },
+                null,
             ),
         ],
     },
+    GtkEventControllerKey: {
+        behaviors: [keyControllerInputMethod],
+    },
+    GtkShortcutController: {
+        behaviors: [
+            methodSlot<Gtk.ShortcutController, Gtk.Shortcut>(
+                "shortcuts",
+                Gtk.Shortcut,
+                "addShortcut",
+                "removeShortcut",
+            ),
+        ],
+    },
+    GtkCallbackAction: {
+        behaviors: [
+            {
+                create: (props) => Gtk.CallbackAction.new(props.callback as Gtk.ShortcutFunc),
+            },
+        ],
+    },
+    GtkCustomLayout: {
+        behaviors: [
+            {
+                create: (props) =>
+                    Gtk.CustomLayout.new(
+                        (props.requestMode as Gtk.CustomRequestModeFunc | null) ?? null,
+                        props.measure as Gtk.CustomMeasureFunc,
+                        props.allocate as Gtk.CustomAllocateFunc,
+                    ),
+            },
+        ],
+    },
+    GtkShortcutTrigger: {
+        behaviors: [
+            {
+                create: (props) => {
+                    const trigger = Gtk.ShortcutTrigger.parseString(props.accelerator as string);
+
+                    if (trigger === null) {
+                        throw new Error("Invalid shortcut accelerator");
+                    }
+
+                    return trigger;
+                },
+            },
+        ],
+    },
     GtkTextChildAnchor: {
-        behaviors: [{ create: () => Gtk.TextChildAnchor.new() }],
+        behaviors: [
+            {
+                create: (props) => {
+                    const replacement = props.replacement as string | undefined;
+
+                    if (replacement === undefined) {
+                        return Gtk.TextChildAnchor.new();
+                    }
+
+                    if (charLength(replacement) !== 1) {
+                        throw new RangeError("<GtkTextChildAnchor> `replacement` must be a single character");
+                    }
+
+                    return Gtk.TextChildAnchor.newWithReplacement(replacement);
+                },
+            },
+        ],
+    },
+    GtkMediaFile: {
+        behaviors: [
+            {
+                create: ({ file, inputStream }) => {
+                    if (file instanceof Gio.File) {
+                        return Gtk.MediaFile.newForFile(file);
+                    }
+
+                    return inputStream instanceof Gio.InputStream
+                        ? Gtk.MediaFile.newForInputStream(inputStream)
+                        : Gtk.MediaFile.new();
+                },
+            },
+        ],
     },
     GtkTextView: {
         behaviors: [
-            slot<Gtk.TextView, Gtk.TextBuffer>("children", "GtkTextBuffer", {
-                attach: (view, buffer) => {
-                    view.setBuffer(buffer);
-                },
-                detach: (view) => {
-                    view.setBuffer(null);
-                },
-            }),
+            setterSlot<Gtk.TextView, Gtk.TextBuffer>("children", Gtk.TextBuffer, "setBuffer"),
+            textViewAnchorChildren,
         ],
     },
     GActionMap: {
         behaviors: [
-            slot<Gio.ActionMap, Gio.Action>("actions", "GAction", {
+            slot<Gio.ActionMap, Gio.Action>("actions", Gio.Action, {
                 attach: (map, action) => {
                     map.addAction(action);
                 },
@@ -187,21 +965,52 @@ const BUILTIN_BEHAVIORS: Record<string, ElementConfig<never>> = {
     },
     GMenu: {
         behaviors: [
-            list<Gio.Menu, MenuItem>("items", {
-                clear: (menu) => {
-                    menu.removeAll();
+            slot<Gio.Menu, Gio.MenuItem>("children", Gio.MenuItem, {
+                attach: (menu, item, info) => {
+                    menu.insertItem(info.index, item);
                 },
-                add: (menu, item) => {
-                    appendMenuItem(menu, item);
+                reorder: (menu, _item, info) => {
+                    menu.removeAll();
+
+                    for (const item of info.children) {
+                        if (item instanceof Gio.MenuItem) {
+                            menu.appendItem(item);
+                        }
+                    }
+                },
+                detach: (menu, _item, info) => {
+                    menu.remove(info.index);
                 },
             }),
         ],
     },
+    GMenuItem: {
+        behaviors: [
+            value<Gio.MenuItem, string | null>("label", (item, label) => {
+                item.setLabel(label);
+            }),
+            value<Gio.MenuItem, string | null>("action", (item, action) => {
+                if (action === null) {
+                    item.setActionAndTargetValue(null, null);
+                } else {
+                    const [, name, target] = Gio.Action.parseDetailedName(action);
+                    item.setActionAndTargetValue(name, target);
+                }
+            }),
+            ...menuItemAttributes,
+            setterSlot<Gio.MenuItem, Gio.MenuModel>("submenu", Gio.MenuModel, "setSubmenu"),
+            setterSlot<Gio.MenuItem, Gio.MenuModel>("section", Gio.MenuModel, "setSection"),
+        ],
+    },
     GtkColumnView: {
         behaviors: [
-            slot<Gtk.ColumnView, Gtk.ColumnViewColumn>("children", "GtkColumnViewColumn", {
+            slot<Gtk.ColumnView, Gtk.ColumnViewColumn>("children", Gtk.ColumnViewColumn, {
                 attach: (view, column, info) => {
+                    view.appendColumn(column);
                     view.insertColumn(info.index, column);
+                },
+                reorder: (view, _column, info) => {
+                    orderColumns(view, info.children);
                 },
                 detach: (view, column) => {
                     view.removeColumn(column);
@@ -211,7 +1020,7 @@ const BUILTIN_BEHAVIORS: Record<string, ElementConfig<never>> = {
     },
     GtkGrid: {
         behaviors: [
-            slot<Gtk.Grid, Gtk.Widget>("children", "GtkWidget", {
+            slot<Gtk.Grid, Gtk.Widget>("children", Gtk.Widget, {
                 attach: (grid, child) => {
                     grid.attach(child, 0, 0, 1, 1);
                 },
@@ -224,7 +1033,7 @@ const BUILTIN_BEHAVIORS: Record<string, ElementConfig<never>> = {
     },
     GtkFixed: {
         behaviors: [
-            slot<Gtk.Fixed, Gtk.Widget>("children", "GtkWidget", {
+            slot<Gtk.Fixed, Gtk.Widget>("children", Gtk.Widget, {
                 attach: (fixed, child) => {
                     fixed.put(child, 0, 0);
                 },
@@ -249,58 +1058,26 @@ const BUILTIN_BEHAVIORS: Record<string, ElementConfig<never>> = {
     },
     GtkConstraintLayout: {
         behaviors: [
-            addRemoveSlot<Gtk.Constraint, Gtk.ConstraintLayout>(
+            methodSlot<Gtk.ConstraintLayout, Gtk.Constraint>(
                 "constraints",
-                "GtkConstraint",
-                (layout, constraint) => {
-                    layout.addConstraint(constraint);
-                },
-                (layout, constraint) => {
-                    layout.removeConstraint(constraint);
-                },
+                Gtk.Constraint,
+                "addConstraint",
+                "removeConstraint",
             ),
-            addRemoveSlot<Gtk.ConstraintGuide, Gtk.ConstraintLayout>(
+            methodSlot<Gtk.ConstraintLayout, Gtk.ConstraintGuide>(
                 "guides",
-                "GtkConstraintGuide",
-                (layout, guide) => {
-                    layout.addGuide(guide);
-                },
-                (layout, guide) => {
-                    layout.removeGuide(guide);
-                },
+                Gtk.ConstraintGuide,
+                "addGuide",
+                "removeGuide",
             ),
-            list<Gtk.ConstraintLayout, VflConstraints, Gtk.Constraint[]>("vfl", {
-                add: (layout, item) => [
-                    ...layout.addConstraintsFromDescription(
-                        item.lines,
-                        item.hspacing ?? 0,
-                        item.vspacing ?? 0,
-                        item.views ?? new Map<string, Gtk.ConstraintTarget>(),
-                    ),
-                ],
-                remove: (layout, _item, constraints) => {
-                    for (const constraint of constraints) {
-                        layout.removeConstraint(constraint);
-                    }
-                },
-            }),
         ],
     },
     GtkStack: {
-        behaviors: [
-            adoptedChildrenSlot<Gtk.Stack, Gtk.Widget>(
-                "GtkWidget",
-                (stack, child) => stack.addChild(child),
-                (stack, child) => {
-                    stack.remove(child);
-                },
-            ),
-            deferred<Gtk.Stack, string>("visibleChildName", (stack, name) => stack.getChildByName(name) !== null),
-        ],
+        behaviors: [methodSlot<Gtk.Stack, Gtk.Widget>("children", Gtk.Widget, "addChild", "remove")],
     },
     GtkNotebook: {
         behaviors: [
-            slot<Gtk.Notebook, Gtk.Widget>("children", "GtkWidget", {
+            slot<Gtk.Notebook, Gtk.Widget>("children", Gtk.Widget, {
                 attach: (notebook, child, info) => notebook.insertPage(child, null, info.index),
                 reorder: (notebook, child, info) => {
                     notebook.reorderChild(child, info.index);
@@ -310,21 +1087,28 @@ const BUILTIN_BEHAVIORS: Record<string, ElementConfig<never>> = {
                 },
                 resolve: (notebook, child) => notebook.getPage(child),
             }),
+            notebookActionWidget("actionStart", Gtk.PackType.START),
+            notebookActionWidget("actionEnd", Gtk.PackType.END),
+        ],
+    },
+    GtkNotebookPage: {
+        behaviors: [
+            holdingOneChild(
+                slot<Gtk.NotebookPage, Gtk.Widget>("tab", Gtk.Widget, {
+                    attach: (page, tab) => {
+                        setPageTab(page, tab);
+                    },
+                    detach: (page, _tab, info) => {
+                        setPageTab(page, info.remaining.at(-1) ?? null);
+                    },
+                }),
+            ),
         ],
     },
     GtkApplication: {
         behaviors: [
             applicationCreator(Gtk.Application),
-            addRemoveSlot<Gtk.Window, Gtk.Application>(
-                "children",
-                "GtkWindow",
-                (application, window) => {
-                    application.addWindow(window);
-                },
-                (application, window) => {
-                    application.removeWindow(window);
-                },
-            ),
+            methodSlot<Gtk.Application, Gtk.Window>("children", Gtk.Window, "addWindow", "removeWindow"),
             list<Gtk.Application, ActionAccel>("actionAccels", {
                 add: (application, item) => {
                     application.setAccelsForAction(item.detailedActionName, item.accels);
@@ -346,6 +1130,51 @@ const BUILTIN_BEHAVIORS: Record<string, ElementConfig<never>> = {
                 add: (dialog, section) => {
                     dialog.addCreditSection(section.sectionName, section.people);
                 },
+            }),
+        ],
+    },
+    AdwAboutDialog: {
+        behaviors: [
+            list<Adw.AboutDialog, AboutDialogLink>("links", {
+                add: (dialog, link) => dialog.addLink(link.title, link.url),
+            }),
+            list<Adw.AboutDialog, AboutDialogSection>("creditSections", {
+                add: (dialog, section) => dialog.addCreditSection(section.name ?? null, section.people),
+            }),
+            list<Adw.AboutDialog, AboutDialogSection>("acknowledgementSections", {
+                add: (dialog, section) => dialog.addAcknowledgementSection(section.name ?? null, section.people),
+            }),
+            list<Adw.AboutDialog, AboutDialogLegalSection>("legalSections", {
+                add: (dialog, section) =>
+                    dialog.addLegalSection(
+                        section.title,
+                        section.copyright ?? null,
+                        section.licenseType,
+                        section.license ?? null,
+                    ),
+            }),
+            list<Adw.AboutDialog, AboutDialogOtherApp>("otherApps", {
+                add: (dialog, app) => dialog.addOtherApp(app.appid, app.name, app.summary),
+            }),
+        ],
+    },
+    AdwTabBar: {
+        behaviors: [tabExtraDropTarget],
+    },
+    AdwTabOverview: {
+        behaviors: [childSetterSlot<Adw.TabOverview>(), tabExtraDropTarget],
+    },
+    AdwTabPage: {
+        behaviors: [
+            value<Adw.TabPage, boolean>(
+                "pinned",
+                (page, pinned) => tabViewParent(page.getChild())?.setPagePinned(page, pinned),
+                false,
+            ),
+            value<Adw.TabPage, boolean>("selected", (page, selected) => {
+                if (selected) {
+                    tabViewParent(page.getChild())?.setSelectedPage(page);
+                }
             }),
         ],
     },
@@ -394,189 +1223,238 @@ const BUILTIN_BEHAVIORS: Record<string, ElementConfig<never>> = {
     },
     GtkDrawingArea: {
         behaviors: [
-            value<Gtk.DrawingArea, Gtk.DrawingAreaDrawFunc>("drawFunc", (area, draw) => {
-                area.setDrawFunc(draw);
-                area.queueDraw();
-            }),
+            value<Gtk.DrawingArea, Gtk.DrawingAreaDrawFunc | null>(
+                "drawFunc",
+                (area, draw) => {
+                    area.setDrawFunc(draw);
+                    area.queueDraw();
+                },
+                null,
+            ),
         ],
+    },
+    GtkGLArea: {
+        behaviors: [glAreaRender],
     },
     GtkDragSource: {
         behaviors: [
-            value<Gtk.DragSource, DragSourceIcon>("icon", (source, icon) => {
-                source.setIcon(icon.paintable ?? null, icon.hotX ?? 0, icon.hotY ?? 0);
+            value<Gtk.DragSource, DragSourceIcon | null>("icon", (source, icon) => {
+                source.setIcon(icon?.paintable ?? null, icon?.hotX ?? 0, icon?.hotY ?? 0);
             }),
         ],
     },
     GtkEditable: {
-        behaviors: [controlledText("text")],
+        behaviors: [controlledText],
+    },
+    AdwApplication: {
+        behaviors: [applicationCreator(Adw.Application)],
+    },
+    AdwSidebar: {
+        behaviors: [sidebarSections],
+    },
+    AdwSidebarSection: {
+        behaviors: [sidebarItems],
+    },
+    AdwMultiLayoutView: {
+        behaviors: [multiLayoutLayouts, multiLayoutSlots],
+    },
+    AdwClampScrollable: {
+        behaviors: [
+            setterSlot<Adw.ClampScrollable, Gtk.Scrollable & Gtk.Widget>("children", scrollableWidget, "setChild"),
+        ],
+    },
+    ...forTypes(CONTENT_SETTER_TYPES, {
+        behaviors: [contentSetter],
+    }),
+    AdwDialog: {
+        behaviors: [childSetter, breakpoints],
+    },
+    AdwApplicationWindow: {
+        behaviors: [contentSetter, breakpoints],
+    },
+    AdwWindow: {
+        behaviors: [contentSetter, breakpoints],
+    },
+    AdwBreakpointBin: {
+        behaviors: [
+            childSetter,
+            methodSlot<Adw.BreakpointBin, Adw.Breakpoint>(
+                "breakpoints",
+                Adw.Breakpoint,
+                "addBreakpoint",
+                "removeBreakpoint",
+            ),
+        ],
+    },
+    AdwActionRow: {
+        behaviors: [...prefixSuffix, suffixChildren],
+    },
+    AdwEntryRow: {
+        behaviors: [...prefixSuffix, suffixChildren],
+    },
+    AdwExpanderRow: {
+        behaviors: [...prefixSuffix, expanderRows],
+    },
+    AdwNavigationSplitView: {
+        behaviors: [contentSetterSlot<Adw.NavigationSplitView, Adw.NavigationPage>(Adw.NavigationPage)],
+    },
+    AdwWrapBox: {
+        behaviors: [boxSlot<Adw.WrapBox>()],
+    },
+    AdwCarousel: {
+        behaviors: [
+            slot<Adw.Carousel, Gtk.Widget>("children", Gtk.Widget, {
+                attach: (carousel, child, info) => {
+                    carousel.insert(child, info.index);
+                },
+                detach: (carousel, child) => {
+                    carousel.remove(child);
+                },
+                reorder: (carousel, child, info) => {
+                    carousel.reorder(child, info.index);
+                },
+            }),
+        ],
+    },
+    AdwPreferencesPage: {
+        behaviors: [
+            slot<Adw.PreferencesPage, Adw.PreferencesGroup>("children", Adw.PreferencesGroup, {
+                attach: (page, group, info) => {
+                    page.insert(group, info.index);
+                },
+                detach: (page, group) => {
+                    page.remove(group);
+                },
+            }),
+        ],
+    },
+    AdwPreferencesDialog: {
+        behaviors: [preferencesPages],
+    },
+    AdwPreferencesWindow: {
+        behaviors: [preferencesPages],
+    },
+    AdwPreferencesGroup: {
+        behaviors: [methodSlot<Adw.PreferencesGroup, Gtk.Widget>("children", Gtk.Widget, "add", "remove")],
+    },
+    AdwTabView: {
+        behaviors: [
+            slot<Adw.TabView, Gtk.Widget>("children", Gtk.Widget, {
+                attach: attachTabPage,
+                reorder: (view, _child, info) => {
+                    reorderTabPages(view, info.children);
+
+                    return info.adopted;
+                },
+                detach: (_view, child, info) => {
+                    const owner = tabViewParent(child);
+
+                    if (info.adopted instanceof Adw.TabPage && owner !== null) {
+                        closeTabPage(owner, info.adopted, info.props);
+                    }
+                },
+                resolve: (_view, child) => tabViewParent(child)?.getPage(child) ?? null,
+            }),
+        ],
+    },
+    AdwNavigationView: {
+        behaviors: [
+            methodSlot<Adw.NavigationView, Adw.NavigationPage>("children", Adw.NavigationPage, "add", "remove"),
+        ],
+    },
+    AdwViewStack: {
+        behaviors: [methodSlot<Adw.ViewStack, Gtk.Widget>("children", Gtk.Widget, "add", "remove")],
+    },
+    AdwToolbarView: {
+        behaviors: [
+            contentSetterSlot<Adw.ToolbarView>(Gtk.Widget),
+            methodSlot<Adw.ToolbarView, Gtk.Widget>("top", Gtk.Widget, "addTopBar", "remove"),
+            methodSlot<Adw.ToolbarView, Gtk.Widget>("bottom", Gtk.Widget, "addBottomBar", "remove"),
+        ],
+    },
+    AdwHeaderBar: {
+        behaviors: barPacking,
+    },
+    AdwShortcutsDialog: {
+        behaviors: [methodSlot<Adw.ShortcutsDialog, Adw.ShortcutsSection>("children", Adw.ShortcutsSection, "add")],
+    },
+    AdwShortcutsSection: {
+        behaviors: [methodSlot<Adw.ShortcutsSection, Adw.ShortcutsItem>("children", Adw.ShortcutsItem, "add")],
+    },
+    AdwToggleGroup: {
+        behaviors: [methodSlot<Adw.ToggleGroup, Adw.Toggle>("children", Adw.Toggle, "add", "remove")],
+    },
+    AdwAlertDialog: {
+        behaviors: [
+            alertDialogExtraChild,
+            keyedList<Adw.AlertDialog, AlertDialogResponse>("responses", {
+                key: (response) => response.id,
+                add: (dialog, response) => {
+                    dialog.addResponse(response.id, response.label);
+                    applyResponseState(dialog, response);
+                },
+                update: (dialog, response) => {
+                    dialog.setResponseLabel(response.id, response.label);
+                    applyResponseState(dialog, response);
+                },
+                remove: (dialog, response) => {
+                    dialog.removeResponse(response.id);
+                },
+            }),
+        ],
+    },
+};
+
+const warnStaleOpenProp = <P extends Gtk.Widget>(
+    prop: string,
+    signal: string,
+    isOpen: (object: P) => boolean,
+    advice: string,
+): ElementBehavior<P> => {
+    const rendered: WeakMap<P, Props> = new WeakMap();
+    const check = (object: P): string | null =>
+        rendered.get(object)?.[prop] === true && !isOpen(object) && object.getParent() !== null
+            ? `${describeElement(object, {})} was dismissed by the user while the app still passes ${prop}={true}. ${advice}`
+            : null;
+
+    return {
+        update: (object, _prev, next) => {
+            if (!rendered.has(object)) {
+                watchDismissal(object, signal, `${typeNameOf(object)}:${prop}`, () => check(object));
+            }
+
+            rendered.set(object, next);
+
+            return undefined;
+        },
+    };
+};
+
+const DISMISSAL_BEHAVIORS: Record<string, ElementConfig<never>> = {
+    GtkPopover: {
+        behaviors: [
+            warnStaleOpenProp<Gtk.Popover>(
+                "visible",
+                "closed",
+                (popover) => popover.getVisible(),
+                "Set it to false from onClosed.",
+            ),
+        ],
+    },
+    GtkMenuButton: {
+        behaviors: [
+            warnStaleOpenProp<Gtk.MenuButton>(
+                "active",
+                "notify::active",
+                (button) => button.getActive(),
+                "Set it to false from onNotifyActive.",
+            ),
+        ],
     },
 };
 
 function layoutChild(parent: Gtk.Widget, child: Gtk.Widget): GObject.Object | null {
     return parent.getLayoutManager()?.getLayoutChild(child) ?? null;
-}
-
-const isNullish = (value: unknown): boolean => value === undefined || value === null;
-const isInitialNull = (prevValue: unknown, value: unknown): boolean => value === null && prevValue === undefined;
-
-const withStyleClass = (classes: unknown, className: string): string[] =>
-    Array.isArray(classes) ? [...(classes as string[]), className] : [className];
-
-const hasCssClassesChange = (prev: Props, next: Props): boolean => {
-    const classes = next.cssClasses;
-
-    if (classes === undefined || Object.is(prev.cssClasses, classes)) {
-        return false;
-    }
-
-    return !isInitialNull(prev.cssClasses, classes);
-};
-
-const didWriteCssClasses = (widget: Gtk.Widget, prev: Props, next: Props, className: string | null): boolean => {
-    if (className === null || !hasCssClassesChange(prev, next)) {
-        return false;
-    }
-
-    applyWrite(CSS_CLASSES_PROP, () => {
-        Reflect.set(widget, CSS_CLASSES_PROP, withStyleClass(next.cssClasses, className));
-    });
-
-    return true;
-};
-
-const isRestyled = (prev: Props, next: Props): boolean => {
-    if (isNullish(prev.style) && isNullish(next.style)) {
-        return false;
-    }
-
-    return !Object.is(prev.style, next.style);
-};
-
-function updateStyle(widget: Gtk.Widget, prev: Props, next: Props): Iterable<string> | undefined {
-    const isChanged = isRestyled(prev, next);
-    const className = isChanged ? applyStyle(widget, next.style) : styleClass(widget);
-
-    if (!isChanged && className === null) {
-        return;
-    }
-
-    return didWriteCssClasses(widget, prev, next, className) ? ["style", "cssClasses"] : ["style"];
-}
-
-function styleBehavior(): ElementBehavior<Gtk.Widget> {
-    return { update: updateStyle };
-}
-
-function selectedRowIndex(box: Gtk.ListBox): number {
-    return box.getSelectedRow()?.getIndex() ?? NO_SELECTION;
-}
-
-function selectedIndexError(value: number): Error {
-    return new Error(
-        "The 'selectedIndex' of a <GtkListBox> must be a whole number, or -1 to select no row; " +
-        `received ${String(value)}.`,
-    );
-}
-
-function desiredIndex(value: unknown): number | undefined {
-    if (value === null) {
-        return NO_SELECTION;
-    }
-
-    if (typeof value !== "number") {
-        return undefined;
-    }
-
-    if (!Number.isSafeInteger(value)) {
-        throw selectedIndexError(value);
-    }
-
-    return value;
-}
-
-function selectRowAt(box: Gtk.ListBox, row: Gtk.ListBoxRow): void {
-    applyWrite(SELECTED_INDEX_PROP, () => {
-        box.selectRow(row);
-    });
-}
-
-function clearSelection(box: Gtk.ListBox): void {
-    applyWrite(SELECTED_INDEX_PROP, () => {
-        box.unselectAll();
-    });
-}
-
-function applySelectedIndex(box: Gtk.ListBox, state: SelectedIndexState): void {
-    const { desired } = state;
-
-    if (desired === undefined || selectedRowIndex(box) === desired) {
-        return;
-    }
-
-    if (desired < 0) {
-        clearSelection(box);
-
-        return;
-    }
-
-    const row = box.getRowAtIndex(desired);
-
-    if (row !== null) {
-        selectRowAt(box, row);
-    }
-}
-
-function scheduleSelectedIndex(box: Gtk.ListBox, state: SelectedIndexState): void {
-    if (state.isScheduled) {
-        return;
-    }
-
-    state.isScheduled = true;
-
-    queueMicrotask(() => {
-        state.isScheduled = false;
-
-        if (state.disconnect !== null) {
-            applySelectedIndex(box, state);
-        }
-    });
-}
-
-function watchSelectionDrift(box: Gtk.ListBox, state: SelectedIndexState): void {
-    if (state.disconnect !== null) {
-        return;
-    }
-
-    const handler = (): undefined => {
-        scheduleSelectedIndex(box, state);
-    };
-
-    box.on(SELECTION_SIGNAL, handler);
-
-    state.disconnect = (): void => {
-        box.off(SELECTION_SIGNAL, handler);
-    };
-}
-
-function selectedIndexBehavior(): ElementBehavior<Gtk.ListBox> {
-    return {
-        deferred: [SELECTED_INDEX_PROP],
-        initialize: (): SelectedIndexState => ({ desired: undefined, isScheduled: false, disconnect: null }),
-        update: (_box, _prev, next, context) => {
-            (context as SelectedIndexState).desired = desiredIndex(next[SELECTED_INDEX_PROP]);
-
-            return [SELECTED_INDEX_PROP];
-        },
-        flush: (box, context) => {
-            applySelectedIndex(box, context as SelectedIndexState);
-            watchSelectionDrift(box, context as SelectedIndexState);
-        },
-        teardown: (_box, context) => {
-            const state = context as SelectedIndexState;
-            state.disconnect?.();
-            state.disconnect = null;
-        },
-    };
 }
 
 const addMainOption = (application: Gtk.Application, option: MainOption): void => {
@@ -590,33 +1468,17 @@ const addMainOption = (application: Gtk.Application, option: MainOption): void =
     );
 };
 
-const buildMenu = (items: MenuItem[]): Gio.Menu => {
-    const menu = Gio.Menu.new();
-
-    for (const item of items) {
-        appendMenuItem(menu, item);
+function getSlotId(name: string): string | null {
+    if (name.length <= SLOT_SUFFIX.length || !name.endsWith(SLOT_SUFFIX)) {
+        return null;
     }
 
-    return menu;
-};
-
-function appendMenuItem(menu: Gio.Menu, item: MenuItem): void {
-    const label = item.label ?? null;
-
-    if (item.submenu !== undefined) {
-        menu.appendSubmenu(label, buildMenu(item.submenu));
-
-        return;
-    }
-
-    if (item.section !== undefined) {
-        menu.appendSection(label, buildMenu(item.section));
-
-        return;
-    }
-
-    menu.append(label, item.action ?? null);
+    return name.slice(0, -SLOT_SUFFIX.length);
 }
 
 registerElements(BUILTIN_ELEMENTS);
 registerElements(BUILTIN_BEHAVIORS);
+
+if (process.env.NODE_ENV !== "production") {
+    registerElements(DISMISSAL_BEHAVIORS);
+}

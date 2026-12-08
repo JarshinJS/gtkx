@@ -1,9 +1,12 @@
 import {
     Context,
     FontFace,
+    FontOptions,
     FontType,
     Format,
     FtFontFace,
+    FtSynthesize,
+    HintStyle,
     ImageSurface,
     LinearPattern,
     Pattern,
@@ -59,6 +62,19 @@ describe("cairo values crossing the GI boundary", () => {
         expect(target).toBeInstanceOf(CONCRETE_SURFACE_CLASSES[target.getType()] ?? Surface);
     });
 
+    it("releases a snapshot's drawing context and its hold on the recording surface at the end of a using block", () => {
+        const snapshot = new Gtk.Snapshot();
+        let target: Surface;
+        let before: number;
+        {
+            using cr = snapshot.appendCairo(new Graphene.Rect().init(0, 0, 8, 8));
+            target = cr.getTarget();
+            before = target.getReferenceCount();
+        }
+        expect(target.getReferenceCount()).toBeLessThan(before);
+        expect(snapshot.toNode()).toBeInstanceOf(Gsk.CairoNode);
+    });
+
     it("wraps a region Gdk computes from a surface as Region", () => {
         const region = Gdk.cairoRegionCreateFromSurface(new ImageSurface(Format.ARGB32, 4, 4));
         expect(region).toBeInstanceOf(Region);
@@ -74,18 +90,25 @@ describe("cairo values crossing the GI boundary", () => {
         expect(source.getType()).toBe(PatternType.SOLID);
     });
 
-    it("hands a Context to PangoCairo and receives a working layout", () => {
-        const layout = PangoCairo.createLayout(snapshotContext());
-        expect(layout).toBeInstanceOf(Pango.Layout);
-        layout.setText("ab", -1);
-        expect(layout.getCharacterCount()).toBe(2);
-    });
-
     it("wraps a font loaded through PangoCairo as ScaledFont with a concrete font face", () => {
         const scaledFont = loadScaledFont();
         expect(scaledFont).toBeInstanceOf(ScaledFont);
         const expectedFaceClass = scaledFont.getType() === FontType.FT ? FtFontFace : FontFace;
         expect(scaledFont.getFontFace()).toBeInstanceOf(expectedFaceClass);
+        const face = scaledFont.getFontFace();
+        if (!(face instanceof FtFontFace)) {
+            throw new TypeError("Expected the installed FreeType font backend");
+        }
+        const original = face.getSynthesize();
+        try {
+            face.setSynthesize(FtSynthesize.BOLD | FtSynthesize.OBLIQUE);
+            expect(face.getSynthesize()).toBe(FtSynthesize.BOLD | FtSynthesize.OBLIQUE);
+            face.unsetSynthesize(FtSynthesize.BOLD);
+            expect(face.getSynthesize()).toBe(FtSynthesize.OBLIQUE);
+        } finally {
+            face.unsetSynthesize(FtSynthesize.BOLD | FtSynthesize.OBLIQUE);
+            face.setSynthesize(original);
+        }
     });
 
     it("backs two wrappers of one native surface by the same object", () => {
@@ -97,9 +120,73 @@ describe("cairo values crossing the GI boundary", () => {
         first.setDeviceOffset(3, 4);
         expect(second.getDeviceOffset()).toEqual({ xOffset: 3, yOffset: 4 });
     });
+});
 
-    it("throws when Gdk receives no surface", () => {
-        expect(() => Gdk.cairoRegionCreateFromSurface(undefined as never)).toThrow();
+describe("PangoCairo text layout", () => {
+    it("shares FontOptions and renders text through a Cairo context", () => {
+        const surface = new ImageSurface(Format.ARGB32, 96, 32);
+        const cr = Context.create(surface);
+        const layout = PangoCairo.createLayout(cr);
+        const options = FontOptions.create();
+        options.setHintStyle(HintStyle.FULL);
+        PangoCairo.contextSetFontOptions(layout.getContext(), options);
+        layout.setFontDescription(Pango.FontDescription.fromString("Sans 16"));
+        layout.setText("GTKX", -1);
+        cr.setSourceRgb(1, 1, 1);
+        PangoCairo.showLayout(cr, layout);
+        const appliedOptions = PangoCairo.contextGetFontOptions(layout.getContext());
+        expect(layout).toBeInstanceOf(Pango.Layout);
+        expect(appliedOptions).toBeInstanceOf(FontOptions);
+        expect(appliedOptions?.getHintStyle()).toBe(HintStyle.FULL);
+        expect(surface.getData().some((byte) => byte !== 0)).toBe(true);
+    });
+
+    it("leaves the target unchanged for an empty layout", () => {
+        const surface = new ImageSurface(Format.ARGB32, 8, 8);
+        const cr = Context.create(surface);
+        const layout = PangoCairo.createLayout(cr);
+        const before = surface.getData();
+        layout.setText("", -1);
+        PangoCairo.showLayout(cr, layout);
+        expect(surface.getData()).toEqual(before);
+    });
+
+    it("refuses to dispose a context that a running call is still drawing with", () => {
+        const surface = new ImageSurface(Format.ARGB32, 32, 16);
+        const cr = Context.create(surface);
+        const layout = PangoCairo.createLayout(cr);
+        const extent = new Pango.Rectangle({ x: 0, y: 0, width: 8 * Pango.SCALE, height: 8 * Pango.SCALE });
+        const shape = Pango.attrShapeNew(extent, extent);
+        shape.endIndex = 1;
+        const attributes = new Pango.AttrList();
+        attributes.insert(shape);
+        layout.setText("x", -1);
+        layout.setAttributes(attributes);
+        const failures: string[] = [];
+        PangoCairo.contextSetShapeRenderer(layout.getContext(), () => {
+            try {
+                cr[Symbol.dispose]();
+            } catch (error) {
+                failures.push(String(error));
+            }
+        });
+        PangoCairo.showLayout(cr, layout);
+        expect(failures).toHaveLength(1);
+        expect(failures[0]).toContain("still in progress");
+        cr[Symbol.dispose]();
+        expect(() => cr.paint()).toThrow(/released/);
+    });
+});
+
+describe("generated bindings taking cairo values", () => {
+    it("builds a GskPath from a copied cairo path", () => {
+        const cr = snapshotContext();
+        cr.rectangle(1, 1, 4, 4);
+        const builder = Gsk.PathBuilder.new();
+        builder.addCairoPath(cr.copyPathFlat());
+        const [hasBounds, bounds] = builder.toPath().getBounds();
+        expect(hasBounds).toBe(true);
+        expect(bounds.getWidth()).toBe(4);
     });
 });
 

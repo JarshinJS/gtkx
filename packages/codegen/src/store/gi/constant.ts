@@ -1,65 +1,60 @@
 import { sanitizeIdentifier, sourceStringLiteral } from "@gtkx/utils";
+import type { Library } from "../../gir/library.js";
 import type { GirConstant } from "../../gir/namespace.js";
 import type { PrimitiveCategory } from "../../gir/primitives.js";
-import type { TypeId } from "../../gir/type-id.js";
 import type { ModuleContext } from "../../writer/context.js";
+import { hasPrimitivePointer, hasScalarPointer, primitiveCategoryThroughAliases } from "../../analysis/type-shape.js";
 import { isEmittableEntity } from "../../gir/emittable.js";
 import { getDoc } from "./doc-spec.js";
 
 const TRUE_VALUES: Set<string> = new Set(["true", "1"]);
-const BIGINT_CATEGORIES: Set<PrimitiveCategory> = new Set(["bigint64", "biguint64", "gtype", "pointer"]);
+const BIGINT_CATEGORIES: Set<PrimitiveCategory> = new Set(["bigint64", "biguint64", "gtype"]);
+
+const isEmittableConstant = (library: Library, constant: GirConstant): boolean =>
+    isEmittableEntity(constant) &&
+    !hasPrimitivePointer(library, constant.type) &&
+    !hasScalarPointer(library, constant.type, constant.cType);
 
 const generateConstant = (context: ModuleContext, constant: GirConstant): void => {
-    if (!isEmittableEntity(constant)) {
+    if (!isEmittableConstant(context.library, constant)) {
         return;
     }
 
     const doc = getDoc(constant);
     const name = sanitizeIdentifier(constant.name);
+    const literal = constantLiteral(context, constant);
+    const annotation = literal === "true" || literal === "false" ? `: ${literal}` : "";
 
     context.declare({
         name,
-        code: `${doc}export const ${name} = ${constantLiteral(context, constant)};`,
+        code: `${doc}export const ${name}${annotation} = ${literal};`,
     });
 };
 
 const constantLiteral = (context: ModuleContext, constant: GirConstant): string => {
-    if (hasPrimitiveCategory(context, constant.type, "string")) {
+    const category = primitiveCategoryThroughAliases(context.library, constant.type);
+
+    if (category === "string") {
         return sourceStringLiteral(constant.value);
     }
 
-    if (hasPrimitiveCategory(context, constant.type, "boolean")) {
-        return TRUE_VALUES.has(constant.value) ? "true" : "false";
+    if (category === "boolean") {
+        return TRUE_VALUES.has(constant.value.trim()) ? "true" : "false";
     }
 
-    return numericConstantLiteral(context, constant);
+    return numericConstantLiteral(constant, category);
 };
 
-const numericConstantLiteral = (context: ModuleContext, constant: GirConstant): string => {
-    if (!isNumericLiteral(constant.value)) {
-        return sourceStringLiteral(constant.value);
+const numericConstantLiteral = (constant: GirConstant, category: PrimitiveCategory | undefined): string => {
+    const value = constant.value.trim();
+
+    if (!isNumericLiteral(value)) {
+        return sourceStringLiteral(value);
     }
 
-    return isBigIntConstant(context, constant.type) ? `${constant.value}n` : constant.value;
-};
-
-const isBigIntConstant = (context: ModuleContext, type: TypeId | undefined): boolean =>
-    [...BIGINT_CATEGORIES].some((category) => hasPrimitiveCategory(context, type, category));
-
-const hasPrimitiveCategory = (
-    context: ModuleContext,
-    type: TypeId | undefined,
-    category: PrimitiveCategory,
-): boolean => {
-    if (type === undefined) {
-        return false;
-    }
-
-    const resolved = context.library.typeFor(type);
-
-    return resolved?.kind === "primitive" && resolved.category === category;
+    return category !== undefined && BIGINT_CATEGORIES.has(category) ? `${value}n` : value;
 };
 
 const isNumericLiteral = (value: string): boolean => /^-?(?:\d+|\d*\.\d+)$/.test(value);
 
-export { generateConstant, constantLiteral };
+export { generateConstant, constantLiteral, isEmittableConstant };

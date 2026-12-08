@@ -4,6 +4,7 @@ import { tScalar } from "../analysis/descriptor.js";
 type GlScalar = {
     descriptor: string;
     tsAlias: string;
+    tsPrimitive?: "bigint";
     viewType?: string;
     isGroupBearing?: boolean;
 };
@@ -15,34 +16,34 @@ type ParsedCType = {
 };
 
 type ParamPlan =
-    | { kind: "scalar"; scalar: GlScalar } |
-    { kind: "boolean" } |
-    { kind: "sync" } |
-    { kind: "string-in" } |
-    { kind: "string-array-in" } |
-    { kind: "array-in"; scalar: GlScalar } |
-    { kind: "ref-out"; scalar: GlScalar } |
-    { kind: "ref-array-out"; scalar: GlScalar; lenParamName: string } |
-    { kind: "ref-fixed-out"; scalar: GlScalar; length: number } |
-    { kind: "string-out"; lenParamName: string } |
-    { kind: "buffer" } |
-    { kind: "byte-offset" } |
-    { kind: "byte-offset-array" };
+    | { kind: "scalar"; scalar: GlScalar }
+    | { kind: "boolean" }
+    | { kind: "sync" }
+    | { kind: "string-in" }
+    | { kind: "string-array-in" }
+    | { kind: "array-in"; scalar: GlScalar; isNullable: boolean }
+    | { kind: "ref-out"; scalar: GlScalar }
+    | { kind: "ref-array-out"; scalar: GlScalar; lenParamName: string }
+    | { kind: "ref-fixed-out"; scalar: GlScalar; length: number }
+    | { kind: "string-out"; lenParamName: string }
+    | { kind: "buffer" }
+    | { kind: "byte-offset" }
+    | { kind: "byte-offset-array" };
 
 type ReturnPlan =
-    | { kind: "void" } |
-    { kind: "scalar"; scalar: GlScalar } |
-    { kind: "boolean" } |
-    { kind: "string" } |
-    { kind: "sync" } |
-    { kind: "opaque-pointer" };
+    | { kind: "void" }
+    | { kind: "scalar"; scalar: GlScalar }
+    | { kind: "boolean" }
+    | { kind: "string" }
+    | { kind: "sync" }
+    | { kind: "opaque-pointer" };
 
 type GlExclusionReason =
-    | "callback-parameter" |
-    "compsize-output" |
-    "computed-output-length" |
-    "unsupported-shape" |
-    "override-owned";
+    | "callback-parameter"
+    | "compsize-output"
+    | "computed-output-length"
+    | "unsupported-shape"
+    | "override-owned";
 
 type GlPlanPolicy = {
     byteOffsetParams: Set<string>;
@@ -51,12 +52,12 @@ type GlPlanPolicy = {
 
 type CommandPlan =
     | {
-        isOk: true;
-        command: GlCommand;
-        params: ParamPlan[];
-        returnPlan: ReturnPlan;
-    } |
-    { isOk: false; command: GlCommand; reason: GlExclusionReason };
+          isOk: true;
+          command: GlCommand;
+          params: ParamPlan[];
+          returnPlan: ReturnPlan;
+      }
+    | { isOk: false; command: GlCommand; reason: GlExclusionReason };
 
 type ParamOutcome = { plan: ParamPlan } | { reason: GlExclusionReason };
 
@@ -75,8 +76,14 @@ const GL_SCALARS: Map<string, GlScalar> = new Map([
     ["GLushort", { descriptor: tScalar("uint16"), tsAlias: "GLushort", viewType: "Uint16Array" }],
     ["GLfloat", { descriptor: tScalar("float32"), tsAlias: "GLfloat", viewType: "Float32Array" }],
     ["GLdouble", { descriptor: tScalar("float64"), tsAlias: "GLdouble", viewType: "Float64Array" }],
-    ["GLint64", { descriptor: tScalar("int64"), tsAlias: "GLint64" }],
-    ["GLuint64", { descriptor: tScalar("uint64"), tsAlias: "GLuint64" }],
+    [
+        "GLint64",
+        { descriptor: tScalar("bigint64"), tsAlias: "GLint64", tsPrimitive: "bigint", viewType: "BigInt64Array" },
+    ],
+    [
+        "GLuint64",
+        { descriptor: tScalar("biguint64"), tsAlias: "GLuint64", tsPrimitive: "bigint", viewType: "BigUint64Array" },
+    ],
     ["GLintptr", { descriptor: tScalar("int64"), tsAlias: "GLintptr" }],
     ["GLsizeiptr", { descriptor: tScalar("int64"), tsAlias: "GLsizeiptr" }],
 ]);
@@ -175,6 +182,16 @@ const planCharParam = (command: GlCommand, param: GlParam, parsed: ParsedCType):
     return { reason: "unsupported-shape" };
 };
 
+const isStringArray = (param: GlParam): boolean => {
+    const parsed = parseCType(param.cType);
+
+    return (parsed.base === GL_CHAR || parsed.base === "GLcharARB") && parsed.pointers === 2 && parsed.isConstData;
+};
+
+const isStringLengths = (command: GlCommand, param: GlParam): boolean =>
+    param.len !== undefined &&
+    command.params.some((other) => other !== param && other.len === param.len && isStringArray(other));
+
 const planScalarParam = (
     command: GlCommand,
     param: GlParam,
@@ -192,7 +209,7 @@ const planScalarParam = (
     }
 
     if (parsed.pointers === 1 && parsed.isConstData) {
-        return { plan: { kind: "array-in", scalar } };
+        return { plan: { kind: "array-in", scalar, isNullable: isStringLengths(command, param) } };
     }
 
     if (parsed.pointers === 1) {

@@ -2,11 +2,11 @@ import { sanitizeTypeIdentifier } from "@gtkx/utils";
 import type { GirClass } from "../../gir/class.js";
 import type { Library } from "../../gir/library.js";
 import type { GirAlias, GirNamespace } from "../../gir/namespace.js";
-import { renderTsType } from "../../analysis/ts-type.js";
+import { isEmittableAlias } from "../../analysis/alias-admission.js";
+import { renderAliasTargetTsType } from "../../analysis/ts-type.js";
 import { getParentRef } from "../../gir/ancestry.js";
-import { isEmittableEntity } from "../../gir/emittable.js";
-import { PRIMITIVE_TS_TYPE, primitiveCategory } from "../../gir/primitives.js";
 import { ModuleContext } from "../../writer/context.js";
+import { renderBootstrapModule } from "./bootstrap.js";
 import { generateCallback } from "./callback.js";
 import { generateClass } from "./class.js";
 import { generateConstant } from "./constant.js";
@@ -24,21 +24,20 @@ type TopologicalState = {
     result: GirClass[];
 };
 
-const generateNamespaceModule = (namespace: GirNamespace, library: Library): string => {
+type NamespaceModule = {
+    source: string;
+    bootstrapSource: string;
+};
+
+const generateNamespaceModule = (namespace: GirNamespace, library: Library): NamespaceModule => {
     const context = new ModuleContext(namespace, library);
-    context.addGObjectBootstrapImports();
     generateNamespaceTypes(context, namespace);
     generateNamespaceMembers(context, namespace);
 
-    if (!context.module.hasExports()) {
-        throw new Error(
-            `GIR file at ${namespace.girFile} has nothing to generate: its ${namespace.name} namespace produces a ` +
-            "module with no exports, so the file is empty, truncated, or declares only entries GIR marks as not " +
-            "introspectable",
-        );
-    }
-
-    return context.module.toSource();
+    return {
+        source: context.module.toSource(),
+        bootstrapSource: renderBootstrapModule(context),
+    };
 };
 
 const generateNamespaceTypes = (context: ModuleContext, namespace: GirNamespace): void => {
@@ -50,10 +49,14 @@ const generateNamespaceTypes = (context: ModuleContext, namespace: GirNamespace)
         generateRecord(context, record);
     }
 
+    generateInterfaces(context, namespace);
+
     for (const klass of topologicalClassOrder(namespace.classes, namespace.name)) {
         generateClass(context, klass);
     }
+};
 
+const generateInterfaces = (context: ModuleContext, namespace: GirNamespace): void => {
     for (const iface of namespace.interfaces) {
         generateInterface(context, iface);
     }
@@ -78,12 +81,11 @@ const generateNamespaceMembers = (context: ModuleContext, namespace: GirNamespac
 };
 
 const generateAlias = (context: ModuleContext, alias: GirAlias): void => {
-    if (!isEmittableEntity(alias)) {
+    if (!isEmittableAlias(context.library, alias)) {
         return;
     }
 
-    const category = alias.cType === undefined ? undefined : primitiveCategory(alias.cType);
-    const targetType = category === "gtype" ? PRIMITIVE_TS_TYPE.gtype : renderTsType(context, alias.target);
+    const targetType = renderAliasTargetTsType(context, alias);
     const doc = getDoc(alias);
     const name = sanitizeTypeIdentifier(alias.name);
 

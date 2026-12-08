@@ -1,5 +1,6 @@
-import type { ArrayKind, Descriptor, Ownership } from "@gtkx/native";
+import type { ArrayKind, Ownership } from "./native.js";
 import type { AnyClass } from "@gtkx/utils";
+import type { Descriptor } from "./descriptor-types.js";
 
 /** Descriptor variant for a `gint8`. */
 type Int8Descriptor = Extract<Descriptor, { kind: "int8" }>;
@@ -33,16 +34,31 @@ type FlagsDescriptor = Extract<Descriptor, { kind: "flags" }>;
 type BooleanDescriptor = Extract<Descriptor, { kind: "boolean" }>;
 /** Descriptor variant for a C string. */
 type StringDescriptor = Extract<Descriptor, { kind: "string" }>;
-/** Descriptor variant for a `GObject`. */
-type ObjectDescriptor = Extract<Descriptor, { kind: "object" }>;
+
+/** Descriptor variant for a `GObject`, extended with the statically declared type of its value. */
+type ObjectDescriptor = Extract<Descriptor, { kind: "object" }> & {
+    /** Retains and supplies the declared wrapper when no more-derived wrapper is registered. */
+    fallbackClass?: () => AnyClass;
+};
+
 /** Descriptor variant for a `gunichar`. */
 type UnicharDescriptor = Extract<Descriptor, { kind: "unichar" }>;
 /** Descriptor variant for the absence of a value. */
 type VoidDescriptor = Extract<Descriptor, { kind: "void" }>;
 /** Descriptor variant for an opaque `gpointer`. */
 type BufferDescriptor = Extract<Descriptor, { kind: "buffer" }>;
-/** Descriptor variant for a `GBoxed` value. */
-type BoxedDescriptor = Extract<Descriptor, { kind: "boxed" }>;
+
+/** Descriptor variant for a `GBoxed` value, extended with the statically declared type of its value. */
+type BoxedDescriptor = Extract<Descriptor, { kind: "boxed" }> & {
+    /** Retains and supplies the declared wrapper when none is registered. */
+    fallbackClass?: () => AnyClass;
+};
+
+/** Descriptor for a `GMatchInfo` whose holder retains its subject storage. */
+type MatchInfoDescriptor = Extract<Descriptor, { kind: "matchInfo" }> & {
+    /** Retains and supplies the wrapper when none is registered. */
+    fallbackClass?: () => AnyClass;
+};
 
 /** Descriptor variant for a plain C struct, extended with the class its decoded value is wrapped in. */
 type StructDescriptor = Extract<Descriptor, { kind: "struct" }> & {
@@ -54,6 +70,8 @@ type StructDescriptor = Extract<Descriptor, { kind: "struct" }> & {
 type FundamentalDescriptor = Extract<Descriptor, { kind: "fundamental" }> & {
     /** Class a decoded value is wrapped in; without it the wrapper comes from the type named by `typeName`. */
     wrapperClass?: AnyClass;
+    /** Retains and supplies the declared wrapper after checking the runtime-type registry. */
+    fallbackClass?: () => AnyClass;
 };
 
 /** Descriptor variant for an array of items in one of the supported container layouts. */
@@ -64,44 +82,6 @@ type HashTableDescriptor = Extract<Descriptor, { kind: "hashtable" }>;
 type CallbackDescriptor = Extract<Descriptor, { kind: "callback" }>;
 /** Descriptor variant for a pointer to another descriptor's value, for an output or inout argument. */
 type RefDescriptor = Extract<Descriptor, { kind: "ref" }>;
-/** Descriptor variant for a boxed handle whose use participates in a native resource lease. */
-type LeaseDescriptor = Extract<Descriptor, { kind: "lease" }>;
-/** Descriptor variant for a boxed handle released by a named unary native function. */
-type ResourceDescriptor = Extract<Descriptor, { kind: "resource" }>;
-
-/** Native user-data hooks that keep lease alias identity attached to the native value's lifetime. */
-type LeaseIdentityOptions = {
-    /** Names `void *get(void *value, const void *key)`. */
-    getUserDataFnName: string;
-    /** Names `int set(void *value, const void *key, void *data, void (*destroy)(void *))`. */
-    setUserDataFnName: string;
-};
-
-/** Descriptors for a boxed-resource lease released by a native `void (owner, value)` function. */
-type LeaseDescriptorFactory = {
-    /** Requires the value not to participate in an active lease of this kind. */
-    guard(innerDescriptor: BoxedDescriptor): LeaseDescriptor;
-    /** Allows a leased result to be used while rejecting its owner until the lease ends. */
-    access(innerDescriptor: BoxedDescriptor | StructDescriptor): LeaseDescriptor;
-    /** Starts a lease over the returned value, retaining the owner at `ownerParamIndex`. */
-    result(innerDescriptor: BoxedDescriptor, ownerParamIndex: number): LeaseDescriptor;
-    /** Ends the value's lease after a successful call, matching its owner at `ownerParamIndex`. */
-    end(innerDescriptor: BoxedDescriptor, ownerParamIndex: number): LeaseDescriptor;
-};
-
-/** Lease descriptors that can associate native aliases through configured user-data hooks. */
-type LeaseIdentityDescriptorFactory = LeaseDescriptorFactory & {
-    /** Associates a returned boxed alias with the value at `ownerParamIndex`. */
-    alias(innerDescriptor: BoxedDescriptor, ownerParamIndex: number): LeaseDescriptor;
-};
-
-/** Descriptors for a native resource released by a `void (value)` function. */
-type ResourceDescriptorFactory = {
-    /** Adopts an output pointer with rollback and GC fallback; valid only directly inside a non-inout `t.ref`. */
-    result(innerDescriptor: BoxedDescriptor): ResourceDescriptor;
-    /** Releases and invalidates an adopted handle in the matching fixed, unary, void release binding. */
-    end(innerDescriptor: BoxedDescriptor): ResourceDescriptor;
-};
 
 /** Descriptor for a `GType`: a `guint64` marked so it resolves to `G_TYPE_GTYPE` rather than an integer. */
 type TypeDescriptor = BigUint64Descriptor & {
@@ -123,34 +103,28 @@ type BoxedOptions = {
     getTypeFnName?: string;
     /** Symbol that frees the value, for a boxed type with no GType of its own. */
     freeFnName?: string;
-    /** Byte size of the value, needed to copy it into an inline field. */
+    /** Byte size of the value, which bounds field access through a decoded value and lets it be copied into an inline field. */
     size?: number;
-};
+    /** Returns the wrapper class of the declared type, used when none is registered for the GType. */
+    fallbackClass?: () => AnyClass;
+} & Pick<BoxedDescriptor, "isValueSafe" | "isRefCounted">;
 
-/**
- * What the bindings do with a callback's return value, how the callee takes its closure, and how
- * long that closure has to stay alive.
- */
-type CallbackOptions = {
-    /** The callee also takes a destroy notify, which frees the closure once it is done with it. */
-    hasDestroy?: boolean;
-    /** Signature of that destroy notify; defaults to `destroyNotify`, a one-argument `GDestroyNotify`. */
-    destroyKind?: CallbackDescriptor["destroyKind"];
-    /** The callee also takes a `user_data` pointer; without one the closure can never be freed. */
-    hasUserData?: boolean;
-    /** Position of `user_data` among the callback's own arguments, dropped before the closure is called. */
-    userDataIndex?: number;
-    /**
-     * The callback's C signature ends with a `GError**`, which receives a `GError` built from
-     * whatever the JavaScript function throws while the callback returns its failure value.
-     */
-    canThrow?: boolean;
-    /** Lifetime of the closure; defaults to `notified` when `hasDestroy` is set and `call` otherwise. */
-    scope?: CallbackDescriptor["scope"];
+/** Callback result, closure ownership, and lifetime options. */
+type CallbackOptions = Pick<
+    CallbackDescriptor,
+    | "hasDestroy"
+    | "hasUserData"
+    | "userDataIndex"
+    | "canThrow"
+    | "fallbackReturn"
+    | "userDataArgIndex"
+    | "destroyArgIndex"
+> & {
+    [Key in "destroyKind" | "scope"]?: CallbackDescriptor[Key] | undefined;
 };
 
 /** The lengths and strides a C array layout needs beyond its element type. */
-type ArrayOptions = {
+type ArrayOptions = Pick<ArrayDescriptor, "elementOwnership"> & {
     /** Stride in bytes between elements stored inline in the array. */
     elementSize?: number | undefined;
     /** Position of the argument whose buffer a cursor array points into. */
@@ -161,12 +135,10 @@ type ArrayOptions = {
     fixedSize?: number | undefined;
     /** Whether the array carries raw bytes, and so decodes to a `Uint8Array` rather than to numbers. */
     isBytes?: boolean | undefined;
-    /**
-     * Whether the caller supplies the storage for a fixed-length out array: the runtime allocates
-     * a buffer of the element stride times the fixed element count, passes its pointer, and
-     * decodes the elements the callee wrote into it.
-     */
+    /** Allocates and decodes caller-owned storage for a fixed-length out array. */
     isCallerAllocated?: boolean | undefined;
+    /** Adds a zero element after the declared length. */
+    isZeroTerminated?: boolean | undefined;
 };
 
 /** Where a cursor array's base buffer and total length come from. */
@@ -185,11 +157,13 @@ type FundamentalOptions = {
     typeName?: string;
     /** Class a decoded value is wrapped in, instead of the one registered for `typeName`. */
     wrapperClass?: AnyClass;
+    /** Returns the wrapper class of the declared type, used when none is registered for the value's type. */
+    fallbackClass?: () => AnyClass;
     /** The caller owns the storage the callee fills, so a decoded value is borrowed instead of acquired. */
     isCallerAllocated?: boolean;
     /** The value is embedded in the containing struct rather than reached through a pointer. */
     isInline?: boolean;
-};
+} & Pick<FundamentalDescriptor, "isValueSafe">;
 
 type FundamentalLifecycle = {
     sharedLibrary: string;
@@ -203,11 +177,19 @@ type StructOptions = {
     isCallerAllocated?: boolean;
     /** The value is embedded in the containing struct rather than reached through a pointer. */
     isInline?: boolean;
-    /** Byte size of the struct, needed to copy it rather than borrow the pointer. */
+    /** Byte size of the struct, which bounds field access through a decoded value; with `isValueSafe` the struct is copied rather than borrowed. */
     size?: number;
     /** Class a decoded value is wrapped in, instead of the one registered for its GType. */
     wrapperClass?: AnyClass;
-};
+    /** Library the struct's declared copy and free functions are resolved from; without it neither is used. */
+    sharedLibrary?: string;
+    /** Function duplicating an instance, used instead of a byte copy when the struct declares one. */
+    copyFnName?: string;
+    /** Function releasing an instance, used instead of `g_free` when the struct declares one. */
+    freeFnName?: string;
+    /** Deep-copy operation for a foreign record with no native copy function. */
+    copyStrategy?: "cairo-path";
+} & Pick<StructDescriptor, "isValueSafe">;
 
 /** Descriptor for a `gint8`, marshalled as a number. */
 const int8T: Int8Descriptor = { kind: "int8" };
@@ -229,7 +211,10 @@ const uint64T: Uint64Descriptor = { kind: "uint64" };
 const bigint64T: BigInt64Descriptor = { kind: "bigint64" };
 /** Descriptor for a `guint64`, marshalled as a bigint so the full 64-bit range survives. */
 const biguint64T: BigUint64Descriptor = { kind: "biguint64" };
-/** Descriptor for a `GType`, marshalled as a bigint and recognized as a GType by GValue conversion. */
+/**
+ * Descriptor for a `GType`, marshalled as a bigint and recognized as a GType by GValue conversion. Only 0 and
+ * the ids of registered types encode; any other value throws.
+ */
 const gtypeT: TypeDescriptor = { kind: "biguint64", type: true };
 /** Descriptor for a `gfloat`. */
 const float32T: Float32Descriptor = { kind: "float32" };
@@ -241,26 +226,90 @@ const booleanT: BooleanDescriptor = { kind: "boolean" };
 const voidT: VoidDescriptor = { kind: "void" };
 /** Descriptor for a `gunichar`, marshalled as a single-character string or a codepoint number. */
 const unicharT: UnicharDescriptor = { kind: "unichar" };
-/** Descriptor for an opaque `gpointer`, taken from a typed array's memory or a numeric address. */
+/** Descriptor for an opaque `gpointer`. */
 const bufferT: BufferDescriptor = { kind: "buffer" };
+/**
+ * Descriptor for an opaque `gpointer` that changes hands in full. A call that returns one hands JavaScript an instance
+ * that nothing frees until it is passed back to the library. A call that takes one accepts only such a handle, never one
+ * C merely lent, and ends it, so passing it again throws instead of handing C an instance it no longer has.
+ */
+const transferredBufferT: BufferDescriptor = { kind: "buffer", ownership: "full" };
 const fundamentalLifecycles: Map<string, FundamentalLifecycle> = new Map();
 
 const isGtypeDescriptor = (descriptor: Descriptor): descriptor is TypeDescriptor =>
     descriptor.kind === "biguint64" && "type" in descriptor;
 
-/**
- * Builds a descriptor for a C string, whose optional length sizes the caller-allocated buffer
- * used when the string is passed by reference.
- */
-const stringT = (ownership: Ownership = "borrowed", length?: number): StringDescriptor =>
-    length === undefined ? { kind: "string", ownership } : { kind: "string", ownership, length };
+/** Builds a C-string descriptor, including optional buffer length and record-owned storage. */
+const stringT = (ownership: Ownership = "borrowed", length?: number, hasOwnedStorage?: boolean): StringDescriptor => {
+    const result: StringDescriptor = { kind: "string", ownership };
 
-/** Builds a descriptor for a `GObject`, wrapped in the class registered for its runtime GType. */
-const objectT = (ownership: Ownership = "borrowed"): ObjectDescriptor => ({ kind: "object", ownership });
+    if (length !== undefined) {
+        result.length = length;
+    }
+
+    if (hasOwnedStorage === true) {
+        result.hasOwnedStorage = true;
+    }
+
+    return result;
+};
+
+/** Builds a runtime-typed `GObject` descriptor with an optional retained fallback class. */
+const objectT = (
+    ownership: Ownership = "borrowed",
+    fallbackClass?: () => AnyClass,
+    typeName?: string,
+): ObjectDescriptor => {
+    const result: ObjectDescriptor = { kind: "object", ownership };
+
+    if (fallbackClass !== undefined) {
+        result.fallbackClass = fallbackClass;
+    }
+
+    if (typeName !== undefined) {
+        result.typeName = typeName;
+    }
+
+    return result;
+};
+
+/**
+ * Builds a `GMatchInfo` descriptor that retains the searched subject.
+ * Inputs borrow the match for the call; full ownership is supported for received values only.
+ * MatchInfo values cannot be elements of array or hash-table descriptors.
+ *
+ * @param ownership Whether a decoded match transfers ownership to the caller.
+ * @param subjectArgIndex Position of the native-owned subject buffer in the enclosing outbound
+ * call, including when this descriptor belongs to a callback invoked by that call. Omit when
+ * the subject is already retained by a MatchInfo argument or an active enclosing call.
+ * @param fallbackClass Returns the wrapper class when none is registered for the holder type.
+ */
+const matchInfoT = (
+    ownership: Ownership = "borrowed",
+    subjectArgIndex?: number,
+    fallbackClass?: () => AnyClass,
+): MatchInfoDescriptor => ({
+    kind: "matchInfo",
+    ownership,
+    ...(subjectArgIndex === undefined ? {} : { subjectArgIndex }),
+    ...(fallbackClass === undefined ? {} : { fallbackClass }),
+});
 
 /** Wraps a descriptor in a pointer to it, for an output or inout argument. */
 const refT = (innerDescriptor: Descriptor, isInout = false): RefDescriptor =>
     isInout ? { kind: "ref", innerDescriptor, inout: true } : { kind: "ref", innerDescriptor };
+
+/** Describes a pointer to a single scalar, decoding its contents instead of its address. */
+const indirectT = (
+    innerDescriptor: Descriptor,
+    ownership: Ownership = "borrowed",
+): Extract<Descriptor, { kind: "indirect" }> => ({ kind: "indirect", innerDescriptor, ownership });
+
+/** Describes an integer carried directly in a pointer word, as with `GINT_TO_POINTER`. */
+const pointerValueT = (innerDescriptor: Descriptor): Extract<Descriptor, { kind: "pointerValue" }> => ({
+    kind: "pointerValue",
+    innerDescriptor,
+});
 
 /** Builds a descriptor for a `GHashTable`, marshalled as an array of key/value pairs. */
 const hashTableT = (
@@ -274,19 +323,23 @@ const hashTableT = (
     ownership,
 });
 
-/** Builds a descriptor for an enumeration, resolving its GType from the named `get_type` function. */
-const enumT = (sharedLibrary: string, typeFnName: string, isSigned: boolean): EnumDescriptor => ({
-    kind: "enum",
-    sharedLibrary,
-    getTypeFnName: typeFnName,
-    isSigned,
-});
+/** Builds an enum descriptor from a GType function or an explicit set of members. */
+const enumT = (sharedLibrary: string, typeFnName: string, isSigned: boolean, members?: number[]): EnumDescriptor => {
+    const result: EnumDescriptor = {
+        kind: "enum",
+        sharedLibrary,
+        getTypeFnName: typeFnName,
+        isSigned,
+    };
 
-/**
- * Builds a descriptor for a flags type, resolving its GType from the named `get_type` function.
- * For flags without a registered GType, pass empty library and function names and supply `mask`,
- * the union of all valid bits, which invalid combinations are rejected against.
- */
+    if (members !== undefined) {
+        result.members = members;
+    }
+
+    return result;
+};
+
+/** Builds a flags descriptor from a GType function or an explicit bit mask. */
 const flagsT = (sharedLibrary: string, typeFnName: string, isSigned: boolean, mask?: number): FlagsDescriptor => {
     const result: FlagsDescriptor = {
         kind: "flags",
@@ -319,6 +372,10 @@ const applyBoxedNames = (result: BoxedDescriptor, options: BoxedOptions): void =
 const applyBoxedOptions = (result: BoxedDescriptor, options: BoxedOptions): void => {
     applyBoxedNames(result, options);
 
+    if (options.fallbackClass !== undefined) {
+        result.fallbackClass = options.fallbackClass;
+    }
+
     if (options.isCallerAllocated) {
         result.isCallerAllocated = true;
     }
@@ -329,6 +386,14 @@ const applyBoxedOptions = (result: BoxedDescriptor, options: BoxedOptions): void
 
     if (options.size !== undefined) {
         result.size = options.size;
+    }
+
+    if (options.isValueSafe === true) {
+        result.isValueSafe = true;
+    }
+
+    if (options.isRefCounted === true) {
+        result.isRefCounted = true;
     }
 };
 
@@ -343,6 +408,25 @@ const boxedT = (typeName: string, options: BoxedOptions = {}): BoxedDescriptor =
     applyBoxedOptions(result, options);
 
     return result;
+};
+
+const applyStructLifecycle = (result: StructDescriptor, options: StructOptions): void => {
+    if (options.sharedLibrary === undefined) {
+        return;
+    }
+
+    result.sharedLibrary = options.sharedLibrary;
+
+    if (options.copyFnName !== undefined) {
+        result.copyFnName = options.copyFnName;
+    }
+    if (options.copyStrategy !== undefined) {
+        result.copyStrategy = options.copyStrategy;
+    }
+
+    if (options.freeFnName !== undefined) {
+        result.freeFnName = options.freeFnName;
+    }
 };
 
 /** Builds a descriptor for a plain C struct. */
@@ -365,6 +449,12 @@ const structT = (ownership: Ownership = "borrowed", options: StructOptions = {})
         result.isInline = true;
     }
 
+    if (options.isValueSafe === true) {
+        result.isValueSafe = true;
+    }
+
+    applyStructLifecycle(result, options);
+
     return result;
 };
 
@@ -376,6 +466,16 @@ const recordFundamentalLifecycle = (typeName: string, lifecycle: FundamentalLife
 
 const fundamentalLifecycleFor = (typeName: string): FundamentalLifecycle | undefined =>
     fundamentalLifecycles.get(typeName);
+
+const applyFundamentalClasses = (result: FundamentalDescriptor, options: FundamentalOptions): void => {
+    if (options.wrapperClass !== undefined) {
+        result.wrapperClass = options.wrapperClass;
+    }
+
+    if (options.fallbackClass !== undefined) {
+        result.fallbackClass = options.fallbackClass;
+    }
+};
 
 /** Builds a descriptor for a fundamental type whose lifetime is managed by named ref and unref functions. */
 const fundamentalT = (
@@ -392,9 +492,7 @@ const fundamentalT = (
         recordFundamentalLifecycle(options.typeName, { sharedLibrary, refFnName, unrefFnName });
     }
 
-    if (options.wrapperClass !== undefined) {
-        result.wrapperClass = options.wrapperClass;
-    }
+    applyFundamentalClasses(result, options);
 
     if (options.isCallerAllocated) {
         result.isCallerAllocated = true;
@@ -404,85 +502,18 @@ const fundamentalT = (
         result.isInline = true;
     }
 
+    if (options.isValueSafe === true) {
+        result.isValueSafe = true;
+    }
+
     return result;
 };
 
-/** Builds descriptors for a boxed-resource lease released by `void release(void *owner, void *value)`. */
-function leaseT(sharedLibrary: string, releaseFnName: string): LeaseDescriptorFactory;
-
-function leaseT(
-    sharedLibrary: string,
-    releaseFnName: string,
-    identity: LeaseIdentityOptions,
-): LeaseIdentityDescriptorFactory;
-
-function leaseT(
-    sharedLibrary: string,
-    releaseFnName: string,
-    identity?: LeaseIdentityOptions,
-): LeaseDescriptorFactory | LeaseIdentityDescriptorFactory {
-    const descriptor = (
-        action: LeaseDescriptor["action"],
-        innerDescriptor: LeaseDescriptor["innerDescriptor"],
-        ownerParamIndex?: number,
-    ): LeaseDescriptor => {
-        const result: LeaseDescriptor = {
-            kind: "lease",
-            action,
-            innerDescriptor,
-            sharedLibrary,
-            releaseFnName,
-        };
-
-        if (ownerParamIndex !== undefined) {
-            result.ownerParamIndex = ownerParamIndex;
-        }
-
-        if (identity !== undefined) {
-            result.getUserDataFnName = identity.getUserDataFnName;
-            result.setUserDataFnName = identity.setUserDataFnName;
-        }
-
-        return result;
-    };
-
-    const result: LeaseDescriptorFactory = {
-        guard: (innerDescriptor) => descriptor("guard", innerDescriptor),
-        access: (innerDescriptor) => descriptor("access", innerDescriptor),
-        result: (innerDescriptor, ownerParamIndex) => descriptor("result", innerDescriptor, ownerParamIndex),
-        end: (innerDescriptor, ownerParamIndex) => descriptor("end", innerDescriptor, ownerParamIndex),
-    };
-
-    if (identity === undefined) {
-        return result;
+const applyArrayMetadata = (result: ArrayDescriptor, options: ArrayOptions): void => {
+    if (options.elementOwnership !== undefined) {
+        result.elementOwnership = options.elementOwnership;
     }
 
-    return {
-        ...result,
-        alias: (innerDescriptor, ownerParamIndex) => descriptor("alias", innerDescriptor, ownerParamIndex),
-    };
-}
-
-/** Builds descriptors for a native resource released by `void release(void *value)`. */
-const resourceT = (sharedLibrary: string, releaseFnName: string): ResourceDescriptorFactory => {
-    const descriptor = (
-        action: ResourceDescriptor["action"],
-        innerDescriptor: ResourceDescriptor["innerDescriptor"],
-    ): ResourceDescriptor => ({
-        kind: "resource",
-        action,
-        innerDescriptor,
-        sharedLibrary,
-        releaseFnName,
-    });
-
-    return {
-        result: (innerDescriptor) => descriptor("result", innerDescriptor),
-        end: (innerDescriptor) => descriptor("end", innerDescriptor),
-    };
-};
-
-const applyArrayBounds = (result: ArrayDescriptor, options: ArrayOptions): void => {
     if (options.baseParamIndex !== undefined) {
         result.baseParamIndex = options.baseParamIndex;
     }
@@ -509,7 +540,7 @@ const arrayT = (
         return result;
     }
 
-    applyArrayBounds(result, options);
+    applyArrayMetadata(result, options);
 
     if (options.elementSize !== undefined) {
         result.elementSize = options.elementSize;
@@ -523,7 +554,17 @@ const arrayT = (
         result.isCallerAllocated = true;
     }
 
+    if (options.isZeroTerminated === true) {
+        result.isZeroTerminated = true;
+    }
+
     return result;
+};
+
+const preserveArrayNull = (descriptor: ArrayDescriptor): ArrayDescriptor => {
+    descriptor.preserveNull = true;
+
+    return descriptor;
 };
 
 /** Builds a descriptor for a `GList` of items. */
@@ -566,10 +607,7 @@ const sizedArrayT = (
     options: ArrayOptions = {},
 ): ArrayDescriptor => arrayT(itemDescriptor, "sized", ownership, { ...options, sizeParamIndex });
 
-/**
- * Builds a descriptor for an out pointer into the buffer another argument supplied, decoded as the
- * elements from where it points to the end of that buffer.
- */
+/** Builds an out-array cursor into another argument's buffer. */
 const cursorArrayT = (
     itemDescriptor: Descriptor,
     bounds: CursorBounds,
@@ -610,8 +648,15 @@ const applyClosureOptions = (result: CallbackDescriptor, options: CallbackOption
         result.userDataIndex = options.userDataIndex;
     }
 
+    if (options.userDataArgIndex !== undefined) result.userDataArgIndex = options.userDataArgIndex;
+    if (options.destroyArgIndex !== undefined) result.destroyArgIndex = options.destroyArgIndex;
+
     if (options.canThrow !== undefined) {
         result.canThrow = options.canThrow;
+    }
+
+    if (options.fallbackReturn !== undefined) {
+        result.fallbackReturn = options.fallbackReturn;
     }
 };
 
@@ -651,19 +696,22 @@ export {
     voidT,
     unicharT,
     bufferT,
+    transferredBufferT,
     stringT,
     objectT,
     refT,
+    indirectT,
+    pointerValueT,
     hashTableT,
     enumT,
     flagsT,
     boxedT,
+    matchInfoT,
     structT,
     fundamentalLifecycleFor,
     fundamentalT,
-    leaseT,
-    resourceT,
     arrayT,
+    preserveArrayNull,
     listT,
     slistT,
     ptrArrayT,
@@ -674,6 +722,7 @@ export {
     cursorArrayT,
     callbackT,
     type BoxedDescriptor,
+    type ObjectDescriptor,
     type StructDescriptor,
     type FundamentalDescriptor,
     type ArrayDescriptor,

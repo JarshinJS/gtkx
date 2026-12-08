@@ -1,4 +1,5 @@
-import { alloc, type Descriptor, type ExternalObject, getType, type Handle, read, write } from "@gtkx/native";
+import { alloc, type ExternalObject, getType, type Handle, setValuePointer } from "./native.js";
+import type { Descriptor } from "./descriptor-types.js";
 import { bind, createBindCache } from "./bind.js";
 import {
     type ArrayDescriptor,
@@ -7,23 +8,32 @@ import {
     biguint64T,
     booleanT,
     boxedT,
+    bufferT,
     byteArrayT,
     float32T,
     float64T,
     type FundamentalDescriptor,
     fundamentalLifecycleFor,
     fundamentalT,
+    gtypeT,
+    hashTableT,
     int8T,
     int32T,
+    isGtypeDescriptor,
+    type ObjectDescriptor,
     objectT,
+    preserveArrayNull,
     stringT,
+    structT,
     uint8T,
     uint32T,
-    uint64T,
     voidT,
 } from "./descriptors.js";
+import { read, readPointerField, writePointerField } from "./field.js";
 import { LIB, PARAM_T, VALUE_SIZE, VALUE_T, VARIANT_T } from "./library.js";
-import { toNative } from "./native-value.js";
+import { fromNative, toNative } from "./native-value.js";
+import { wrapCallbackValue } from "./callback.js";
+import { compileDescriptor } from "./scalar-plan.js";
 import {
     INT32_MAXIMUM,
     INT32_MINIMUM,
@@ -38,6 +48,7 @@ import {
     coerceGType,
     describeValueKind,
     getHandle,
+    getRecordDescriptor,
     getWrapperClass,
     wrapFundamentalHandle,
     wrapHandle,
@@ -46,7 +57,10 @@ import {
 import {
     getByteArrayType,
     getStrvType,
+    isObjectPtrArray,
     isResolvableDescriptor,
+    isScalarGArray,
+    isStringHashTable,
     resolveBoxedType,
     resolveDescriptorType,
     resolveFundamentalType,
@@ -88,12 +102,16 @@ type ValueGetter = (value: ExternalObject<Handle>) => unknown;
 type ValueWriter = ValueType["set"];
 type ValueNarrower = (jsValue: unknown) => unknown;
 /**
- * JavaScript value a `GObject.Value` can be built from without being told which GType to hold, for the
- * parameters that take one. A string holds `gchararray`, a boolean `gboolean`, an integer within `gint`
- * range `gint` and any other number `gdouble`, a `bigint` `gint64` or `guint64` past its range, an array
- * of strings `GStrv`, a wrapper instance the GType it carries, and `null` a NULL `gpointer`, which is
- * what GJS infers for it and which few callees accept. Reaching a GType inference cannot name, such as
- * `guchar` or an enumeration, takes an explicitly initialized `GObject.Value` instead.
+ * Values accepted when a `GObject.Value` parameter infers its GType:
+ *
+ * - `string`: `gchararray`; `boolean`: `gboolean`.
+ * - `number`: `gint` for integers in range, otherwise `gdouble`.
+ * - `bigint`: `gint64`, or `guint64` above its range.
+ * - `string[]`: `GStrv`; wrapper instance: its registered GType.
+ * - `null`: NULL `gpointer`, matching GJS inference; few callees accept it.
+ *
+ * Use an explicitly initialized `GObject.Value` for types inference cannot select, such as
+ * `guchar` or an enumeration.
  */
 type JsValue = string | number | bigint | boolean | string[] | TypedClass | null;
 
@@ -102,10 +120,12 @@ const setStaticBoxedCache = createBindCache();
 const dupBoxedCache = createBindCache();
 const setInstanceCache = createBindCache();
 const peekPointerCache = createBindCache();
-const gValueInit = bind(LIB, "g_value_init", [VALUE_T, biguint64T], voidT);
+const gValueInit = bind(LIB, "g_value_init", [VALUE_T, gtypeT], voidT);
 const gValueCopy = bind(LIB, "g_value_copy", [VALUE_T, VALUE_T], voidT);
+const gValueTransform = bind(LIB, "g_value_transform", [VALUE_T, VALUE_T], booleanT);
+const gValueTypeTransformable = bind(LIB, "g_value_type_transformable", [gtypeT, gtypeT], booleanT);
 const booleanValueType = bindValueType("boolean", booleanT);
-const boundTypeValueType = bindValueType("gtype", biguint64T);
+const boundTypeValueType = bindValueType("gtype", gtypeT);
 
 const typeValueType: ValueType = {
     set: (value, jsValue) => {
@@ -127,21 +147,36 @@ const doubleValueType = bindValueType("double", float64T);
 const stringValueType = bindValueType("string", stringT("borrowed"));
 const enumValueType = bindValueType("enum", int32T);
 const flagsValueType = bindValueType("flags", uint32T);
-const objectValueType = bindValueType("object", objectT("borrowed"));
+const objectValueType: ValueType = {
+    set: bind(LIB, "g_value_set_object", [VALUE_T, objectT("borrowed")], voidT),
+    get: bind(LIB, "g_value_dup_object", [VALUE_T], objectT("full")),
+};
+const objectValueFundamentals: Set<bigint> = new Set([TYPE_OBJECT, TYPE_INTERFACE]);
 const paramValueType = bindValueType("param", PARAM_T);
 const variantValueType = bindValueType("variant", VARIANT_T);
-const pointerValueType = bindValueType("pointer", uint64T);
-const setStrvBoxed = bind(LIB, "g_value_set_boxed", [VALUE_T, arrayT(stringT("borrowed"))], voidT);
+const pointerValueType: ValueType = {
+    set: bind(LIB, "g_value_set_pointer", [VALUE_T, bufferT], voidT),
+    get: bind(LIB, "g_value_get_pointer", [VALUE_T], structT("borrowed")),
+};
+const strvDescriptor = arrayT(stringT("borrowed"));
+const nullableStrvDescriptor = preserveArrayNull(arrayT(stringT("borrowed")));
+const setStrvBoxed = bind(LIB, "g_value_set_boxed", [VALUE_T, strvDescriptor], voidT);
+const getStrvBoxed = bind(LIB, "g_value_get_boxed", [VALUE_T], strvDescriptor);
+const getNullableStrvBoxed = bind(LIB, "g_value_get_boxed", [VALUE_T], nullableStrvDescriptor);
 
 const strvValueType: ValueType = {
     set: setStrvValue,
-    get: bind(LIB, "g_value_get_boxed", [VALUE_T], arrayT(stringT("borrowed"))),
+    get: getStrvBoxed,
+};
+
+const nullableStrvValueType: ValueType = {
+    set: setStrvValue,
+    get: getNullableStrvBoxed,
 };
 
 const setByteArrayBoxed = bind(LIB, "g_value_set_boxed", [VALUE_T, byteArrayT()], voidT);
-const getBoxedPointer = bind(LIB, "g_value_get_boxed", [VALUE_T], uint64T);
-const getBytesBoxed = bind(LIB, "g_value_get_boxed", [VALUE_T], byteArrayT());
-const getByteItemsBoxed = bind(LIB, "g_value_get_boxed", [VALUE_T], arrayT(uint8T, "gbytearray"));
+const getBytesBoxed = bind(LIB, "g_value_get_boxed", [VALUE_T], preserveArrayNull(byteArrayT()));
+const getByteItemsBoxed = bind(LIB, "g_value_get_boxed", [VALUE_T], preserveArrayNull(arrayT(uint8T, "gbytearray")));
 
 const PLAIN_VALUE_TYPES: Partial<Record<Descriptor["kind"], ValueType>> = {
     boolean: booleanValueType,
@@ -160,19 +195,6 @@ const PLAIN_VALUE_TYPES: Partial<Record<Descriptor["kind"], ValueType>> = {
     float64: doubleValueType,
     object: objectValueType,
 };
-
-const WHOLE_NUMBER_KINDS: Set<Descriptor["kind"]> = new Set([
-    "int8",
-    "int16",
-    "int32",
-    "uint8",
-    "uint16",
-    "uint32",
-    "int64",
-    "uint64",
-    "enum",
-    "flags",
-]);
 
 const PLAIN_VALUE_GETTERS: Map<bigint, ValueGetter> = new Map([
     [TYPE_BOOLEAN, booleanValueType.get],
@@ -232,20 +254,19 @@ const setBoxedBind = (name: string) =>
 const setStaticBoxedBind = (name: string) =>
     setStaticBoxedCache(name, LIB, "g_value_set_static_boxed", [VALUE_T, boxedT(name, { sharedLibrary: LIB })], voidT);
 
-const dupBoxedBind = (name: string) =>
-    dupBoxedCache(name, LIB, "g_value_dup_boxed", [VALUE_T], boxedT(name, { ownership: "full", sharedLibrary: LIB }));
-
-const boxedValueType = (type: bigint): ValueType => {
+const dupBoxedBind = (type: bigint) => {
     const name = getBoxedTypeName(type);
+    const descriptor = getRecordDescriptor(type) ?? boxedT(name, { sharedLibrary: LIB });
 
-    return { set: setBoxedBind(name), get: dupBoxedBind(name) };
+    return dupBoxedCache(name, LIB, "g_value_dup_boxed", [VALUE_T], { ...descriptor, ownership: "full" });
 };
 
-const byteArrayValueGetterFor = (isBytes: boolean): ValueGetter => {
-    const get = isBytes ? getBytesBoxed : getByteItemsBoxed;
+const boxedValueType = (type: bigint): ValueType => ({
+    set: setBoxedBind(getBoxedTypeName(type)),
+    get: dupBoxedBind(type),
+});
 
-    return (value) => (getBoxedPointer(value) ? get(value) : null);
-};
+const byteArrayValueGetterFor = (isBytes: boolean): ValueGetter => (isBytes ? getBytesBoxed : getByteItemsBoxed);
 
 const byteArrayValueType = (descriptor: ArrayDescriptor): ValueType => ({
     set: setByteArrayValue,
@@ -362,7 +383,7 @@ function getBoxedValue(value: ExternalObject<Handle>): object | null {
         return byteArrayValueGetterFor(true)(value) as Uint8Array | null;
     }
 
-    const boxed = dupBoxedBind(getBoxedTypeName(type))(value) as ExternalObject<Handle> | null;
+    const boxed = dupBoxedBind(type)(value) as ExternalObject<Handle> | null;
 
     if (boxed === null) {
         return null;
@@ -408,9 +429,82 @@ function setWrappedBoxedValue(value: ExternalObject<Handle>, type: bigint, boxed
     setBoxedBind(getBoxedTypeName(type))(value, boxed === null ? null : getHandle(boxed));
 }
 
+const stringHashTableDescriptor = hashTableT(stringT("borrowed"), stringT("borrowed"), "borrowed");
+const stringHashTableValueType: ValueType = {
+    set: bind(LIB, "g_value_set_boxed", [VALUE_T, stringHashTableDescriptor], voidT),
+    get: bind(LIB, "g_value_get_boxed", [VALUE_T], stringHashTableDescriptor),
+};
+
+const scalarGArrayValueTypes: WeakMap<ArrayDescriptor, ValueType> = new WeakMap();
+
+const scalarGArrayValueType = (descriptor: ArrayDescriptor): ValueType =>
+    scalarGArrayValueTypes.getOrInsertComputed(descriptor, () => {
+        const borrowed: ArrayDescriptor = { ...descriptor, ownership: "borrowed" };
+
+        return {
+            set: bind(LIB, "g_value_set_boxed", [VALUE_T, borrowed], voidT),
+            get: bind(LIB, "g_value_get_boxed", [VALUE_T], borrowed),
+        };
+    });
+
+const containerValueTypes: WeakMap<Descriptor, ValueType> = new WeakMap();
+const transferredPropertyGetters: WeakMap<Descriptor, ValueGetter> = new WeakMap();
+const pointerNumberValueType = bindValueType("pointer", biguint64T);
+
+const borrowDescriptor = (descriptor: Descriptor): Descriptor => {
+    if (descriptor.kind === "array") {
+        return { ...descriptor, ownership: "borrowed", itemDescriptor: borrowDescriptor(descriptor.itemDescriptor) };
+    }
+    if (descriptor.kind === "hashtable") {
+        return {
+            ...descriptor,
+            ownership: "borrowed",
+            keyDescriptor: borrowDescriptor(descriptor.keyDescriptor),
+            valueDescriptor: borrowDescriptor(descriptor.valueDescriptor),
+        };
+    }
+    return "ownership" in descriptor ? { ...descriptor, ownership: "borrowed" } : descriptor;
+};
+
+const containerValueType = (descriptor: Descriptor): ValueType =>
+    containerValueTypes.getOrInsertComputed(descriptor, () => bindValueType("boxed", borrowDescriptor(descriptor)));
+
+const objectPtrArrayValueTypes: WeakMap<ArrayDescriptor, ValueType> = new WeakMap();
+
+const objectPtrArrayValueType = (descriptor: ArrayDescriptor & { itemDescriptor: ObjectDescriptor }): ValueType =>
+    objectPtrArrayValueTypes.getOrInsertComputed(descriptor, () => {
+        const borrowed: ArrayDescriptor = {
+            ...descriptor,
+            ownership: "borrowed",
+            itemDescriptor: { ...descriptor.itemDescriptor, ownership: "borrowed" },
+            elementOwnership: "separate",
+        };
+        const ownedItems: ArrayDescriptor = {
+            ...borrowed,
+            itemDescriptor: { ...descriptor.itemDescriptor, ownership: "full" },
+            elementOwnership: "container",
+        };
+
+        return {
+            set: bind(LIB, "g_value_set_boxed", [VALUE_T, ownedItems], voidT),
+            get: bind(LIB, "g_value_get_boxed", [VALUE_T], borrowed),
+        };
+    });
+
+const strvValueTypeFor = (descriptor: ArrayDescriptor): ValueType =>
+    descriptor.preserveNull === true ? nullableStrvValueType : strvValueType;
+
 const arrayValueType = (descriptor: ArrayDescriptor): ValueType => {
+    if (isObjectPtrArray(descriptor)) {
+        return objectPtrArrayValueType(descriptor);
+    }
+
+    if (isScalarGArray(descriptor)) {
+        return scalarGArrayValueType(descriptor);
+    }
+
     if (descriptor.itemDescriptor.kind === "string" && descriptor.arrayKind === "array") {
-        return strvValueType;
+        return strvValueTypeFor(descriptor);
     }
 
     if (descriptor.arrayKind === "gbytearray") {
@@ -420,8 +514,20 @@ const arrayValueType = (descriptor: ArrayDescriptor): ValueType => {
     throw new Error(`Unsupported array type ${descriptor.arrayKind} of ${descriptor.itemDescriptor.kind}`);
 };
 
+const resolveEnumOrFlagsValueType = (descriptor: Extract<Descriptor, { kind: "enum" | "flags" }>): ValueType => {
+    if (descriptor.getTypeFnName === "") {
+        return descriptor.kind === "flags" ? flagsValueType : enumValueType;
+    }
+
+    return enumOrFlagsValueType(resolveType(descriptor.sharedLibrary, descriptor.getTypeFnName));
+};
+
 const resolveValueType = (descriptor: Descriptor): ValueType => {
-    if (descriptor.kind === "biguint64" && "type" in descriptor) {
+    if (isStringHashTable(descriptor)) {
+        return stringHashTableValueType;
+    }
+
+    if (isGtypeDescriptor(descriptor)) {
         return typeValueType;
     }
 
@@ -438,10 +544,13 @@ const resolveValueType = (descriptor: Descriptor): ValueType => {
     switch (descriptor.kind) {
         case "enum":
         case "flags": {
-            return enumOrFlagsValueType(resolveType(descriptor.sharedLibrary, descriptor.getTypeFnName));
+            return resolveEnumOrFlagsValueType(descriptor);
         }
         case "boxed": {
             return boxedValueType(resolveBoxedType(descriptor));
+        }
+        case "matchInfo": {
+            return boxedValueType(resolveDescriptorType(descriptor));
         }
         case "fundamental": {
             return fundamentalValueType(resolveFundamentalType(descriptor));
@@ -510,7 +619,7 @@ function setPointerValue(value: ExternalObject<Handle>, nativeValue: unknown): v
         throw new Error("G_TYPE_POINTER non-null values cannot be marshalled from JS");
     }
 
-    pointerValueType.set(value, 0);
+    pointerValueType.set(value, null);
 }
 
 function handleSetter(target: ValueType): ValueType["set"] {
@@ -554,8 +663,21 @@ const exactValueType = (type: bigint): ValueType | undefined => {
     return type === getStrvType() ? strvValueType : undefined;
 };
 
+const readAsString: ValueGetter = (value) => {
+    const text = newValueForType(TYPE_STRING);
+    gValueTransform(value, text);
+
+    return stringValueType.get(text);
+};
+
+const stringTransformGetter = (type: bigint): ValueGetter | undefined =>
+    gValueTypeTransformable(type, TYPE_STRING) ? readAsString : undefined;
+
 const resolveValueGetter = (type: bigint): ValueGetter | undefined =>
-    exactValueType(type)?.get ?? builtInValueGetter(typeFundamental(type)) ?? customFundamentalGetter(type);
+    exactValueType(type)?.get ??
+    builtInValueGetter(typeFundamental(type)) ??
+    customFundamentalGetter(type) ??
+    stringTransformGetter(type);
 
 const resolveValueSetter = (type: bigint): ValueType["set"] | undefined =>
     exactValueType(type)?.set ?? builtInValueSetter(typeFundamental(type)) ?? customFundamentalSetter(type);
@@ -641,7 +763,7 @@ const wrapperGType = (jsValue: unknown): bigint =>
 function toValueHandle(jsValue: unknown): ExternalObject<Handle> {
     const wrapperType = wrapperGType(jsValue);
 
-    if (typeIsA(wrapperType, resolveBoxedType(VALUE_T))) {
+    if (wrapperType !== TYPE_INVALID && typeIsA(wrapperType, resolveBoxedType(VALUE_T))) {
         return getHandle(jsValue as object);
     }
 
@@ -652,7 +774,7 @@ function toValueHandle(jsValue: unknown): ExternalObject<Handle> {
     }
 
     const value = newValueForType(type);
-    intoValue(value, jsValue);
+    valueWriterFor(type)(value, jsValue);
 
     return value;
 }
@@ -686,13 +808,8 @@ const resolveValueGType = (descriptor: Descriptor, nativeValue: unknown): bigint
     return nativeValue == null ? TYPE_OBJECT : getType(nativeValue as ExternalObject<Handle>);
 };
 
-const toWholeNumber = (descriptor: Descriptor, value: unknown): unknown =>
-    typeof value === "number" && Number.isFinite(value) && WHOLE_NUMBER_KINDS.has(descriptor.kind)
-        ? Math.trunc(value)
-        : value;
-
 function toValue(descriptor: Descriptor, value: unknown): ExternalObject<Handle> {
-    const nativeValue = resolveNativeValue(descriptor, toWholeNumber(descriptor, value));
+    const nativeValue = resolveNativeValue(descriptor, value);
     const type = resolveValueGType(descriptor, nativeValue);
     const gValue = newValueForType(type);
     resolveValueType(descriptor).set(gValue, nativeValue);
@@ -700,12 +817,47 @@ function toValue(descriptor: Descriptor, value: unknown): ExternalObject<Handle>
     return gValue;
 }
 
+function toValueForType(descriptor: Descriptor, jsValue: unknown, type: bigint): ExternalObject<Handle> {
+    const value = newValueForType(type);
+    const fundamental = typeFundamental(type);
+    if (fundamental === TYPE_POINTER && type !== TYPE_GTYPE) {
+        if (jsValue == null) {
+            pointerValueType.set(value, null);
+        } else if (descriptor.kind === "biguint64" || descriptor.kind === "pointerValue") {
+            pointerNumberValueType.set(value, compileDescriptor(descriptor).encode(jsValue));
+        } else {
+            const borrowed = borrowDescriptor(descriptor);
+            const plan = compileDescriptor(borrowed);
+            const encoded = plan.encode(
+                borrowed.kind === "callback" ? wrapCallbackValue(borrowed, jsValue) : toNative(borrowed, jsValue),
+            );
+            setValuePointer(value, plan.compiled, encoded);
+        }
+    } else if (fundamental === TYPE_BOXED && (descriptor.kind === "array" || descriptor.kind === "hashtable")) {
+        const target =
+            descriptor.kind === "hashtable" || descriptor.arrayKind === "glist" || descriptor.arrayKind === "gslist"
+                ? containerValueType(descriptor)
+                : resolveValueType(descriptor);
+        target.set(value, toNative(descriptor, jsValue));
+    } else if (descriptor.kind === "boxed" || descriptor.kind === "matchInfo" || descriptor.kind === "fundamental") {
+        resolveValueType(descriptor).set(value, resolveNativeValue(descriptor, jsValue));
+    } else {
+        valueWriterFor(type)(value, jsValue);
+    }
+    return value;
+}
+
 /**
  * Reads what a `GObject.Value` holds as its JavaScript form, wrapping an object, boxed, param, variant,
  * or fundamental payload in the class registered for its GType, and handing back a string, number,
  * `bigint`, boolean, or array of strings for the rest.
+ *
+ * A value of any other type reads as the string its type's registered transform to `gchararray`
+ * produces. GStreamer registers one for its value types, so a fraction reads as `'30000/1001'`, a
+ * list of formats as `'{ "RGBA", "NV12" }'`, and an integer range as `'[16,4096]'`.
  * @param value Handle of an initialized value to read.
- * @throws {Error} When the GType it holds has no JavaScript form, such as a non-null `gpointer`.
+ * @throws {Error} When the GType it holds has no JavaScript form and no transform to a string, such as a
+ * non-null `gpointer`.
  */
 function fromValue(value: ExternalObject<Handle>): unknown {
     const type = getValueType(value);
@@ -718,10 +870,108 @@ function fromValue(value: ExternalObject<Handle>): unknown {
     return get(value);
 }
 
-const fromValueForDescriptor = (descriptor: Descriptor, value: ExternalObject<Handle>): unknown =>
-    descriptor.kind === "array" && descriptor.arrayKind === "gbytearray"
-        ? byteArrayValueGetterFor(descriptor.isBytes === true)(value)
-        : fromValue(value);
+/** Returns what a `GValue` holds, or `null` for no value or one that holds no type. */
+const unpackValueHandle = (handle: ExternalObject<Handle> | null): unknown => {
+    if (handle === null || getValueType(handle) === TYPE_INVALID) {
+        return null;
+    }
+
+    return fromValue(handle);
+};
+
+const fromObjectPropertyValue = (value: ExternalObject<Handle>): unknown =>
+    getValueType(value) === getStrvType() ? nullableStrvValueType.get(value) : fromValue(value);
+
+const objectValueWithFallback = (
+    descriptor: ObjectDescriptor,
+    value: ExternalObject<Handle>,
+): { wrapped: unknown } | null => {
+    if (descriptor.fallbackClass === undefined || !objectValueFundamentals.has(typeFundamental(getValueType(value)))) {
+        return null;
+    }
+
+    return { wrapped: wrapObject(objectValueType.get(value), descriptor.fallbackClass) };
+};
+
+const arrayValueGetterForDescriptor = (descriptor: ArrayDescriptor): ValueGetter | undefined => {
+    if (descriptor.arrayKind === "gbytearray") {
+        return byteArrayValueGetterFor(descriptor.isBytes === true);
+    }
+
+    return isScalarGArray(descriptor) ||
+        (descriptor.itemDescriptor.kind === "string" && descriptor.arrayKind === "array")
+        ? arrayValueType(descriptor).get
+        : undefined;
+};
+
+const fromArrayValueForDescriptor = (descriptor: ArrayDescriptor, value: ExternalObject<Handle>): unknown => {
+    if (isObjectPtrArray(descriptor)) {
+        return fromNative(descriptor, objectPtrArrayValueType(descriptor).get(value));
+    }
+
+    const get = arrayValueGetterForDescriptor(descriptor);
+
+    return get === undefined ? fromValue(value) : get(value);
+};
+
+const fromValueForDescriptor = (descriptor: Descriptor, value: ExternalObject<Handle>): unknown => {
+    const type = getValueType(value);
+    const fundamental = typeFundamental(type);
+    if (fundamental === TYPE_POINTER && type !== TYPE_GTYPE) {
+        if (pointerValueType.get(value) === null) return null;
+        if (descriptor.kind === "biguint64") return pointerNumberValueType.get(value);
+        const get = bind(LIB, "g_value_get_pointer", [VALUE_T], borrowDescriptor(descriptor));
+        return fromNative(descriptor, get(value));
+    }
+    if (
+        fundamental === TYPE_BOXED &&
+        (descriptor.kind === "hashtable" ||
+            (descriptor.kind === "array" && (descriptor.arrayKind === "glist" || descriptor.arrayKind === "gslist")))
+    ) {
+        return fromNative(descriptor, containerValueType(descriptor).get(value));
+    }
+
+    if (isStringHashTable(descriptor)) {
+        return fromNative(descriptor, stringHashTableValueType.get(value));
+    }
+
+    if (descriptor.kind === "array") {
+        return fromArrayValueForDescriptor(descriptor, value);
+    }
+
+    if (descriptor.kind === "object") {
+        const withFallback = objectValueWithFallback(descriptor, value);
+
+        if (withFallback !== null) {
+            return withFallback.wrapped;
+        }
+    }
+
+    return fromValue(value);
+};
+
+/**
+ * GI property transfer annotations can provide a container reference in addition to the GValue's
+ * own boxed reference. Consume it only for property reads; generic GValues retain borrowed semantics.
+ * See https://github.com/GNOME/pygobject/blob/main/gi/pygi-property.c and gi/pygi-cache-hashtable.c.
+ */
+const fromPropertyValueForDescriptor = (descriptor: Descriptor, value: ExternalObject<Handle>): unknown => {
+    if (
+        descriptor.kind === "hashtable" &&
+        descriptor.ownership === "full" &&
+        typeFundamental(getValueType(value)) === TYPE_BOXED
+    ) {
+        const get = transferredPropertyGetters.getOrInsertComputed(descriptor, () =>
+            bind(LIB, "g_value_get_boxed", [VALUE_T], {
+                ...descriptor,
+                keyDescriptor: borrowDescriptor(descriptor.keyDescriptor),
+                valueDescriptor: borrowDescriptor(descriptor.valueDescriptor),
+            }),
+        );
+        return fromNative(descriptor, get(value));
+    }
+    return fromValueForDescriptor(descriptor, value);
+};
 
 const inferredValueGuard: ValueGuard = (jsValue) => inferValueGType(jsValue, wrapperGType(jsValue)) !== TYPE_INVALID;
 
@@ -736,25 +986,20 @@ const valueGuardOverrideFor = (valueType: bigint): ValueGuard | undefined => {
     return valueType === getByteArrayType() ? byteArrayValueGuard : undefined;
 };
 
-function newValueForDescriptor(descriptor: Descriptor): ExternalObject<Handle> {
-    return newValueForType(resolveDescriptorType(descriptor));
-}
-
 function outValueForDescriptor(
     descriptor: Descriptor,
     initial?: unknown,
 ): { value: ExternalObject<Handle>; read: () => unknown } {
     const storage = alloc(8);
-    write(storage, uint64T, 0, 0);
 
     if (initial !== undefined) {
-        write(storage, descriptor, 0, initial);
+        writePointerField(storage, descriptor, 0, initial);
     }
 
     const value = newValueForType(TYPE_POINTER);
     pointerValueType.set(value, storage);
 
-    return { value, read: () => read(storage, descriptor, 0) };
+    return { value, read: () => readPointerField(storage, descriptor, 0) };
 }
 
 function outValueForBoxedDescriptor(descriptor: Descriptor, boxed: object): ExternalObject<Handle> {
@@ -779,13 +1024,16 @@ export {
     setBoxedValue,
     type JsValue,
     toValue,
+    toValueForType,
     toValueHandle,
     tryToValueHandle,
     ValueMarshalError,
     fromValue,
+    unpackValueHandle,
+    fromObjectPropertyValue,
     fromValueForDescriptor,
+    fromPropertyValueForDescriptor,
     valueGuardOverrideFor,
-    newValueForDescriptor,
     newValueForType,
     outValueForDescriptor,
     outValueForBoxedDescriptor,

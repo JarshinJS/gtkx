@@ -1,15 +1,55 @@
-import gtkx from "@gtkx/vitest";
+import gtkx from "@gtkx/cli/vitest-plugin";
 import { defineConfig, mergeConfig } from "vitest/config";
 import { sourceResolveConfig } from "../../vitest.config.base.js";
 
-export default mergeConfig(
-    sourceResolveConfig,
-    defineConfig({
-        plugins: [gtkx()],
-        test: {
-            name: "e2e",
-            setupFiles: ["./tests/setup.ts"],
-            execArgv: ["--expose-gc"],
-        },
-    }),
-);
+const CONTROLLED_RESTORE_TESTS = [
+    "tests/react/controlled-restore.test.tsx",
+    "tests/react/controlled-rows.test.tsx",
+    "tests/react/controlled-visible.test.tsx",
+    "tests/react/controlled-warnings.test.tsx",
+    "tests/react/default-props.test.tsx",
+    "tests/react/dependent-props.test.tsx",
+    "tests/react/parent-owned.test.tsx",
+];
+
+const COLLECT_WRAPPERS_TESTS = ["tests/react/tab-lifecycle.test.tsx", "tests/react/wrapper-collection.test.tsx"];
+
+const BEHAVIORS_MODULE_TEST = "tests/react/behaviors-module.test.tsx";
+
+const DISPLAY_OBJECTS_TEST = "tests/react/display-objects.test.tsx";
+
+const project = (name: string, include: string[], configFile?: string, exclude: string[] = []) =>
+    mergeConfig(
+        sourceResolveConfig,
+        defineConfig({
+            plugins: [...gtkx({ configFile })],
+            test: {
+                name,
+                include,
+                exclude,
+                setupFiles: ["./tests/setup.ts"],
+                execArgv: ["--expose-gc"],
+            },
+        }),
+    );
+
+export default defineConfig({
+    test: {
+        projects: [
+            project("react-e2e", ["tests/react/**/*.test.tsx"], undefined, [BEHAVIORS_MODULE_TEST]),
+            project("react-e2e-controlled-restore", CONTROLLED_RESTORE_TESTS, "gtkx.controlled-restore.config.ts"),
+            project(
+                "react-e2e-setting-write-errors",
+                ["tests/react/settings.test.tsx"],
+                "gtkx.setting-write-errors.config.ts",
+            ),
+            project("react-e2e-collect-wrappers", COLLECT_WRAPPERS_TESTS, "gtkx.collect-wrappers.config.ts"),
+            project(
+                "react-e2e-style-manager-element-errors",
+                [DISPLAY_OBJECTS_TEST],
+                "gtkx.style-manager-element-errors.config.ts",
+            ),
+            project("react-e2e-behaviors-module", [BEHAVIORS_MODULE_TEST], "gtkx.behaviors-module.config.ts"),
+        ],
+    },
+});

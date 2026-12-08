@@ -1,7 +1,8 @@
 import { defineCommand } from "citty";
 import { KNOWN_NAMES } from "../deploy/registry.js";
 import { runDeploy } from "../deploy/run-deploy.js";
-import { entryArg } from "../internal/entry-arg.js";
+import { KNOWN_ARCH_NAMES } from "../deploy/settings/arch.js";
+import { configArg, entryArg } from "../internal/entry-arg.js";
 import { resolveProject } from "../internal/prepare-project.js";
 
 const DEPLOY_MODE = "production";
@@ -13,9 +14,14 @@ const deploy = defineCommand({
     },
     args: {
         ...entryArg,
+        ...configArg,
         target: {
             type: "string",
             description: `Comma-separated package formats to build (${KNOWN_NAMES})`,
+        },
+        arch: {
+            type: "string",
+            description: `Comma-separated architectures to build (${KNOWN_ARCH_NAMES}; default: the host)`,
         },
         out: {
             type: "string",
@@ -31,12 +37,17 @@ const deploy = defineCommand({
         },
     },
     async run({ args }) {
-        const { cwd, entry } = await resolveProject(args, DEPLOY_MODE);
+        const { cwd, entry, configFile } = await resolveProject(args, DEPLOY_MODE, {
+            name: "deploy",
+            forwardsApplicationArgs: false,
+        });
 
         await runDeploy({
             entry,
             cwd,
+            configFile,
             targets: args.target,
+            arches: args.arch,
             outDir: args.out,
             shouldPrintManifests: args["print-manifests"] === true,
             shouldSkipBuild: args["skip-build"] === true,

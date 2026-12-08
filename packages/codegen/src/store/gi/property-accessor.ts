@@ -3,10 +3,12 @@ import type { GirFunction } from "../../gir/function.js";
 import type { TypeId } from "../../gir/type-id.js";
 import type { ModuleContext } from "../../writer/context.js";
 import { renderDescriptor } from "../../analysis/descriptor-render.js";
-import { renderTsType } from "../../analysis/ts-type.js";
+import { isEmittableProperty } from "../../analysis/property-admission.js";
+import { renderParameterTsType, renderTsType } from "../../analysis/ts-type.js";
+import { typeKey } from "../../analysis/type-key.js";
+import { isUnboundedArray, primitiveCategoryFor, underlyingType } from "../../analysis/type-shape.js";
 import { type GirProperty, isConstructableProperty } from "../../gir/property.js";
 import { renderBlock } from "../../writer/emit.js";
-import { isEmittableCallable } from "./callables.js";
 import { getDoc } from "./doc-spec.js";
 import { methodExportName } from "./method.js";
 
@@ -22,6 +24,8 @@ type ResolvedAccessor = {
     writeType: string;
     hasGetter: boolean;
     isWritable: boolean;
+    hasInheritedTypes: boolean;
+    supportsDescriptorFreeAccess: boolean;
 };
 
 type PropertyAccessorArgs = {
@@ -32,9 +36,23 @@ type PropertyAccessorArgs = {
     inheritedNames?: Set<string> | undefined;
 };
 
+/**
+ * The generated class an accessor belongs to: the local name its prototype is reached through, its
+ * GIR methods by name, the member names its body has already emitted, and those among them that
+ * shadow an ancestor's member of another signature.
+ */
+type AccessorOwner = {
+    name: string;
+    methodByName: Map<string, GirFunction>;
+    claimedNames: Set<string>;
+    shadowedNames: Set<string>;
+};
+
 const NON_NULLABLE_KINDS: Set<string> = new Set(["primitive", "enum"]);
 
-const isNullablePropertyType = (context: ModuleContext, type: TypeId | undefined): boolean => {
+type LibraryContext = Pick<ModuleContext, "library">;
+
+const isNullablePropertyType = (context: LibraryContext, type: TypeId | undefined): boolean => {
     if (type === undefined) {
         return false;
     }
@@ -52,12 +70,56 @@ const isNullablePropertyType = (context: ModuleContext, type: TypeId | undefined
     return !NON_NULLABLE_KINDS.has(resolved.kind);
 };
 
-const declaredPropertyType = (context: ModuleContext, property: GirProperty): string =>
-    renderTsType(
-        context,
-        property.type,
-        property.defaultValue === "NULL" || isNullablePropertyType(context, property.type),
-    );
+const isNullableProperty = (context: LibraryContext, property: GirProperty): boolean =>
+    property.defaultValue === "NULL" || isNullablePropertyType(context, property.type);
+
+const declaredReadType = (context: ModuleContext, property: GirProperty): string =>
+    renderTsType(context, property.type, isNullableProperty(context, property));
+
+const declaredWriteType = (context: ModuleContext, property: GirProperty): string =>
+    renderParameterTsType(context, property.type, {
+        isNullable: isNullableProperty(context, property),
+        isValueWidened: false,
+        canAcceptTypedArrayViews: property.transferOwnership === "none",
+    });
+
+const canAccessPropertyWithoutDescriptor = (context: ModuleContext, ref: TypeId | undefined): boolean => {
+    if (ref === undefined) {
+        return false;
+    }
+
+    const type = underlyingType(context.library, ref);
+
+    if (type === undefined) {
+        return false;
+    }
+
+    switch (type.kind) {
+        case "primitive": {
+            return type.category !== "pointer" && type.category !== "unichar" && type.category !== "void";
+        }
+        case "enum": {
+            return true;
+        }
+        case "class":
+        case "interface":
+        case "record": {
+            return type.value.glibGetType !== undefined;
+        }
+        case "carray": {
+            return isUnboundedArray(type) && primitiveCategoryFor(context.library, type.element) === "string";
+        }
+        case "list": {
+            return type.flavor === "gbytearray";
+        }
+        case "alias":
+        case "callback":
+        case "hashtable":
+        case "varargs": {
+            return false;
+        }
+    }
+};
 
 const isSkippedAccessor = (args: PropertyAccessorArgs, jsName: string): boolean =>
     !args.property.introspectable ||
@@ -68,52 +130,45 @@ const isSkippedAccessor = (args: PropertyAccessorArgs, jsName: string): boolean 
 const isAccessorEmittable = (args: PropertyAccessorArgs, jsName: string, isWritable: boolean): boolean =>
     !isSkippedAccessor(args, jsName) && (args.property.readable || isWritable);
 
-const resolveAccessor = (args: PropertyAccessorArgs): ResolvedAccessor | undefined => {
-    const { property } = args;
+const resolvePropertyMetadata = (
+    context: ModuleContext,
+    property: GirProperty,
+    inheritedTypes?: InheritedAccessorTypes,
+): ResolvedAccessor | undefined => {
     const jsName = toCamelIdentifier(property.name);
     const isWritable = isConstructableProperty(property) && !property.constructOnly;
 
-    if (!isAccessorEmittable(args, jsName, isWritable)) {
+    if (!isEmittableProperty(context.library, property) || (!isWritable && !property.readable)) {
         return undefined;
     }
 
-    const declared = declaredPropertyType(args.context, property);
     const hasGetter = property.readable;
 
     return {
         property,
         jsName,
-        readType: args.inheritedTypes?.readType ?? declared,
-        writeType: args.inheritedTypes?.writeType ?? declared,
+        readType: inheritedTypes?.readType ?? declaredReadType(context, property),
+        writeType: inheritedTypes?.writeType ?? declaredWriteType(context, property),
         hasGetter,
         isWritable,
+        hasInheritedTypes: inheritedTypes !== undefined,
+        supportsDescriptorFreeAccess:
+            isConstructableProperty(property) || canAccessPropertyWithoutDescriptor(context, property.type),
     };
 };
 
-const resolveOwnerAccessor = (
-    context: ModuleContext,
-    property: GirProperty,
-    methods: GirFunction[],
-): ResolvedAccessor | undefined => {
-    const claimedNames: Set<string> = new Set();
+const resolveAccessor = (args: PropertyAccessorArgs): ResolvedAccessor | undefined => {
+    const accessor = resolvePropertyMetadata(args.context, args.property, args.inheritedTypes);
 
-    for (const method of methods) {
-        if (!isEmittableCallable(context, method)) {
-            continue;
-        }
-
-        claimedNames.add(methodExportName(method));
+    if (accessor === undefined || !isAccessorEmittable(args, accessor.jsName, accessor.isWritable)) {
+        return undefined;
     }
 
-    return resolveAccessor({ context, property, claimedNames });
+    return accessor;
 };
 
-const resolveAccessorTypes = (
-    context: ModuleContext,
-    property: GirProperty,
-    methods: GirFunction[],
-): InheritedAccessorTypes | undefined => {
-    const accessor = resolveOwnerAccessor(context, property, methods);
+const resolveAccessorTypes = (context: ModuleContext, property: GirProperty): InheritedAccessorTypes | undefined => {
+    const accessor = resolvePropertyMetadata(context, property);
 
     if (accessor === undefined) {
         return undefined;
@@ -142,23 +197,23 @@ const renderResolvedPropertyAccessor = (
     context: ModuleContext,
     property: GirProperty,
     accessor: ResolvedAccessor,
+    owner?: AccessorOwner,
 ): string => {
     const { jsName, readType, writeType, hasGetter, isWritable } = accessor;
     const blocks: string[] = [];
 
     if (hasGetter) {
-        blocks.push(renderBlock(`get ${jsName}(): ${readType}`, renderGenericGetBody(context, property, readType)));
+        const body = delegatedGetBody(context, accessor, owner) ?? renderGenericGetBody(context, property, readType);
+        blocks.push(renderBlock(`get ${jsName}(): ${readType}`, body));
     }
 
     if (isWritable) {
-        blocks.push(renderBlock(`set ${jsName}(value: ${writeType})`, renderGenericSetBody(context, property)));
+        const body = delegatedSetBody(context, accessor, owner) ?? renderGenericSetBody(context, property);
+        blocks.push(renderBlock(`set ${jsName}(value: ${writeType})`, body));
     }
 
-    return `${propertyDoc(property)}${blocks.join("\n\n")}`;
+    return `${getDoc(property)}${blocks.join("\n\n")}`;
 };
-
-const propertyDoc = (property: GirProperty): string =>
-    getDoc(property);
 
 const renderPropertyAccessor = (args: PropertyAccessorArgs): string | undefined =>
     withAccessor(args, (accessor) => renderResolvedPropertyAccessor(args.context, args.property, accessor));
@@ -182,31 +237,128 @@ const renderAccessorPairSignature = (accessor: ResolvedAccessor): string => {
 };
 
 const renderPropertyAccessorSignature = (args: PropertyAccessorArgs): string | undefined =>
-    withAccessor(args, (accessor) => `${propertyDoc(args.property)}${renderAccessorPairSignature(accessor)}`);
+    withAccessor(args, (accessor) => `${getDoc(args.property)}${renderAccessorPairSignature(accessor)}`);
 
-const renderPropertyDescriptor = (context: ModuleContext, property: GirProperty): string =>
-    renderDescriptor(context, property.type, property.transferOwnership);
+const renderPropertyDescriptor = (context: ModuleContext, property: GirProperty): string => {
+    const descriptor = renderDescriptor(context, property.type, property.transferOwnership, { isReceived: true });
+    const type = property.type === undefined ? undefined : underlyingType(context.library, property.type);
+
+    if (type?.kind !== "carray" && type?.kind !== "list") {
+        return descriptor;
+    }
+
+    context.addRuntimeInternalImport("preserveArrayNull");
+
+    return `preserveArrayNull(${descriptor})`;
+};
 
 const renderGenericGetBody = (context: ModuleContext, property: GirProperty, tsType: string): string => {
-    context.addRuntimeImport("getObjectProperty");
+    context.addRuntimeInternalImport("getProperty");
     context.addRuntimeImport("t");
     const descriptor = renderPropertyDescriptor(context, property);
 
-    return `return getObjectProperty(this, ${sourceStringLiteral(property.name)}, ${descriptor}) as ${tsType};`;
+    return `return getProperty(this, ${sourceStringLiteral(property.name)}, ${descriptor}) as ${tsType};`;
 };
 
 const renderGenericSetBody = (context: ModuleContext, property: GirProperty): string => {
-    context.addRuntimeImport("setObjectProperty");
+    context.addRuntimeInternalImport("setProperty");
     context.addRuntimeImport("t");
     const descriptor = renderPropertyDescriptor(context, property);
 
-    return `setObjectProperty(this, ${sourceStringLiteral(property.name)}, ${descriptor}, value);`;
+    return `setProperty(this, ${sourceStringLiteral(property.name)}, ${descriptor}, value);`;
+};
+
+const isOwnMember = (owner: AccessorOwner, method: GirFunction): boolean => {
+    const member = methodExportName(method);
+
+    return owner.claimedNames.has(member) && !owner.shadowedNames.has(member);
+};
+
+const ownMethod = (owner: AccessorOwner, name: string | undefined): GirFunction | undefined => {
+    const method = name === undefined ? undefined : owner.methodByName.get(name);
+
+    return method === undefined || method.throws || !isOwnMember(owner, method) ? undefined : method;
+};
+
+const isPropertyTyped = (context: ModuleContext, property: GirProperty, ref: TypeId | undefined): boolean =>
+    property.type !== undefined && typeKey(context.library, ref) === typeKey(context.library, property.type);
+
+const holdsAllValues = (context: ModuleContext, property: GirProperty, isNullable: boolean): boolean =>
+    isNullable || !isNullableProperty(context, property);
+
+const delegatedGetter = (
+    context: ModuleContext,
+    property: GirProperty,
+    owner: AccessorOwner,
+): GirFunction | undefined => {
+    const getter = ownMethod(owner, property.getter);
+
+    if (getter === undefined || getter.parameters.length > 0) {
+        return undefined;
+    }
+
+    const { returnValue } = getter;
+
+    return isPropertyTyped(context, property, returnValue.type) &&
+        holdsAllValues(context, property, returnValue.nullable)
+        ? getter
+        : undefined;
+};
+
+const delegatedSetter = (
+    context: ModuleContext,
+    property: GirProperty,
+    owner: AccessorOwner,
+): GirFunction | undefined => {
+    const setter = ownMethod(owner, property.setter);
+    const [parameter, ...rest] = setter?.parameters ?? [];
+
+    if (setter === undefined || parameter === undefined || rest.length > 0 || parameter.direction !== "in") {
+        return undefined;
+    }
+
+    return typeKey(context.library, setter.returnValue.type) === "void" &&
+        isPropertyTyped(context, property, parameter.type) &&
+        holdsAllValues(context, property, parameter.nullable)
+        ? setter
+        : undefined;
+};
+
+const ownMethodCall = (owner: AccessorOwner, method: GirFunction, args: string): string =>
+    `${owner.name}.prototype.${methodExportName(method)}.call(${args})`;
+
+const delegatedGetBody = (
+    context: ModuleContext,
+    accessor: ResolvedAccessor,
+    owner: AccessorOwner | undefined,
+): string | undefined => {
+    if (owner === undefined || accessor.hasInheritedTypes) {
+        return undefined;
+    }
+
+    const getter = delegatedGetter(context, accessor.property, owner);
+
+    return getter === undefined ? undefined : `return ${ownMethodCall(owner, getter, "this")} as ${accessor.readType};`;
+};
+
+const delegatedSetBody = (
+    context: ModuleContext,
+    accessor: ResolvedAccessor,
+    owner: AccessorOwner | undefined,
+): string | undefined => {
+    if (owner === undefined || accessor.hasInheritedTypes) {
+        return undefined;
+    }
+
+    const setter = delegatedSetter(context, accessor.property, owner);
+
+    return setter === undefined ? undefined : `${ownMethodCall(owner, setter, "this, value")};`;
 };
 
 export {
-    propertyDoc,
+    isNullableProperty,
     resolveAccessor,
-    resolveOwnerAccessor,
+    resolvePropertyMetadata,
     resolveAccessorTypes,
     renderResolvedPropertyAccessor,
     renderPropertyAccessor,

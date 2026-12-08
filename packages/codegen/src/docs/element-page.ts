@@ -1,12 +1,21 @@
+import { defaultPropName } from "@gtkx/config/elements";
 import { toCamelIdentifier, upperFirst } from "@gtkx/utils";
 import type { GirClass } from "../gir/class.js";
 import type { Library } from "../gir/library.js";
-import type { HandwrittenProp } from "./handwritten-props.js";
+import type { ModuleContext } from "../writer/context.js";
+import type { HandwrittenProp, PropTypeShape } from "./handwritten-props.js";
+import { ancestorClassMethodNames } from "../analysis/inheritance.js";
+import { isEmittableProperty } from "../analysis/property-admission.js";
+import { isEmittableSignal } from "../analysis/signal-admission.js";
 import { ancestorChain } from "../gir/ancestry.js";
 import { type GirNamespace, namespaceDirectory } from "../gir/namespace.js";
 import { type GirProperty, isConstructableProperty } from "../gir/property.js";
 import { annotationSpec } from "../store/gi/doc-spec.js";
+import { resolveAccessor, type ResolvedAccessor, resolvePropertyMetadata } from "../store/gi/property-accessor.js";
+import { acceptedChildTypesFor } from "../store/jsx/accepted-child-types.js";
 import { elementPropTypeFor } from "../store/jsx/element-prop-imports.js";
+import { LAZY_CHILDREN_PROP } from "../store/jsx/element-prop-types.js";
+import { isMountableElement } from "../store/jsx/generated-elements.js";
 import {
     getGlibName,
     type GlibNamedClass,
@@ -14,13 +23,20 @@ import {
     newlyImplementedInterfaces,
     signalHandlerName,
 } from "../store/jsx/intrinsic-elements.js";
-import { isOmittedProp } from "../store/jsx/omitted-props.js";
-import { isObjectProp } from "../store/jsx/props.js";
-import { handwrittenPropsFor } from "./handwritten-props.js";
+import { isOmittedProp, omittedPropKeysFor, omittedPropNamesFor } from "../store/jsx/omitted-props.js";
+import {
+    defaultPropDoc,
+    inheritedControlledProperties,
+    isControlledProp,
+    isParentOwnedProp,
+    isReactElementProp,
+} from "../store/jsx/props.js";
 import {
     annotationNotes,
     classMethodEntries,
+    deprecationMeta,
     docMarkdown,
+    docsSignatureContext,
     firstSentence,
     implementsLine,
     joinSections,
@@ -34,14 +50,14 @@ import {
     renderDocsType,
     signalTags,
     sortedMetaBlocks,
+    staticSectionBlocks,
 } from "./render.js";
 
-/** Shared state an element's reference page renders from. */
 type ElementPageContext = {
-    /** Parsed GIR the element, its ancestors, and the interfaces it implements are read from. */
     library: Library;
-    /** Resolves a GLib type name to the URL of its page, undefined when it has none. */
     linkFor: (glibName: string) => string | undefined;
+    handwrittenProps: ReadonlyMap<string, HandwrittenProp[]>;
+    lazyOmittedProps: ReadonlyMap<string, string[]>;
 };
 
 type MemberOwner = {
@@ -51,6 +67,20 @@ type MemberOwner = {
     glibName: string | undefined;
 };
 
+type PropertyAccessorSetup = {
+    context: ModuleContext;
+    claimedNames: Set<string>;
+    inheritedNames: Set<string> | undefined;
+};
+
+type PropertyEntryOptions = {
+    context: ElementPageContext;
+    owner: MemberOwner;
+    property: GirProperty;
+    jsName: string;
+    hiddenAccessor: ResolvedAccessor | undefined;
+};
+
 const frontmatter = (entry: GlibNamedClass): string => {
     const sentence = firstSentence(entry.klass.doc);
     const description = sentence.length > 0 ? sentence : `API reference for the ${entry.glibName} element.`;
@@ -58,8 +88,13 @@ const frontmatter = (entry: GlibNamedClass): string => {
     return `---\ndescription: ${JSON.stringify(description)}\n---`;
 };
 
-const importBlock = (entry: GlibNamedClass): string =>
-    `\`\`\`tsx\nimport { ${entry.glibName} } from "@gtkx/jsx/${namespaceDirectory(entry.namespace)}";\n\`\`\``;
+const importBlock = (entry: GlibNamedClass): string => {
+    const specifier = `@gtkx/jsx/${namespaceDirectory(entry.namespace)}`;
+
+    return isMountableElement(entry)
+        ? `\`\`\`tsx\nimport { ${entry.glibName} } from "${specifier}";\n\`\`\``
+        : `\`\`\`ts\nimport type { ${entry.glibName}Props } from "${specifier}";\n\`\`\``;
+};
 
 const glibLabel = (context: ElementPageContext, glibName: string): string => {
     const link = context.linkFor(glibName);
@@ -94,8 +129,21 @@ const hierarchySection = (entry: GlibNamedClass, context: ElementPageContext): s
     return lines;
 };
 
+const hasDescriptorFreeGetter = (accessor: ResolvedAccessor | undefined): boolean =>
+    accessor?.supportsDescriptorFreeAccess === true && accessor.hasGetter;
+
+const hasDescriptorFreeSetter = (accessor: ResolvedAccessor | undefined): boolean =>
+    accessor?.supportsDescriptorFreeAccess === true && accessor.isWritable;
+
+const elementOwner = (entry: GlibNamedClass): MemberOwner => ({
+    klass: entry.klass,
+    namespace: entry.namespace,
+    origin: undefined,
+    glibName: entry.glibName,
+});
+
 const memberOwners = (entry: GlibNamedClass, context: ElementPageContext): MemberOwner[] => [
-    { klass: entry.klass, namespace: entry.namespace, origin: undefined, glibName: entry.glibName },
+    elementOwner(entry),
     ...newlyImplementedInterfaces(
         entry.klass,
         entry.namespace,
@@ -108,32 +156,135 @@ const memberOwners = (entry: GlibNamedClass, context: ElementPageContext): Membe
     }),
 ];
 
-const propertyEntry = (
-    context: ElementPageContext,
-    owner: MemberOwner,
-    property: GirProperty,
-    jsName: string,
-): MetaDocEntry => {
-    const isObject = isObjectProp(context.library, property);
-    const baseType = renderDocsType(context.library, property.type, false);
-    const type = isObject ? `${baseType} | ReactElement` : baseType;
+const propertyEntry = (options: PropertyEntryOptions): MetaDocEntry => {
+    const { context, owner, property, jsName, hiddenAccessor } = options;
+    const isElement = isReactElementProp(context.library, property);
+    const isParentOwned = isParentOwnedProp(context.library, owner.klass, property);
+    const baseType = isParentOwned ? "ReactElement" : renderDocsType(context.library, property.type, false);
+    const type = isElement ? `${baseType} | ReactElement` : baseType;
 
-    const accessNotes = isConstructableProperty(property)
-        ? []
-        : [`read-only, observe with \`onNotify${upperFirst(jsName)}\``];
+    const accessNotes = [
+        ...(isConstructableProperty(property) ? [] : [`read-only, observe with \`onNotify${upperFirst(jsName)}\``]),
+        ...(isParentOwned ? ["an element configures the instance the parent owns"] : []),
+        ...(hasDescriptorFreeGetter(hiddenAccessor) ? ["instance read with `GObject.getProperty`"] : []),
+        ...(hasDescriptorFreeSetter(hiddenAccessor) ? ["instance write with `GObject.setProperty`"] : []),
+    ];
 
     return {
         name: jsName,
-        meta: propertyMetaLine({ type, property, accessNotes, origin: owner.origin }),
+        meta: propertyMetaLine({ library: context.library, type, property, accessNotes, origin: owner.origin }),
         doc: docMarkdown(property.doc),
         tags: annotationSpec(property.annotations),
     };
 };
 
-const handwrittenPropMeta = (prop: HandwrittenProp, owner: MemberOwner): string =>
-    [`\`${prop.type}\``, ...(owner.origin === undefined ? [] : [`from \`${owner.origin}\``])].join(" · ");
+const defaultPropEntry = (
+    context: ElementPageContext,
+    owner: MemberOwner,
+    property: GirProperty,
+    jsName: string,
+): MetaDocEntry => ({
+    name: defaultPropName(jsName),
+    meta: [
+        `\`${renderDocsType(context.library, property.type, false)}\``,
+        ...deprecationMeta(property.annotations),
+        ...(owner.origin === undefined ? [] : [`from \`${owner.origin}\``]),
+    ].join(" · "),
+    doc: defaultPropDoc(jsName),
+    tags: annotationSpec(property.annotations),
+});
 
-const handwrittenPropEntries = (owner: MemberOwner, seen: Set<string>): MetaDocEntry[] => {
+const propertyAccessorSetup = (context: ElementPageContext, owner: MemberOwner): PropertyAccessorSetup => {
+    const signatureContext = docsSignatureContext(owner.namespace, context.library);
+    const claimedNames = new Set(
+        classMethodEntries(context.library, owner.namespace, owner.klass).map((entry) => entry.name),
+    );
+
+    return {
+        context: signatureContext,
+        claimedNames,
+        inheritedNames:
+            owner.origin === undefined ? ancestorClassMethodNames(signatureContext, owner.klass) : undefined,
+    };
+};
+
+const hiddenPropertyAccessor = (setup: PropertyAccessorSetup, property: GirProperty): ResolvedAccessor | undefined => {
+    const metadata = resolvePropertyMetadata(setup.context, property);
+    const field = resolveAccessor({
+        context: setup.context,
+        property,
+        claimedNames: setup.claimedNames,
+        inheritedNames: setup.inheritedNames,
+    });
+
+    return metadata !== undefined && field === undefined ? metadata : undefined;
+};
+
+const handwrittenPropMeta = (prop: HandwrittenProp, owner: MemberOwner, constructOnly: readonly string[]): string =>
+    [
+        `\`${prop.type}\``,
+        ...(constructOnly.includes(prop.name) ? ["construct-only"] : []),
+        ...(owner.origin === undefined ? [] : [`from \`${owner.origin}\``]),
+        ...(prop.deprecation === undefined ? [] : ["deprecated"]),
+    ].join(" · ");
+
+const acceptedChildTypesDoc = (context: ElementPageContext, owner: MemberOwner): string => {
+    if (owner.glibName === undefined) {
+        return "";
+    }
+
+    const accepted = acceptedChildTypesFor(owner.glibName);
+
+    if (accepted.length === 0) {
+        return "";
+    }
+
+    const labels = accepted.map((name) => glibLabel(context, name));
+    const typeList =
+        labels.length === 1 ? (labels[0] ?? "") : `${labels.slice(0, -1).join(", ")} or ${labels.at(-1) ?? ""}`;
+
+    return (
+        "This remains a React `ReactNode` slot, so fragments, arrays, conditionals, and nullish values work " +
+        `normally. Each GTKX element rendered into it must create ${typeList} or a subtype.`
+    );
+};
+
+const propTypeShapeDoc = (shape: PropTypeShape): string =>
+    [
+        `**\`${shape.name}\` fields**`,
+        "",
+        ...shape.fields.map((field) => {
+            const signature = `\`${field.name}${field.isOptional ? "?" : ""}: ${field.type}\``;
+
+            return field.doc.length === 0 ? `- ${signature}` : `- ${signature}: ${field.doc}`;
+        }),
+    ].join("\n");
+
+const handwrittenPropEntry = (
+    context: ElementPageContext,
+    owner: MemberOwner,
+    prop: HandwrittenProp,
+    constructOnly: readonly string[],
+): MetaDocEntry => {
+    const childTypesDoc = prop.name === "children" ? acceptedChildTypesDoc(context, owner) : "";
+    const doc = [prop.doc, childTypesDoc, ...prop.shapes.map(propTypeShapeDoc)]
+        .filter((part) => part.length > 0)
+        .join("\n\n");
+
+    return {
+        name: prop.name,
+        meta: handwrittenPropMeta(prop, owner, constructOnly),
+        doc,
+        tags: { deprecated: prop.deprecation },
+    };
+};
+
+const handwrittenPropEntries = (
+    context: ElementPageContext,
+    owner: MemberOwner,
+    seen: Set<string>,
+    omitted: string[],
+): MetaDocEntry[] => {
     const declared = owner.glibName === undefined ? undefined : elementPropTypeFor(owner.glibName);
 
     if (declared === undefined) {
@@ -141,27 +292,29 @@ const handwrittenPropEntries = (owner: MemberOwner, seen: Set<string>): MetaDocE
     }
 
     const entries: MetaDocEntry[] = [];
+    const props = (context.handwrittenProps.get(declared.type) ?? []).filter((prop) => !omitted.includes(prop.name));
 
-    for (const prop of handwrittenPropsFor(declared)) {
+    for (const prop of props) {
         if (seen.has(prop.name)) {
             continue;
         }
 
         seen.add(prop.name);
-        entries.push({ name: prop.name, meta: handwrittenPropMeta(prop, owner), doc: prop.doc });
+        entries.push(handwrittenPropEntry(context, owner, prop, declared.constructOnly ?? []));
     }
 
     return entries;
 };
 
-const propJsName = (property: GirProperty, owner: MemberOwner, seen: Set<string>): string | undefined => {
-    if (!property.introspectable) {
-        return undefined;
-    }
-
+const propJsName = (
+    property: GirProperty,
+    owner: MemberOwner,
+    seen: Set<string>,
+    element: string,
+): string | undefined => {
     const jsName = toCamelIdentifier(property.name);
 
-    if (seen.has(jsName) || isOmittedProp(owner.glibName, jsName)) {
+    if (seen.has(jsName) || isOmittedProp(owner.glibName, jsName) || isOmittedProp(element, jsName)) {
         return undefined;
     }
 
@@ -170,46 +323,137 @@ const propJsName = (property: GirProperty, owner: MemberOwner, seen: Set<string>
     return jsName;
 };
 
-const ownerPropEntries = (context: ElementPageContext, owner: MemberOwner, seen: Set<string>): MetaDocEntry[] => {
-    const entries: MetaDocEntry[] = [...handwrittenPropEntries(owner, seen)];
+const ownerPropEntries = (
+    context: ElementPageContext,
+    owner: MemberOwner,
+    seen: Set<string>,
+    element: string,
+): MetaDocEntry[] => {
+    const omitted = owner.glibName === element ? [] : omittedPropKeysFor(element);
+    const entries: MetaDocEntry[] = [...handwrittenPropEntries(context, owner, seen, omitted)];
+    const setup = propertyAccessorSetup(context, owner);
 
     for (const property of owner.klass.properties) {
-        const jsName = propJsName(property, owner, seen);
+        const jsName = propJsName(property, owner, seen, element);
 
-        if (jsName !== undefined) {
-            entries.push(propertyEntry(context, owner, property, jsName));
+        if (jsName === undefined || !isEmittableProperty(context.library, property)) {
+            continue;
+        }
+
+        entries.push(
+            propertyEntry({
+                context,
+                owner,
+                property,
+                jsName,
+                hiddenAccessor: hiddenPropertyAccessor(setup, property),
+            }),
+        );
+
+        if (isControlledProp(owner.glibName, jsName)) {
+            entries.push(defaultPropEntry(context, owner, property, jsName));
         }
     }
 
     return entries;
 };
 
+const inheritedChildrenProp = (entry: GlibNamedClass, context: ElementPageContext): HandwrittenProp | undefined => {
+    for (const ancestor of ancestorChain(context.library, entry.klass, entry.namespace.name)) {
+        const glibName = getGlibName(ancestor.klass);
+        const declared = glibName === undefined ? undefined : elementPropTypeFor(glibName);
+        const props = declared === undefined ? undefined : context.handwrittenProps.get(declared.type);
+        const children = props?.find((prop) => prop.name === "children");
+
+        if (children !== undefined) {
+            return children;
+        }
+    }
+
+    return undefined;
+};
+
+const inheritedChildrenEntries = (
+    entry: GlibNamedClass,
+    context: ElementPageContext,
+    seen: Set<string>,
+): MetaDocEntry[] => {
+    if (seen.has("children") || acceptedChildTypesFor(entry.glibName).length === 0) {
+        return [];
+    }
+
+    const children = inheritedChildrenProp(entry, context);
+
+    if (children === undefined) {
+        return [];
+    }
+
+    seen.add(children.name);
+    const owner = elementOwner(entry);
+
+    return [handwrittenPropEntry(context, owner, children, [])];
+};
+
 const propertyEntries = (entry: GlibNamedClass, context: ElementPageContext, seen: Set<string>): MetaDocEntry[] => {
     const entries: MetaDocEntry[] = [];
 
     for (const owner of memberOwners(entry, context)) {
-        entries.push(...ownerPropEntries(context, owner, seen));
+        entries.push(...ownerPropEntries(context, owner, seen, entry.glibName));
     }
+
+    for (const [property, jsName] of inheritedControlledProperties(context.library, entry.klass, entry.namespace)) {
+        entries.push(defaultPropEntry(context, elementOwner(entry), property, jsName));
+    }
+
+    entries.push(...inheritedChildrenEntries(entry, context, seen));
 
     return entries;
 };
 
-const propsSection = (entry: GlibNamedClass, context: ElementPageContext, selfType: string): string[] => {
-    const seen: Set<string> = new Set();
-    const entries = propertyEntries(entry, context, seen);
+const lazyPropsNotes = (lazyOmitted: string[]): string[] => {
+    if (lazyOmitted.length === 0) {
+        return [];
+    }
 
+    const names = lazyOmitted.map((name) => `\`${name}\``).join(", ");
+
+    return [`The parent container creates this object, so its construct-only props are not accepted: ${names}.`];
+};
+
+const LAZY_CHILDREN_ENTRY: MetaDocEntry = {
+    name: LAZY_CHILDREN_PROP.name,
+    meta: `\`${LAZY_CHILDREN_PROP.type}\``,
+    doc: LAZY_CHILDREN_PROP.doc,
+};
+
+const propsSection = (entry: GlibNamedClass, context: ElementPageContext, selfType: string): string[] => {
+    const lazyOmitted = context.lazyOmittedProps.get(entry.glibName);
+    const seen: Set<string> = new Set(lazyOmitted === undefined ? [] : [...lazyOmitted, LAZY_CHILDREN_PROP.name]);
+    const lazyEntries = lazyOmitted === undefined ? [] : [LAZY_CHILDREN_ENTRY];
+    const entries = [...lazyEntries, ...propertyEntries(entry, context, seen)];
+
+    const omitted = omittedPropNamesFor(entry.glibName).map((name) => `\`${name}\``);
+    const omissionNote = [
+        ...(omitted.length === 0
+            ? []
+            : [
+                  `GIR props omitted from this element: ${omitted.join(", ")}. ` +
+                      "Their notify handlers are omitted too; configured props can replace them.",
+              ]),
+        ...lazyPropsNotes(lazyOmitted ?? []),
+    ];
     const intro = [
         `\`ref\` receives the \`${selfType}\` instance.`,
         "Every mutable property also has an `onNotify<Prop>` handler prop called with the new value " +
-        "when the property changes.",
+            "when the property changes.",
         "Props inherited from ancestor elements are documented on their own pages.",
     ].join(" ");
 
     if (entries.length === 0) {
-        return ["## Props", intro];
+        return ["## Props", intro, ...omissionNote];
     }
 
-    return ["## Props", intro, ...sortedMetaBlocks(entries)];
+    return ["## Props", intro, ...omissionNote, ...sortedMetaBlocks(entries)];
 };
 
 const ownerSignalEntries = (
@@ -229,11 +473,15 @@ const ownerSignalEntries = (
 
         seen.add(name);
 
+        if (!isEmittableSignal(context.library, signal)) {
+            continue;
+        }
+
         entries.push({
             name,
             signature: renderDocsSignalSignature(context.library, signal, selfType),
             doc: docMarkdown(signal.doc),
-            tags: signalTags(signal, true),
+            tags: signalTags(context.library, signal, true),
             origin: owner.origin,
         });
     }
@@ -267,6 +515,43 @@ const methodsSection = (entry: GlibNamedClass, context: ElementPageContext, self
     return methodsSectionBlocks(entries, intro);
 };
 
+const staticMethodsSection = (entry: GlibNamedClass, context: ElementPageContext, selfType: string): string[] => {
+    const importPath = `@gtkx/gi/${namespaceDirectory(entry.namespace)}`;
+    const siblings = [...entry.klass.constructors, ...entry.klass.functions];
+    const signatureContext = docsSignatureContext(entry.namespace, context.library);
+
+    return [
+        ...staticSectionBlocks({
+            title: "## Constructors",
+            intro: `Constructors are called on \`${selfType}\`, imported from \`${importPath}\`.`,
+            context: signatureContext,
+            callables: entry.klass.constructors,
+            siblings,
+            returnTypeOverride: selfType,
+        }),
+        ...staticSectionBlocks({
+            title: "## Static methods",
+            intro: `Static methods are called on \`${selfType}\`, imported from \`${importPath}\`.`,
+            context: signatureContext,
+            callables: entry.klass.functions,
+            siblings,
+        }),
+    ];
+};
+
+const gtkxNotes = (entry: GlibNamedClass): string[] => {
+    if (entry.glibName !== "AdwApplication") {
+        return [];
+    }
+
+    return [
+        "> **GTKX JSX:** The automatic `shortcuts-dialog.ui` behavior described above does not apply to " +
+            "GTKX applications because JSX is the interface definition and GTKX does not load `.ui` " +
+            "definitions. Define the action, accelerator, and `AdwShortcutsDialog` in JSX as shown in " +
+            "[Menus, Accelerators, and Shortcuts](https://gtkx.dev/v2/tutorial/actions-menus-shortcuts).",
+    ];
+};
+
 const renderElementPage = (entry: GlibNamedClass, context: ElementPageContext): string => {
     const selfType = qualifiedClassName(entry.namespace.name, entry.klass.name);
 
@@ -274,9 +559,17 @@ const renderElementPage = (entry: GlibNamedClass, context: ElementPageContext): 
         frontmatter(entry),
         `# ${entry.glibName}`,
         docMarkdown(entry.klass.doc),
+        ...gtkxNotes(entry),
         ...annotationNotes(entry.klass.annotations),
+        ...(isMountableElement(entry)
+            ? []
+            : [
+                  `Abstract base: \`${entry.glibName}Props\` supplies inherited props for concrete elements. ` +
+                      `\`${entry.glibName}\` does not export a renderable JSX component.`,
+              ]),
         importBlock(entry),
         ...hierarchySection(entry, context),
+        ...staticMethodsSection(entry, context, selfType),
         ...propsSection(entry, context, selfType),
         ...signalsSection(entry, context, selfType),
         ...methodsSection(entry, context, selfType),

@@ -1,141 +1,145 @@
 import type { GirAnnotations } from "./annotations.js";
+import { PARAMETER_ARRAY_LENGTH_OVERRIDES } from "./array-length-overrides.js";
 import type { ParseContext } from "./type-id.js";
-import { type CursorParameterNames, PARAMETERS_MISSING_ARRAY_EXTENT } from "./cursor-overrides.js";
-import { FUNCTIONS_MISSING_FINISH_FUNC } from "./finish-overrides.js";
+import { PARAMETER_DIRECTION_OVERRIDES } from "./direction-overrides.js";
 import { HIDDEN_SYMBOLS } from "./hidden-symbols.js";
-import { PARAMETERS_MISSING_NULLABLE_ANNOTATION } from "./nullable-overrides.js";
+import { PARAMETER_NULLABILITY_OVERRIDES } from "./nullability-overrides.js";
+import { PARAMETER_OPAQUE_HANDLE_OVERRIDES, RETURN_OPAQUE_HANDLE_OVERRIDES } from "./opaque-handle-overrides.js";
 import { type GirParameter, type GirReturnValue, parameterFromNode, parseCallable } from "./parameter.js";
-import { attr, getChild, type RawNode } from "./parse.js";
-import { RETURNS_MISSING_UCS4_ARRAY_TYPE } from "./ucs4-overrides.js";
+import { attr, getChild, getChildren, intAttr, type RawNode } from "./parse.js";
+import { PARAMETER_TRANSFER_OVERRIDES, RETURN_TRANSFER_OVERRIDES } from "./transfer-overrides.js";
+import { typeRefFromNode } from "./type-ref.js";
 
-/** A callable declared by a GIR namespace, class, or record: a function, a method, or a constructor. */
 type GirFunction = {
-    /** Local name within its owner, taken from the `shadows` annotation when the callable has one. */
     name: string;
-    /** Documentation text carried by the GIR node. */
     doc: string | undefined;
-    /** Release and deprecation annotations GIR carries on the callable. */
     annotations: GirAnnotations;
-    /** C symbol the callable is invoked through. */
     cIdentifier: string | undefined;
-    /** Whether the C function takes a trailing `GError` out parameter and can fail. */
     throws: boolean;
-    /** Whether the callable is bindable: the GIR marks it introspectable and GTKX does not hide it. */
     introspectable: boolean;
-    /** Qualified `Type.member` the GIR redirects the callable to, from its `moved-to` annotation. */
     movedTo: string | undefined;
-    /** Name of the callable that shadows this one, from the GIR's `shadowed-by` annotation. */
     shadowedBy: string | undefined;
-    /**
-     * Name of the callable that completes this asynchronous one, from the GIR's `glib:finish-func`
-     * or a GTKX override for a GIR that lacks the annotation.
-     */
     finishFunc: string | undefined;
-    /** The instance the callable is invoked on, absent for constructors and namespace-level functions. */
     instance: GirParameter | undefined;
-    /** Parameters other than the instance one, in declaration order. */
     parameters: GirParameter[];
-    /** What the callable returns, with its transfer and nullability. */
     returnValue: GirReturnValue;
 };
 
-const relaxParameters = (parameters: GirParameter[], names: string[]): void => {
-    for (const parameter of parameters) {
-        if (names.includes(parameter.name)) {
-            parameter.nullable = true;
-        }
-    }
-};
+const DECLARED_FUNCTION_NAMES: WeakMap<GirFunction, string> = new WeakMap();
 
-const relaxMissingNullable = (fn: GirFunction): GirFunction => {
-    const names = fn.cIdentifier === undefined ? undefined : PARAMETERS_MISSING_NULLABLE_ANNOTATION.get(fn.cIdentifier);
+const applyReturnTransfer = (fn: GirFunction): GirFunction => {
+    const transfer = fn.cIdentifier === undefined ? undefined : RETURN_TRANSFER_OVERRIDES.get(fn.cIdentifier);
 
-    if (names !== undefined) {
-        relaxParameters(fn.parameters, names);
+    if (transfer !== undefined) {
+        fn.returnValue.transferOwnership = transfer;
     }
 
     return fn;
 };
 
-const parameterIndexFor = (parameters: GirParameter[], name: string): number => {
-    const index = parameters.findIndex((parameter) => parameter.name === name);
-
-    if (index === -1) {
-        throw new Error(`A cursor correction names a parameter the GIR does not declare: ${name}`);
+const applyParameterOverrides = (fn: GirFunction): GirFunction => {
+    if (fn.cIdentifier === undefined) {
+        return fn;
     }
 
-    return index;
+    for (const parameter of fn.parameters) {
+        const key = `${fn.cIdentifier}:${parameter.name}`;
+        parameter.transferOwnership = PARAMETER_TRANSFER_OVERRIDES.get(key) ?? parameter.transferOwnership;
+        parameter.direction = PARAMETER_DIRECTION_OVERRIDES.get(key) ?? parameter.direction;
+        parameter.nullable = PARAMETER_NULLABILITY_OVERRIDES.get(key) ?? parameter.nullable;
+    }
+
+    return fn;
 };
 
-const bindCursorParameters = (parameters: GirParameter[], corrections: CursorParameterNames[]): void => {
-    for (const names of corrections) {
-        const parameter = parameters[parameterIndexFor(parameters, names.cursor)];
+const applyArrayLengthOverrides = (fn: GirFunction, node: RawNode, context: ParseContext): void => {
+    const rawParameters = getChildren(getChild(node, "parameters"), "parameter");
 
-        if (parameter !== undefined) {
-            parameter.cursor = {
-                baseIndex: parameterIndexFor(parameters, names.base),
-                lengthIndex: parameterIndexFor(parameters, names.length),
+    for (const [index, parameter] of fn.parameters.entries()) {
+        const length = PARAMETER_ARRAY_LENGTH_OVERRIDES.get(`${fn.cIdentifier ?? ""}:${parameter.name}`);
+        const raw = rawParameters[index];
+
+        if (length !== undefined && raw !== undefined) {
+            const array = {
+                ...getChild(raw, "array"),
+                "@_length": String(fn.parameters.findIndex(({ name }) => name === length)),
             };
+            parameter.type = typeRefFromNode({ ...raw, array }, context);
         }
     }
 };
 
-const bindMissingArrayExtent = (fn: GirFunction): GirFunction => {
-    const corrections = fn.cIdentifier === undefined ? undefined : PARAMETERS_MISSING_ARRAY_EXTENT.get(fn.cIdentifier);
+const applyOpaqueHandleOverrides = (fn: GirFunction, context: ParseContext): void => {
+    const handle = RETURN_OPAQUE_HANDLE_OVERRIDES.get(fn.cIdentifier ?? "");
 
-    if (corrections !== undefined) {
-        bindCursorParameters(fn.parameters, corrections);
+    if (handle !== undefined) {
+        fn.returnValue.type = context.findType(handle);
     }
 
-    return fn;
-};
+    for (const parameter of fn.parameters) {
+        const parameterHandle = PARAMETER_OPAQUE_HANDLE_OVERRIDES.get(`${fn.cIdentifier ?? ""}:${parameter.name}`);
 
-const bindMissingUcs4ReturnArray = (fn: GirFunction, context: ParseContext): GirFunction => {
-    if (fn.cIdentifier !== undefined && RETURNS_MISSING_UCS4_ARRAY_TYPE.has(fn.cIdentifier)) {
-        fn.returnValue.type = context.addContainer({
-            kind: "carray",
-            element: context.addPrimitive("unichar"),
-            elementCType: "gunichar",
-            arrayCType: "gunichar*",
-            lengthParameterIndex: undefined,
-            fixedSize: undefined,
-            isZeroTerminated: true,
-        });
+        if (parameterHandle !== undefined) {
+            parameter.type = context.findType(parameterHandle);
+        }
     }
-
-    return fn;
-};
-
-const annotatedFinishFunc = (node: RawNode, cIdentifier: string | undefined): string | undefined => {
-    const annotated = attr(node, "glib:finish-func");
-
-    if (annotated !== undefined) {
-        return annotated;
-    }
-
-    return cIdentifier === undefined ? undefined : FUNCTIONS_MISSING_FINISH_FUNC.get(cIdentifier);
 };
 
 const isHiddenSymbol = (cIdentifier: string | undefined): boolean =>
     cIdentifier !== undefined && HIDDEN_SYMBOLS.has(cIdentifier);
 
+/** Scanner-inferred output lengths can still be scalar C inputs for caller-allocated arrays. */
+const normalizeCallerArrayLengths = (fn: GirFunction, node: RawNode): void => {
+    const parameters = getChildren(getChild(node, "parameters"), "parameter");
+    for (const [index, raw] of parameters.entries()) {
+        if (fn.parameters[index]?.callerAllocates !== true) continue;
+        const length = intAttr(getChild(raw, "array") ?? {}, "length");
+        const capacity = length === undefined ? undefined : fn.parameters[length];
+        if (
+            capacity?.direction === "out" &&
+            capacity.cType !== undefined &&
+            !/\*|g(?:const)?pointer/.test(capacity.cType)
+        ) {
+            capacity.direction = "in";
+        }
+    }
+};
+
 const functionFromNode = (node: RawNode, context: ParseContext): GirFunction => {
     const instanceNode = getChild(getChild(node, "parameters"), "instance-parameter");
     const callable = parseCallable(node, context);
     const cIdentifier = attr(node, "c:identifier");
+    const declaredName = attr(node, "name") ?? "";
 
     const fn: GirFunction = {
         ...callable,
         introspectable: callable.introspectable && !isHiddenSymbol(cIdentifier),
-        name: attr(node, "shadows") ?? attr(node, "name") ?? "",
+        name: attr(node, "shadows") ?? declaredName,
         cIdentifier,
         movedTo: attr(node, "moved-to"),
         shadowedBy: attr(node, "shadowed-by"),
-        finishFunc: annotatedFinishFunc(node, cIdentifier),
+        finishFunc: attr(node, "glib:finish-func"),
         instance: instanceNode === undefined ? undefined : parameterFromNode(instanceNode, context),
     };
 
-    return bindMissingUcs4ReturnArray(bindMissingArrayExtent(relaxMissingNullable(fn)), context);
+    if (declaredName !== fn.name) {
+        DECLARED_FUNCTION_NAMES.set(fn, declaredName);
+    }
+
+    normalizeCallerArrayLengths(fn, node);
+    applyArrayLengthOverrides(fn, node, context);
+    applyOpaqueHandleOverrides(fn, context);
+
+    return applyParameterOverrides(applyReturnTransfer(fn));
 };
 
-export { functionFromNode, type GirFunction };
+/** GIR regenerated from a typelib by `g-ir-generate` omits `<instance-parameter>`, but every method takes its owner as receiver. */
+const methodFromNode = (node: RawNode, owner: string, context: ParseContext): GirFunction => {
+    const fn = functionFromNode(node, context);
+    fn.instance ??= parameterFromNode({ "@_name": "self", type: { "@_name": owner } }, context);
+    return fn;
+};
+
+const declaredFunctionName = (fn: GirFunction): string => DECLARED_FUNCTION_NAMES.get(fn) ?? fn.name;
+
+export { declaredFunctionName, functionFromNode, methodFromNode, type GirFunction };

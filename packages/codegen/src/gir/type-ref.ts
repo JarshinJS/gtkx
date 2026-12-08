@@ -4,11 +4,19 @@ import { type CArrayType, LIST_FLAVOR_BY_NAME, type ListFlavor, type ParseContex
 
 const LIST_FLAVOR_BY_NAME_LOOKUP: Map<string, ListFlavor> = new Map(Object.entries(LIST_FLAVOR_BY_NAME));
 
-const getElementRef = (node: RawNode, context: ParseContext): TypeId => {
+const typeCTypeFromNode = (parent: RawNode | undefined): string | undefined => attr(getChild(parent, "type"), "c:type");
+
+function getElementRef(node: RawNode, context: ParseContext): TypeId {
+    const arrayNode = getChild(node, "array");
+
+    if (arrayNode !== undefined) {
+        return arrayTypeRefFromNode(arrayNode, context);
+    }
+
     const elementNode = getChild(node, "type");
 
     return elementNode === undefined ? pointerFallback(context) : typeRefFromTypeNode(elementNode, context);
-};
+}
 
 const typeRefFromNode = (parent: RawNode | undefined, context: ParseContext): TypeId | undefined => {
     if (parent === undefined) {
@@ -73,7 +81,7 @@ const typeRefFromTypeNode = (typeNode: RawNode, context: ParseContext): TypeId =
     return context.findType(name);
 };
 
-const arrayTypeRefFromNode = (arrayNode: RawNode, context: ParseContext): TypeId => {
+function arrayTypeRefFromNode(arrayNode: RawNode, context: ParseContext): TypeId {
     const element = getElementRef(arrayNode, context);
     const arrayName = attr(arrayNode, "name");
     const listFlavor = arrayName === undefined ? undefined : LIST_FLAVOR_BY_NAME_LOOKUP.get(arrayName);
@@ -83,19 +91,22 @@ const arrayTypeRefFromNode = (arrayNode: RawNode, context: ParseContext): TypeId
     }
 
     const elementNode = getChild(arrayNode, "type");
+    const arrayCType = attr(arrayNode, "c:type");
+    const isCharacterArray =
+        attr(elementNode, "name") === "utf8" && /^(?:const\s+)?(?:gchar|char)\s*\*$/u.test(arrayCType ?? "");
 
     const carray: CArrayType = {
         kind: "carray",
-        element,
+        element: isCharacterArray ? context.addPrimitive("uint8") : element,
         elementCType: elementNode === undefined ? undefined : attr(elementNode, "c:type"),
-        arrayCType: attr(arrayNode, "c:type"),
+        arrayCType,
         lengthParameterIndex: intAttr(arrayNode, "length"),
         fixedSize: intAttr(arrayNode, "fixed-size"),
         isZeroTerminated: isAttrTrue(arrayNode, "zero-terminated", true),
     };
 
     return context.addContainer(carray);
-};
+}
 
 const pointerFallback = (context: ParseContext): TypeId => context.addPrimitive("pointer");
 
@@ -109,4 +120,4 @@ const splitOptionalNamespace = (name: string): [string | undefined, string] => {
     return [name.slice(0, dot), name.slice(dot + 1)];
 };
 
-export { typeRefFromNode, splitOptionalNamespace };
+export { typeCTypeFromNode, typeRefFromNode, splitOptionalNamespace };

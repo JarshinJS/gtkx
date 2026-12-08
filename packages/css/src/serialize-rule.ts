@@ -1,20 +1,56 @@
-import type { Element } from "stylis";
-import { compile, middleware, rulesheet, stringify, serialize as stylisSerialize } from "stylis";
-import { escapeNamedColors, restoreNamedColors } from "./named-colors.js";
+import postcss from "postcss";
+import nested from "postcss-nested";
+import selectorParser from "postcss-selector-parser";
 
-const LABEL_DECL_FIRST_CHAR = 108;
-const LABEL_DECL_THIRD_CHAR = 98;
+const AT_RULE_KEYWORDS: Set<string> = new Set(["define-color", "import", "keyframes", "media"]);
 
-const removeLabel = (element: Element): void => {
-    if (!(element.type === "decl" &&
-        element.value.codePointAt(0) === LABEL_DECL_FIRST_CHAR &&
-        element.value.codePointAt(2) === LABEL_DECL_THIRD_CHAR)) {
-        return;
-    }
+const rootSelector = selectorParser((root) => {
+    root.walkNesting((node) => {
+        node.remove();
+    });
+    root.each((selector) => {
+        if (selector.toString().trim().length === 0) {
+            selector.remove();
+        }
+    });
+});
 
-    element.return = "";
-    element.value = "";
-};
+const processor = postcss([
+    {
+        postcssPlugin: "gtkx-css",
+        Once(root) {
+            root.raws.semicolon = true;
+            root.walk((node) => {
+                if (node.type === "decl" && node.prop === "label") {
+                    node.remove();
+                }
+
+                if (node.type === "atrule" && AT_RULE_KEYWORDS.has(node.name.toLowerCase())) {
+                    node.name = node.name.toLowerCase();
+                }
+
+                if ((node.type === "rule" || node.type === "atrule") && node.nodes !== undefined) {
+                    node.raws.semicolon = true;
+                    node.prepend(node.nodes.filter((child) => child.type === "decl"));
+                }
+            });
+        },
+        OnceExit(root) {
+            root.walkRules((rule) => {
+                if (!rule.selector.includes("&")) {
+                    return;
+                }
+
+                rule.selector = rootSelector.processSync(rule.selector).trim();
+
+                if (rule.selector.length === 0) {
+                    rule.remove();
+                }
+            });
+        },
+    },
+    nested({ unwrap: ["define-color", "import"] }),
+]);
 
 const terminateDeclarations = (styles: string): string => {
     const trimmed = styles.trimEnd();
@@ -26,17 +62,6 @@ const terminateDeclarations = (styles: string): string => {
     return `${trimmed};`;
 };
 
-const eachRule = (input: string, visit: (rule: string) => void): void => {
-    stylisSerialize(
-        compile(escapeNamedColors(input)),
-        middleware([
-            removeLabel,
-            stringify,
-            rulesheet((rule) => {
-                visit(restoreNamedColors(rule));
-            }),
-        ]),
-    );
-};
+const serializeRule = (input: string): string => processor.process(input, { from: undefined }).css;
 
-export { eachRule, terminateDeclarations };
+export { serializeRule, terminateDeclarations };

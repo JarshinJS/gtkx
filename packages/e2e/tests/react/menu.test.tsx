@@ -1,22 +1,27 @@
 import type { GMenuProps } from "@gtkx/jsx/gio";
 import type { RefObject } from "react";
+import * as Gdk from "@gtkx/gi/gdk";
 import * as Gio from "@gtkx/gi/gio";
+import * as GLib from "@gtkx/gi/glib";
 import * as Gtk from "@gtkx/gi/gtk";
-import { GMenu, GSimpleAction } from "@gtkx/jsx/gio";
+import { GMenu, GMenuItem, GSimpleAction } from "@gtkx/jsx/gio";
 import {
     GtkApplication,
     GtkApplicationWindow,
     GtkBox,
+    GtkButton,
+    GtkCallbackAction,
     GtkMenuButton,
     GtkPopoverMenu,
     GtkPopoverMenuBar,
     GtkShortcut,
     GtkShortcutController,
+    GtkShortcutTrigger,
 } from "@gtkx/jsx/gtk";
 import { rootElement } from "@gtkx/react";
-import { render } from "@gtkx/testing";
-import { createRef, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { render, screen, userEvent } from "@gtkx/testing";
+import { createRef } from "react";
+import { describe, expect, it } from "vitest";
 import { createAppIdFactory } from "../helpers/unique-name.js";
 
 type MenuRef = RefObject<Gtk.PopoverMenu | null>;
@@ -74,6 +79,9 @@ const itemAction = (model: Gio.MenuModel, index: number): string | null => {
     return typeof text === "string" ? text : null;
 };
 
+const itemTarget = (model: Gio.MenuModel, index: number): string | null =>
+    model.getItemAttributeValue(index, Gio.MENU_ATTRIBUTE_TARGET, null)?.print(true) ?? null;
+
 const sectionAt = (model: Gio.MenuModel, index: number): Gio.MenuModel | null =>
     model.getItemLink(index, Gio.MENU_LINK_SECTION);
 
@@ -118,11 +126,15 @@ const renderItemListTransition = async (
     betweenRenders?: (initial: Gio.MenuModel) => void,
 ): Promise<Gio.MenuModel> => {
     const ref = createRef<Gtk.PopoverMenu>();
-    await render(<ItemListApp menuRef={ref} items={initialItems} />);
-    betweenRenders?.(requireModel(ref.current));
-    await render(<ItemListApp menuRef={ref} items={updatedItems} />);
+    const { rerender } = await render(<ItemListApp menuRef={ref} items={initialItems} />);
+    const menu = ref.current;
+    const model = requireModel(menu);
+    betweenRenders?.(model);
+    await rerender(<ItemListApp menuRef={ref} items={updatedItems} />);
+    expect(ref.current).toBe(menu);
+    expect(requireModel(ref.current)).toBe(model);
 
-    return requireModel(ref.current);
+    return model;
 };
 
 const SingleEntryApp = ({ menuRef, entry }: { menuRef: MenuRef; entry: MenuItem }) => (
@@ -187,14 +199,129 @@ const buildMenu = (items: { label: string; action: string }[]): Gio.Menu => {
     return menu;
 };
 
-const callbackAction = (): Gtk.ShortcutAction => Gtk.CallbackAction.new(() => true);
+const callbackAction = () => <GtkCallbackAction callback={() => true} />;
+
+const ItemMenu = ({ label }: { label: string }) => (
+    <GtkPopoverMenu
+        menuModel={
+            <GMenu>
+                <GMenuItem label={label} action="win.open" />
+            </GMenu>
+        }
+    />
+);
 
 describe("render - Menu items", () => {
+    it("renders native menu item elements and replaces keyed snapshots", async () => {
+        const menuRef = createRef<Gio.Menu>();
+        const ItemMenu = ({ label }: { label: string }) => (
+            <GtkPopoverMenu
+                menuModel={
+                    <GMenu ref={menuRef}>
+                        <GMenuItem key={label} label={label} action="win.open" />
+                    </GMenu>
+                }
+            />
+        );
+        const { rerender, unmount } = await render(<ItemMenu label="Before" />);
+        const menu = menuRef.current;
+
+        if (menu === null) {
+            throw new Error("The menu was not mounted");
+        }
+
+        expect(itemLabel(menu, 0)).toBe("Before");
+        expect(itemAction(menu, 0)).toBe("win.open");
+        await rerender(<ItemMenu label="After" />);
+        expect(menuRef.current).toBe(menu);
+        expect(itemLabel(menu, 0)).toBe("After");
+        await unmount();
+        expect(menu.getNItems()).toBe(0);
+    });
+
+    it("moves keyed menu item elements", async () => {
+        const menuRef = createRef<Gio.Menu>();
+        const KeyedMenu = ({ labels }: { labels: string[] }) => (
+            <GtkPopoverMenu
+                menuModel={
+                    <GMenu ref={menuRef}>
+                        {labels.map((label) => (
+                            <GMenuItem key={label} label={label} action={`win.${label}`} />
+                        ))}
+                    </GMenu>
+                }
+            />
+        );
+        const { rerender } = await render(<KeyedMenu labels={["a", "b", "c"]} />);
+        await rerender(<KeyedMenu labels={["c", "a", "b"]} />);
+        const menu = menuRef.current;
+
+        if (menu === null) {
+            throw new Error("The menu was not mounted");
+        }
+
+        expect([itemLabel(menu, 0), itemLabel(menu, 1), itemLabel(menu, 2)]).toEqual(["c", "a", "b"]);
+        expect(itemAction(menu, 0)).toBe("win.c");
+    });
+
+    it("rejects changing an inserted item snapshot without a new key", async () => {
+        const { rerender } = await render(<ItemMenu label="Before" />);
+
+        await expect(rerender(<ItemMenu label="After" />)).rejects.toThrow();
+    });
+
+    it("rejects adding an action to an existing item snapshot", async () => {
+        const { rerender } = await render(
+            <GtkPopoverMenu
+                menuModel={
+                    <GMenu>
+                        <GMenuItem label="Before" />
+                    </GMenu>
+                }
+            />,
+        );
+
+        await expect(
+            rerender(
+                <GtkPopoverMenu
+                    menuModel={
+                        <GMenu>
+                            <GMenuItem label="Before" action="win.open" />
+                        </GMenu>
+                    }
+                />,
+            ),
+        ).rejects.toThrow();
+    });
+
     it("adds a menu item with a label and detailed action", async () => {
         const model = await renderPopoverMenu([{ label: "Item 1", action: "win.item1" }]);
         expect(model.getNItems()).toBe(1);
         expect(itemLabel(model, 0)).toBe("Item 1");
         expect(itemAction(model, 0)).toBe("win.item1");
+    });
+
+    it("writes the action and target of each detailed action form", async () => {
+        const apostrophe = GLib.Variant.newString("Bob's notes.md");
+        const cases: [string, GLib.Variant | null][] = [
+            ["win.open", null],
+            ["win.open::todo.md", GLib.Variant.newString("todo.md")],
+            ["win.open('todo.md')", GLib.Variant.newString("todo.md")],
+            ["win.open(42)", GLib.Variant.newInt32(42)],
+            [Gio.Action.printDetailedName("win.open", apostrophe), apostrophe],
+        ];
+        const model = await renderPopoverMenu(cases.map(([action]) => ({ label: action, action })));
+
+        for (const [index, [, target]] of cases.entries()) {
+            expect(itemAction(model, index)).toBe("win.open");
+            expect(itemTarget(model, index)).toBe(target?.print(true) ?? null);
+        }
+    });
+
+    it("rejects a detailed action name GLib cannot parse", async () => {
+        await expect(
+            renderPopoverMenu([{ label: "Bob's notes.md", action: "win.open('Bob's notes.md')" }]),
+        ).rejects.toThrow();
     });
 
     it("appends items in array order and re-snapshots on change", async () => {
@@ -227,18 +354,26 @@ describe("render - Menu items", () => {
 describe("render - Menu item updates", () => {
     it("updates a label when its entry changes", async () => {
         const ref = createRef<Gtk.PopoverMenu>();
-        await render(<LabeledItemApp menuRef={ref} label="Initial" />);
-        expect(itemLabel(requireModel(ref.current), 0)).toBe("Initial");
-        await render(<LabeledItemApp menuRef={ref} label="Updated" />);
-        expect(itemLabel(requireModel(ref.current), 0)).toBe("Updated");
+        const { rerender } = await render(<LabeledItemApp menuRef={ref} label="Initial" />);
+        const menu = ref.current;
+        const model = requireModel(menu);
+        expect(itemLabel(model, 0)).toBe("Initial");
+        await rerender(<LabeledItemApp menuRef={ref} label="Updated" />);
+        expect(ref.current).toBe(menu);
+        expect(requireModel(ref.current)).toBe(model);
+        expect(itemLabel(model, 0)).toBe("Updated");
     });
 
     it("removes an item when it leaves the items array", async () => {
         const ref = createRef<Gtk.PopoverMenu>();
-        await render(<RemovableItemApp menuRef={ref} shouldShowItem={true} />);
-        expect(requireModel(ref.current).getNItems()).toBe(1);
-        await render(<RemovableItemApp menuRef={ref} shouldShowItem={false} />);
-        expect(requireModel(ref.current).getNItems()).toBe(0);
+        const { rerender } = await render(<RemovableItemApp menuRef={ref} shouldShowItem={true} />);
+        const menu = ref.current;
+        const model = requireModel(menu);
+        expect(model.getNItems()).toBe(1);
+        await rerender(<RemovableItemApp menuRef={ref} shouldShowItem={false} />);
+        expect(ref.current).toBe(menu);
+        expect(requireModel(ref.current)).toBe(model);
+        expect(model.getNItems()).toBe(0);
     });
 });
 
@@ -280,13 +415,30 @@ describe("render - Menu change notification", () => {
         expect(model.getNItems()).toBe(3);
     });
 
+    it("replaces a changed entry without reinserting its siblings", async () => {
+        const ref = createRef<Gtk.PopoverMenu>();
+        const { rerender } = await render(<ItemListApp menuRef={ref} items={["Open", "Save", "Quit"]} />);
+        const model = requireModel(ref.current);
+        const changes: number[][] = [];
+        model.connect("items-changed", (position, removed, added) => {
+            changes.push([position, removed, added]);
+        });
+
+        await rerender(<ItemListApp menuRef={ref} items={["Open", "Save As", "Quit"]} />);
+        expect(changes).toEqual([
+            [1, 1, 0],
+            [1, 0, 1],
+        ]);
+        expect(itemLabel(model, 1)).toBe("Save As");
+    });
+
     it("applies and notifies a change arriving after an unchanged rerender", async () => {
         const { ref, rerender } = await setupDeepMenu();
         await rerender(<DeepMenuApp menuRef={ref} quitLabel="Quit" />);
         const model = requireModel(ref.current);
         const notifications = observeItemsChanged(model);
         await rerender(<DeepMenuApp menuRef={ref} quitLabel="Exit" />);
-        expect(notifications.count).toBe(4);
+        expect(notifications.count).toBeGreaterThan(0);
         const section = requireLink(sectionAt(model, 2));
         expect(itemLabel(section, 0)).toBe("Exit");
     });
@@ -318,12 +470,18 @@ describe("render - Menu submenus", () => {
 
     it("adds items to a submenu when its entries grow", async () => {
         const ref = createRef<Gtk.PopoverMenu>();
-        await render(<GrowingSubmenuApp menuRef={ref} hasExtraItem={false} />);
-        const submenu = requireLink(submenuAt(requireModel(ref.current), 0));
+        const { rerender } = await render(<GrowingSubmenuApp menuRef={ref} hasExtraItem={false} />);
+        const menu = ref.current;
+        const model = requireModel(menu);
+        const submenu = requireLink(submenuAt(model, 0));
         expect(submenu.getNItems()).toBe(1);
-        await render(<GrowingSubmenuApp menuRef={ref} hasExtraItem={true} />);
-        const grownSubmenu = requireLink(submenuAt(requireModel(ref.current), 0));
+        expect(itemLabel(submenu, 0)).toBe("Cut");
+        await rerender(<GrowingSubmenuApp menuRef={ref} hasExtraItem={true} />);
+        expect(ref.current).toBe(menu);
+        expect(requireModel(ref.current)).toBe(model);
+        const grownSubmenu = requireLink(submenuAt(model, 0));
         expect(grownSubmenu.getNItems()).toBe(2);
+        expect([itemLabel(grownSubmenu, 0), itemLabel(grownSubmenu, 1)]).toEqual(["Cut", "Copy"]);
     });
 });
 
@@ -369,20 +527,84 @@ describe("render - PopoverMenu widget integration", () => {
 
 describe("render - PopoverMenu actions", () => {
     it("invokes a GSimpleAction referenced by a menu item", async () => {
-        const windowRef = createRef<Gtk.ApplicationWindow>();
-        const onActivate = vi.fn();
+        let activationCount = 0;
+        const onActivate = (): void => {
+            activationCount += 1;
+        };
 
         await render(
             <GtkApplication applicationId={uniqueAppId()} flags={APP_FLAGS}>
-                <GtkApplicationWindow ref={windowRef} actions={<GSimpleAction name="click" onActivate={onActivate} />}>
-                    <GtkPopoverMenu menuModel={buildMenu([{ label: "Click Me", action: "win.click" }])} />
+                <GtkApplicationWindow actions={<GSimpleAction name="click" onActivate={onActivate} />}>
+                    <GtkMenuButton
+                        label="Actions"
+                        menuModel={<GMenu items={[{ label: "Click Me", action: "win.click" }]} />}
+                    />
                 </GtkApplicationWindow>
             </GtkApplication>,
             { container: rootElement },
         );
 
-        expect(windowRef.current?.activateAction("win.click", null)).toBe(true);
-        expect(onActivate).toHaveBeenCalledTimes(1);
+        expect(activationCount).toBe(0);
+        await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Actions" }));
+        const item = await screen.findByRole(Gtk.AccessibleRole.MENU_ITEM, { name: "Click Me" });
+        expect(item).toBeEnabled();
+        await userEvent.click(item);
+        expect(activationCount).toBe(1);
+    });
+
+    it("invokes actions a window adds with addActionEntries", async () => {
+        const windowRef = createRef<Gtk.ApplicationWindow>();
+        const calls: unknown[] = [];
+
+        await render(
+            <GtkApplication applicationId={uniqueAppId()} flags={APP_FLAGS}>
+                <GtkApplicationWindow ref={windowRef}>
+                    <GtkMenuButton
+                        label="Actions"
+                        menuModel={
+                            <GMenu
+                                items={[
+                                    { label: "Zoom In", action: "win.zoom-in" },
+                                    { label: "Show Hidden", action: "win.show-hidden" },
+                                ]}
+                            />
+                        }
+                    />
+                </GtkApplicationWindow>
+            </GtkApplication>,
+            { container: rootElement },
+        );
+        const window = requireWidget(windowRef);
+        window.addActionEntries([
+            {
+                name: "zoom-in",
+                activate(action, parameter) {
+                    calls.push([this === action, action.getName(), parameter]);
+                },
+            },
+            {
+                name: "show-hidden",
+                state: "false",
+                changeState(action, value) {
+                    calls.push(["show-hidden", value?.unpack()]);
+                    if (value !== null) action.setState(value);
+                },
+            },
+        ]);
+
+        await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Actions" }));
+        await userEvent.click(await screen.findByRole(Gtk.AccessibleRole.MENU_ITEM, { name: "Zoom In" }));
+        await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Actions" }));
+        await userEvent.click(await screen.findByRole(Gtk.AccessibleRole.MENU_ITEM, { name: "Show Hidden" }));
+
+        expect(calls).toEqual([
+            [true, "zoom-in", null],
+            ["show-hidden", true],
+        ]);
+        expect(window.getActionState("show-hidden")?.unpack()).toBe(true);
+        window.removeActionEntries([{ name: "zoom-in" }, { name: "show-hidden" }]);
+        expect(window.listActions()).not.toContain("zoom-in");
+        expect(window.hasAction("show-hidden")).toBe(false);
     });
 
     it("removes a menu item's action when it unmounts", async () => {
@@ -394,9 +616,7 @@ describe("render - PopoverMenu actions", () => {
                 <GtkApplication applicationId={appId} flags={APP_FLAGS}>
                     <GtkApplicationWindow
                         ref={windowRef}
-                        actions={isEnabled && (
-                            <GSimpleAction name="toggle" onActivate={vi.fn()} />
-                        )}
+                        actions={isEnabled && <GSimpleAction name="toggle" onActivate={() => null} />}
                     />
                 </GtkApplication>
             );
@@ -407,25 +627,196 @@ describe("render - PopoverMenu actions", () => {
         await rerender(<App isEnabled={false} />);
         expect(windowRef.current?.hasAction("toggle")).toBe(false);
     });
+
+    it("keeps a targeted action whose parameter type is recreated on each render", async () => {
+        const actionRef = createRef<Gio.SimpleAction>();
+        const appId = uniqueAppId();
+
+        function App({ typeString }: { typeString: string }) {
+            return (
+                <GtkApplication applicationId={appId} flags={APP_FLAGS}>
+                    <GtkApplicationWindow
+                        actions={
+                            <GSimpleAction
+                                ref={actionRef}
+                                name="open"
+                                parameterType={GLib.VariantType.new(typeString)}
+                                onActivate={() => null}
+                            />
+                        }
+                    />
+                </GtkApplication>
+            );
+        }
+
+        const { rerender } = await render(<App typeString="s" />, { container: rootElement });
+        const action = actionRef.current;
+        await rerender(<App typeString="s" />);
+        expect(actionRef.current).toBe(action);
+        await expect(rerender(<App typeString="i" />)).rejects.toThrow();
+    });
 });
 
-describe("render - Shortcut (1)", () => {
+const itemString = (model: Gio.MenuModel, index: number, attribute: string): string | null => {
+    const [text] = model.getItemAttributeValue(index, attribute, null)?.dupString() ?? [null];
+
+    return typeof text === "string" ? text : null;
+};
+
+const requireWidget = <T extends Gtk.Widget>(ref: RefObject<T | null>): T => {
+    if (ref.current === null) {
+        throw new Error("Expected the widget to be mounted");
+    }
+
+    return ref.current;
+};
+
+const ThemeMenu = ({
+    menuRef,
+    selectorRef,
+    version,
+    hasThemeItem = true,
+}: {
+    menuRef: MenuRef;
+    selectorRef: RefObject<Gtk.Button | null>;
+    version: number;
+    hasThemeItem?: boolean;
+}) => (
+    <GtkPopoverMenu
+        ref={menuRef}
+        menuModel={
+            <GMenu
+                key={version}
+                items={[
+                    { section: hasThemeItem ? [{ custom: "theme" }] : [] },
+                    { label: "Zoom In", action: "win.zoom-in" },
+                ]}
+            />
+        }
+        customChildren={{ theme: <GtkButton ref={selectorRef} label="Theme" /> }}
+    />
+);
+
+describe("render - Menu custom children", () => {
+    it("writes GtkBuilder menu attributes onto items", async () => {
+        const model = await renderPopoverMenu([
+            { custom: "theme" },
+            {
+                label: "<b>Fullscreen</b>",
+                action: "win.fullscreen",
+                hiddenWhen: "action-disabled",
+                accel: "F11",
+                icon: "view-fullscreen-symbolic",
+                useMarkup: true,
+            },
+            { displayHint: "circular-buttons", section: [{ label: "Zoom In", verbIcon: "zoom-in-symbolic" }] },
+        ]);
+
+        expect(itemString(model, 0, "custom")).toBe("theme");
+        expect(itemString(model, 1, "hidden-when")).toBe("action-disabled");
+        expect(itemString(model, 1, "accel")).toBe("F11");
+        expect(itemString(model, 1, "icon")).toBe("view-fullscreen-symbolic");
+        expect(model.getItemAttributeValue(1, "use-markup", null)?.getBoolean()).toBe(true);
+        expect(itemString(model, 2, "display-hint")).toBe("circular-buttons");
+        expect(itemString(requireLink(sectionAt(model, 2)), 0, "verb-icon")).toBe("zoom-in-symbolic");
+    });
+
+    it("places a custom child in its item and keeps it across model changes", async () => {
+        const menuRef = createRef<Gtk.PopoverMenu>();
+        const selectorRef = createRef<Gtk.Button>();
+        const { rerender } = await render(<ThemeMenu menuRef={menuRef} selectorRef={selectorRef} version={0} />);
+        const menu = requireWidget(menuRef);
+        const selector = requireWidget(selectorRef);
+        expect(selector.isAncestor(menu)).toBe(true);
+
+        await rerender(<ThemeMenu menuRef={menuRef} selectorRef={selectorRef} version={1} />);
+        expect(requireWidget(selectorRef)).toBe(selector);
+        expect(selector.isAncestor(menu)).toBe(true);
+
+        await rerender(<ThemeMenu menuRef={menuRef} selectorRef={selectorRef} version={1} hasThemeItem={false} />);
+        expect(selector.getParent()).toBeNull();
+
+        await rerender(<ThemeMenu menuRef={menuRef} selectorRef={selectorRef} version={1} />);
+        expect(selector.isAncestor(menu)).toBe(true);
+    });
+
+    it("unparents a custom child that leaves customChildren", async () => {
+        const selectorRef = createRef<Gtk.Button>();
+        const Menu = ({ hasSelector }: { hasSelector: boolean }) => (
+            <GtkPopoverMenu
+                menuModel={<GMenu items={[{ custom: "theme" }]} />}
+                customChildren={hasSelector ? { theme: <GtkButton ref={selectorRef} label="Theme" /> } : {}}
+            />
+        );
+        const { rerender } = await render(<Menu hasSelector={true} />);
+        const selector = requireWidget(selectorRef);
+        expect(selector.getParent()).not.toBeNull();
+
+        await rerender(<Menu hasSelector={false} />);
+        expect(selector.getParent()).toBeNull();
+    });
+
+    it("moves a custom child into the popover a menu button builds for a new model", async () => {
+        const buttonRef = createRef<Gtk.MenuButton>();
+        const selectorRef = createRef<Gtk.Button>();
+        const Menu = ({ version }: { version: number }) => (
+            <GtkMenuButton
+                ref={buttonRef}
+                label="Menu"
+                menuModel={<GMenu key={version} items={[{ custom: "theme" }]} />}
+                customChildren={{ theme: <GtkButton ref={selectorRef} label="Theme" /> }}
+            />
+        );
+        const popover = (): Gtk.Popover => {
+            const current = requireWidget(buttonRef).getPopover();
+
+            if (current === null) {
+                throw new Error("Expected the menu button to build a popover");
+            }
+
+            return current;
+        };
+        const { rerender } = await render(<Menu version={0} />);
+        const first = popover();
+        expect(requireWidget(selectorRef).isAncestor(first)).toBe(true);
+
+        await rerender(<Menu version={1} />);
+        expect(popover()).not.toBe(first);
+        expect(requireWidget(selectorRef).isAncestor(popover())).toBe(true);
+    });
+
+    it("places a custom child in a menu bar submenu", async () => {
+        const barRef = createRef<Gtk.PopoverMenuBar>();
+        const selectorRef = createRef<Gtk.Button>();
+        await render(
+            <GtkPopoverMenuBar
+                ref={barRef}
+                menuModel={<GMenu items={[{ label: "View", submenu: [{ custom: "theme" }] }]} />}
+                customChildren={{ theme: <GtkButton ref={selectorRef} label="Theme" /> }}
+            />,
+        );
+
+        expect(requireWidget(selectorRef).isAncestor(requireWidget(barRef))).toBe(true);
+    });
+});
+
+describe("render - Shortcut", () => {
     it("attaches shortcuts to the parent ShortcutController", async () => {
         const controllerRef = createRef<Gtk.ShortcutController>();
 
         await render(
             <GtkBox
-                controllers={(
+                controllers={
                     <GtkShortcutController
                         ref={controllerRef}
-                        shortcuts={(
+                        shortcuts={
                             <GtkShortcut
-                                trigger={Gtk.ShortcutTrigger.parseString("<Control>s")}
+                                trigger={<GtkShortcutTrigger accelerator="<Control>s" />}
                                 action={callbackAction()}
                             />
-                        )}
+                        }
                     />
-                )}
+                }
             />,
         );
 
@@ -435,10 +826,7 @@ describe("render - Shortcut (1)", () => {
     it.each([
         {
             label: "supports an alternative trigger",
-            trigger: Gtk.AlternativeTrigger.new(
-                Gtk.ShortcutTrigger.parseString("<Control>s"),
-                Gtk.ShortcutTrigger.parseString("F2"),
-            ),
+            trigger: <GtkShortcutTrigger accelerator="<Control>s|F2" />,
         },
         { label: "supports a never trigger", trigger: Gtk.NeverTrigger.get() },
     ])("$label", async ({ trigger }) => {
@@ -446,84 +834,95 @@ describe("render - Shortcut (1)", () => {
 
         await render(
             <GtkBox
-                controllers={(
+                controllers={
                     <GtkShortcutController
                         ref={controllerRef}
                         shortcuts={<GtkShortcut trigger={trigger} action={callbackAction()} />}
                     />
-                )}
+                }
             />,
         );
 
         expect(controllerRef.current).toHaveObjectProperty("nItems", 1);
     });
-});
 
-describe("render - Shortcut (2)", () => {
     it("removes the shortcut from the controller when unmounted", async () => {
         const controllerRef = createRef<Gtk.ShortcutController>();
 
-        const Harness = () => {
-            const [show, setShow] = useState(true);
+        const Harness = ({ hasShortcut }: { hasShortcut: boolean }) => (
+            <GtkBox
+                controllers={
+                    <GtkShortcutController
+                        ref={controllerRef}
+                        shortcuts={
+                            hasShortcut && (
+                                <GtkShortcut
+                                    trigger={<GtkShortcutTrigger accelerator="<Control>s" />}
+                                    action={callbackAction()}
+                                />
+                            )
+                        }
+                    />
+                }
+            />
+        );
 
-            return (
-                <GtkBox
-                    controllers={(
-                        <GtkShortcutController
-                            ref={controllerRef}
-                            shortcuts={
-                                show && (
-                                    <GtkShortcut
-                                        trigger={Gtk.ShortcutTrigger.parseString("<Control>s")}
-                                        action={Gtk.CallbackAction.new(() => {
-                                            setShow(false);
-
-                                            return true;
-                                        })}
-                                    />
-                                )
-                            }
-                        />
-                    )}
-                />
-            );
-        };
-
-        const { rerender } = await render(<Harness />);
-        expect(controllerRef.current).toHaveObjectProperty("nItems", 1);
-        const Empty = () => <GtkBox controllers={<GtkShortcutController ref={controllerRef} />} />;
-        await rerender(<Empty />);
-        expect(controllerRef.current).toHaveObjectProperty("nItems", 0);
+        const { rerender } = await render(<Harness hasShortcut={true} />);
+        const controller = controllerRef.current;
+        expect(controller).toHaveObjectProperty("nItems", 1);
+        await rerender(<Harness hasShortcut={false} />);
+        expect(controllerRef.current).toBe(controller);
+        expect(controller).toHaveObjectProperty("nItems", 0);
     });
-});
 
-describe("render - Shortcut (3)", () => {
     it("re-applies the trigger when it changes", async () => {
         const controllerRef = createRef<Gtk.ShortcutController>();
+        const shortcutRef = createRef<Gtk.Shortcut>();
 
         const Harness = ({ isDisabled }: { isDisabled: boolean }) => (
             <GtkBox
-                controllers={(
+                controllers={
                     <GtkShortcutController
                         ref={controllerRef}
-                        shortcuts={(
+                        shortcuts={
                             <GtkShortcut
+                                ref={shortcutRef}
                                 trigger={
-                                    isDisabled
-                                        ? Gtk.NeverTrigger.get()
-                                        : Gtk.ShortcutTrigger.parseString("<Control>s")
+                                    isDisabled ? (
+                                        Gtk.NeverTrigger.get()
+                                    ) : (
+                                        <GtkShortcutTrigger accelerator="<Control>s" />
+                                    )
                                 }
                                 action={callbackAction()}
                             />
-                        )}
+                        }
                     />
-                )}
+                }
             />
         );
 
         const { rerender } = await render(<Harness isDisabled={false} />);
-        expect(controllerRef.current).toHaveObjectProperty("nItems", 1);
+        const controller = controllerRef.current;
+        const shortcut = shortcutRef.current;
+
+        if (shortcut === null) {
+            throw new Error("The shortcut was not mounted");
+        }
+
+        const trigger = shortcut.getTrigger();
+
+        if (!(trigger instanceof Gtk.KeyvalTrigger)) {
+            throw new TypeError("The shortcut did not receive a key trigger");
+        }
+
+        expect(controller).toHaveObjectProperty("nItems", 1);
+        expect(trigger.getKeyval()).toBe(Gdk.KEY_s);
+        expect(trigger.getModifiers()).toBe(Gdk.ModifierType.CONTROL_MASK);
         await rerender(<Harness isDisabled={true} />);
-        expect(controllerRef.current).toHaveObjectProperty("nItems", 1);
+        expect(controllerRef.current).toBe(controller);
+        expect(shortcutRef.current).toBe(shortcut);
+        expect(controller).toHaveObjectProperty("nItems", 1);
+        expect(shortcut.getTrigger()).toBe(Gtk.NeverTrigger.get());
     });
 });

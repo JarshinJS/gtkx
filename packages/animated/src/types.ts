@@ -1,14 +1,13 @@
-import type * as Gtk from "@gtkx/gi/gtk";
-import type * as elements from "@gtkx/jsx";
+import type { ConstructOnlyPropNames } from "@gtkx/react/internal";
 import type { FluidValue } from "@react-spring/shared";
-import type { ComponentPropsWithRef, ElementType, FunctionComponent, Ref } from "react";
+import type { ComponentPropsWithRef, ElementType, FunctionComponent, JSX } from "react";
 
 /** An array-valued prop whose items may each be a spring or an interpolation, such as mixed text children. */
 type AnimatedItems<T> = [Exclude<Extract<T, Iterable<unknown>>, string>] extends [never]
     ? never
     : Exclude<Extract<T, Iterable<unknown>>, string> extends Iterable<infer Item>
-        ? Iterable<AnimatedProp<Item>>
-        : never;
+      ? readonly AnimatedProp<Item>[]
+      : never;
 
 /** A prop value that an animated component also accepts as a spring or an interpolation. */
 type AnimatedProp<T> = T | FluidValue<Exclude<T, undefined>> | AnimatedItems<Exclude<T, undefined>>;
@@ -24,16 +23,15 @@ type AnimatedStyle<T> = {
 };
 
 /**
- * The props of an animated component: every prop of the wrapped component, each also accepting a
- * {@link FluidValue} such as a `SpringValue` or an `Interpolation`, while `ref` and `key` keep
- * their original types.
+ * The props of an animated component: mutable props also accept a {@link FluidValue}, while
+ * construct-only props, `ref`, and `key` keep their original types.
  */
 type AnimatedProps<Props extends object> = {
-    [P in keyof Props]: P extends "key" | "ref"
+    [P in keyof Props]: P extends "key" | "ref" | ConstructOnlyPropNames<Props>
         ? Props[P]
         : P extends "style"
-            ? AnimatedProp<Props[P]> | AnimatedStyle<NonNullable<Props[P]>>
-            : AnimatedProp<Props[P]>;
+          ? AnimatedProp<Props[P]> | AnimatedStyle<NonNullable<Props[P]>>
+          : AnimatedProp<Props[P]>;
 };
 
 /** A component returned by {@link animated}: the wrapped component with animated props. */
@@ -42,23 +40,13 @@ type AnimatedComponent<T extends Exclude<ElementType, string>> = FunctionCompone
 >;
 
 /**
- * The widget components of the generated `@gtkx/jsx` store, keyed by element name, each wrapped as
- * an {@link AnimatedComponent}. Only components whose `ref` exposes a `Gtk.Widget` subclass are
- * included, so `animated.GtkLabel` is available while non-widget elements such as `GtkAdjustment`
- * are wrapped explicitly through the `animated(...)` call instead.
+ * The generated JSX intrinsic elements, keyed by element name, as components accepting animated props.
+ * Only elements whose `ref` exposes a `Gtk.Widget` subclass are included.
  */
-type AnimatedElements = {
-    readonly [K in keyof typeof elements as (typeof elements)[K] extends Exclude<ElementType, string>
-        ? ComponentPropsWithRef<(typeof elements)[K]> extends { ref?: Ref<infer Instance> | undefined }
-            ? [NonNullable<Instance>] extends [never]
-                    ? never
-                    : NonNullable<Instance> extends Gtk.Widget
-                        ? K
-                        : never
-            : never
-        : never]: (typeof elements)[K] extends Exclude<ElementType, string>
-        ? AnimatedComponent<(typeof elements)[K]>
-        : never;
+type AnimatedElementMap = {
+    readonly [
+        K in keyof JSX.IntrinsicElements as "cssClasses" extends keyof JSX.IntrinsicElements[K] ? K : never
+    ]: JSX.IntrinsicElements[K] extends object ? FunctionComponent<AnimatedProps<JSX.IntrinsicElements[K]>> : never;
 };
 
-export type { AnimatedComponent, AnimatedElements, AnimatedItems, AnimatedProp, AnimatedProps, AnimatedStyle };
+export type { AnimatedComponent, AnimatedElementMap, AnimatedItems, AnimatedProp, AnimatedProps, AnimatedStyle };

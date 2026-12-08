@@ -1,97 +1,72 @@
-import { error, exitCodeForSignal, info, installGracefulShutdown } from "@gtkx/utils";
-import { fork as nodeFork } from "node:child_process";
-import { type FSWatcher, watch as watchFs } from "node:fs";
-import { basename, dirname } from "node:path";
+import { error, exitCodeForSignal, info, installGracefulShutdown, isPathWithin } from "@gtkx/utils";
+import { type FSWatcher, watch as watchFs } from "chokidar";
+import { type ChildProcess, fork as nodeFork } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEV_ENTRY_ENV } from "./entry-env.js";
-
-type SupervisedChild = {
-    killed: boolean;
-    pid?: number | undefined;
-    exitCode: number | null;
-    kill(signal?: number | NodeJS.Signals): boolean;
-    on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
-    once(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
-};
-
-type ForkRunner = (modulePath: string, args: string[], env: NodeJS.ProcessEnv, cwd: string) => SupervisedChild;
+import packageManifest from "../../package.json" with { type: "json" };
+import { WORKER_PRELOAD_ARGS } from "../internal/worker-preload-args.js";
+import { installedDirectory } from "../internal/linked-packages.js";
+import { DEV_RUNNER_READY, type DevRunnerBootstrap } from "./bootstrap.js";
 
 type DevWatch = {
     paths: string[];
-    regenerate: () => Promise<void>;
+    inputs: string[];
+    resolvePaths: () => string[];
+    resolveInputs: () => string[];
+    regenerate: () => Promise<string[]>;
 };
 
 type SupervisorState = {
+    finish: (code: number) => void;
+    fail: (error: Error) => void;
     runnerPath: string;
     entryPath: string;
+    configFile: string;
+    storybookConfig: string | undefined;
+    mcpSocketPath: string | undefined;
+    devtools: boolean | undefined;
     cwd: string;
+    projectCli: string | null;
     args: string[];
     watch: DevWatch | undefined;
-    watchers: FSWatcher[];
-    fork: ForkRunner;
-    child: SupervisedChild | null;
+    watchers: Map<string, FSWatcher>;
+    changedPaths: Set<string>;
+    restartTimer: DebounceTimer;
+    child: ChildProcess | null;
     isShuttingDown: boolean;
     isRestarting: boolean;
+    isRestartPending: boolean;
     capturedChildExit: number | undefined;
 };
 
 type DevSupervisorOptions = {
+    signal?: AbortSignal;
     entryPath: string;
+    configFile: string;
+    storybookConfig?: string | undefined;
+    mcpSocketPath?: string | undefined;
+    devtools?: boolean | undefined;
     cwd: string;
     args?: string[] | undefined;
     watch?: DevWatch | undefined;
-    fork?: ForkRunner | undefined;
 };
 
 type DebounceTimer = { handle: NodeJS.Timeout | null };
 
-const DEV_RUNNER_URL = new URL("../../bin/gtkx-dev-runner.js", import.meta.url);
+const DEV_RUNNER_PATH = "bin/gtkx-dev-runner.js";
+const DEV_RUNNER_URL = new URL(`../../${DEV_RUNNER_PATH}`, import.meta.url);
+const CLI_MANIFEST_PATH = fileURLToPath(new URL("../../package.json", import.meta.url));
 const FORCE_KILL_TIMEOUT_MS = 5000;
 const CONFIG_DEBOUNCE_MS = 150;
 const RESTART_EXIT_CODE = 75;
-const CONDITION_FLAG = /^(?:--conditions|-C)(?:=.*)?$/;
-const SPLIT_CONDITION_FLAG = /^(?:--conditions|-C)$/;
-
-const withoutConditions = (argv: string[]): string[] =>
-    argv.filter(
-        (argument, index) => !CONDITION_FLAG.test(argument) && !SPLIT_CONDITION_FLAG.test(argv[index - 1] ?? ""),
-    );
-
-const getNodeOptions = (env: NodeJS.ProcessEnv): string | undefined => {
-    const options = env.NODE_OPTIONS;
-
-    return options === undefined ? undefined : withoutConditions(options.split(/\s+/)).join(" ");
-};
-
-const defaultForkRunner: ForkRunner = (modulePath, args, env, cwd) => {
-    const nodeOptions = getNodeOptions(env);
-
-    return nodeFork(modulePath, args, {
+const forkRunner = (modulePath: string, args: string[], cwd: string): ChildProcess =>
+    nodeFork(modulePath, args, {
         cwd,
-        env: { ...env, ...(nodeOptions !== undefined && { NODE_OPTIONS: nodeOptions }) },
         stdio: "inherit",
         detached: true,
-        execArgv: withoutConditions(process.execArgv),
+        execArgv: [...process.execArgv, ...WORKER_PRELOAD_ARGS],
     });
-};
-
-const forwardSignal = (child: SupervisedChild, signal: NodeJS.Signals): void => {
-    if (!child.killed) {
-        child.kill(signal);
-    }
-};
-
-const didForceKillChild = (child: SupervisedChild | null): boolean => {
-    if (!child?.pid || child.exitCode !== null || child.killed) {
-        return false;
-    }
-
-    try {
-        return process.kill(child.pid, "SIGKILL");
-    } catch {
-        return false;
-    }
-};
 
 const captureShutdownExit = (state: SupervisorState, code: number | null, signal: NodeJS.Signals | null): void => {
     if (code !== null) {
@@ -121,57 +96,244 @@ const handleChildExit = (state: SupervisorState, code: number | null, signal: No
         return;
     }
 
-    process.exit(code ?? exitCodeForSignal(signal));
+    state.finish(code ?? exitCodeForSignal(signal));
 };
 
 const launch = (state: SupervisorState): void => {
-    const child = state.fork(
-        state.runnerPath,
-        state.args,
-        { ...process.env, [DEV_ENTRY_ENV]: state.entryPath },
-        state.cwd,
-    );
+    const child = forkRunner(state.runnerPath, state.args, state.cwd);
 
     state.child = child;
+    child.once("error", state.fail);
+    const isCurrentRunner = (): boolean => !state.isShuttingDown && state.child === child && !child.killed;
+
+    child.once("message", (message: unknown) => {
+        if (!isCurrentRunner()) {
+            return;
+        }
+
+        if (message !== DEV_RUNNER_READY) {
+            child.kill("SIGTERM");
+            state.fail(new Error("Unexpected dev runner startup message"));
+
+            return;
+        }
+
+        const bootstrap: DevRunnerBootstrap = {
+            entryPath: state.entryPath,
+            configFile: state.configFile,
+            storybookConfig: state.storybookConfig,
+            mcpSocketPath: state.mcpSocketPath,
+            devtools: state.devtools,
+        };
+        child.send(bootstrap, (error) => {
+            if (error !== null && isCurrentRunner()) {
+                state.fail(error);
+            }
+        });
+    });
 
     child.on("exit", (code, signal) => {
         handleChildExit(state, code, signal);
     });
 };
 
-const isRestartBlocked = (state: SupervisorState): boolean => state.isRestarting || state.isShuttingDown;
-
-const relaunchAfterExit = (state: SupervisorState): void => {
+const runPendingRestart = (state: SupervisorState): void => {
     state.isRestarting = false;
 
-    if (state.isShuttingDown) {
+    if (!state.isRestartPending || state.isShuttingDown) {
         return;
     }
 
-    info("Restarting dev runner...");
-    launch(state);
+    state.isRestartPending = false;
+    void restart(state);
 };
 
-const restart = async (state: SupervisorState): Promise<void> => {
-    const watch = state.watch;
-
-    if (watch === undefined || isRestartBlocked(state)) {
-        return;
-    }
-
-    state.isRestarting = true;
-    info("gtkx.config.ts changed; regenerating bindings...");
-
-    try {
-        await watch.regenerate();
-    } catch (error_) {
-        error("Codegen failed; keeping the current dev runner. Fix the error and save again.", error_);
+const relaunchAfterExit = (state: SupervisorState): void => {
+    if (state.isShuttingDown) {
         state.isRestarting = false;
 
         return;
     }
 
-    if (state.isShuttingDown) {
+    info("Restarting dev runner...");
+    launch(state);
+    runPendingRestart(state);
+};
+
+const isSupervisorShuttingDown = (state: SupervisorState): boolean => state.isShuttingDown;
+
+const resolveInputsOrPrevious = (watch: DevWatch): string[] => {
+    try {
+        return watch.resolveInputs();
+    } catch {
+        return watch.inputs;
+    }
+};
+
+const reconcileConfigWatchers = async (
+    state: SupervisorState,
+    paths: string[],
+    ignoreInitial = false,
+): Promise<void> => {
+    const watch = state.watch;
+
+    if (watch === undefined || state.isShuttingDown) {
+        return;
+    }
+
+    const added = paths.filter((path) => !watch.paths.includes(path) && existsSync(path));
+    watch.paths = paths;
+    watch.inputs = resolveInputsOrPrevious(watch);
+    const targets = new Set([...paths, ...watch.inputs].map(configWatchDirectory));
+    const pending: Promise<void>[] = [];
+
+    for (const [path, watcher] of state.watchers) {
+        if (!targets.has(path)) {
+            state.watchers.delete(path);
+            pending.push(watcher.close());
+        }
+    }
+
+    for (const path of targets) {
+        if (state.watchers.has(path)) {
+            continue;
+        }
+
+        const watcher = watchFs(path, { depth: 0, ignoreInitial });
+        state.watchers.set(path, watcher);
+        watcher.on("all", (event, changed) => {
+            if (
+                !state.isShuttingDown &&
+                state.watchers.get(path) === watcher &&
+                [...watch.paths, ...watch.inputs].some(
+                    (target) => target === changed || target.startsWith(changed + sep),
+                )
+            ) {
+                if (event === "unlinkDir" && changed === path) {
+                    state.watchers.delete(path);
+                    void watcher.close();
+                }
+
+                scheduleRestart(state, [changed]);
+            }
+        });
+        watcher.on("error", (cause) => {
+            error(`Configuration watch failed for ${path}`, cause);
+        });
+        if (ignoreInitial) {
+            pending.push(
+                new Promise<void>((resolve) => {
+                    watcher
+                        .once("ready", resolve)
+                        .once("error", () => resolve())
+                        .on("unlinkDir", (removed) => {
+                            if (removed === path) resolve();
+                        });
+                }),
+            );
+        }
+    }
+
+    await Promise.all(pending);
+
+    if (!ignoreInitial && added.length > 0 && !state.isRestartPending && !state.isShuttingDown) {
+        scheduleRestart(state, added);
+    }
+};
+
+const consumeChangedPaths = (state: SupervisorState): string => {
+    const changed = [...state.changedPaths].map((path) =>
+        isPathWithin(state.cwd, path) ? relative(state.cwd, path) : path,
+    );
+    state.changedPaths.clear();
+
+    return changed.length === 0 ? basename(state.configFile) : changed.join(", ");
+};
+
+const manifestVersion = (path: string): string | null => {
+    if (!existsSync(path)) {
+        return null;
+    }
+
+    const manifest = JSON.parse(readFileSync(path, "utf8")) as { version?: string };
+
+    return manifest.version ?? null;
+};
+
+const followProjectCli = (state: SupervisorState): string | null => {
+    const installed = manifestVersion(CLI_MANIFEST_PATH);
+
+    if (installed !== packageManifest.version) {
+        return installed === null ? "was moved or removed" : `was replaced by ${installed}`;
+    }
+
+    const projectCli = installedDirectory(state.cwd, "@gtkx/cli");
+
+    if (projectCli === state.projectCli) {
+        return null;
+    }
+
+    const resolved = projectCli === null ? null : manifestVersion(join(projectCli, "package.json"));
+
+    if (projectCli === null || resolved === null) {
+        return "was moved or removed";
+    }
+
+    if (resolved !== packageManifest.version) {
+        return `was replaced by ${resolved}`;
+    }
+
+    state.projectCli = projectCli;
+    state.runnerPath = join(projectCli, DEV_RUNNER_PATH);
+
+    return null;
+};
+
+const stopForReinstalledCli = (state: SupervisorState, change: string): void => {
+    error(
+        `The @gtkx/cli ${packageManifest.version} this gtkx dev runs from ${change} while it was running, ` +
+            "so it cannot reload the application or regenerate its bindings. Start gtkx dev again.",
+    );
+    void shutdownOnSignal(state, "SIGTERM").then(() => state.finish(1), state.fail);
+};
+
+const restart = async (state: SupervisorState): Promise<void> => {
+    const watch = state.watch;
+
+    if (watch === undefined || state.isShuttingDown) {
+        return;
+    }
+
+    if (state.isRestarting) {
+        state.isRestartPending = true;
+
+        return;
+    }
+
+    const cliChange = followProjectCli(state);
+
+    if (cliChange !== null) {
+        stopForReinstalledCli(state, cliChange);
+
+        return;
+    }
+
+    state.isRestarting = true;
+    info(`${consumeChangedPaths(state)} changed`);
+    await reconcileConfigWatchers(state, watch.resolvePaths());
+
+    try {
+        const paths = await watch.regenerate();
+        await reconcileConfigWatchers(state, paths);
+    } catch (error_) {
+        await reconcileConfigWatchers(state, watch.resolvePaths());
+        error("Codegen failed; keeping the current dev runner. Fix the error and save again.", error_);
+        runPendingRestart(state);
+
+        return;
+    }
+
+    if (isSupervisorShuttingDown(state)) {
         state.isRestarting = false;
 
         return;
@@ -180,8 +342,8 @@ const restart = async (state: SupervisorState): Promise<void> => {
     const current = state.child;
 
     if (current === null) {
-        state.isRestarting = false;
         launch(state);
+        runPendingRestart(state);
 
         return;
     }
@@ -190,127 +352,148 @@ const restart = async (state: SupervisorState): Promise<void> => {
         relaunchAfterExit(state);
     });
 
-    forwardSignal(current, "SIGTERM");
+    current.kill("SIGTERM");
 };
 
-const scheduleRestart = (state: SupervisorState, timer: DebounceTimer): void => {
+const scheduleRestart = (state: SupervisorState, changedPaths: string[] = []): void => {
+    const timer = state.restartTimer;
+
+    for (const path of changedPaths) {
+        state.changedPaths.add(path);
+    }
+
     if (timer.handle !== null) {
         clearTimeout(timer.handle);
     }
 
-    timer.handle = setTimeout(() => void restart(state), CONFIG_DEBOUNCE_MS);
+    timer.handle = setTimeout(() => {
+        timer.handle = null;
+        void restart(state);
+    }, CONFIG_DEBOUNCE_MS);
 };
 
-const isWatchedChange = (state: SupervisorState, names: Set<string>, filename: string | Buffer | null): boolean => {
-    if (filename === null || state.isShuttingDown) {
+const isDirectory = (path: string): boolean => {
+    try {
+        return statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+    } catch {
         return false;
     }
-
-    return names.has(basename(filename.toString()));
 };
 
-const groupWatchNamesByDirectory = (paths: string[]): Map<string, Set<string>> => {
-    const namesByDirectory: Map<string, Set<string>> = new Map();
+const configWatchDirectory = (path: string): string => {
+    let directory = dirname(path);
 
-    for (const path of paths) {
-        const directory = dirname(path);
-        const names = namesByDirectory.get(directory) ?? new Set<string>();
-        names.add(basename(path));
-        namesByDirectory.set(directory, names);
-    }
+    while (!isDirectory(directory)) {
+        const parent = dirname(directory);
 
-    return namesByDirectory;
-};
-
-const watchConfigDirectory = (
-    state: SupervisorState,
-    directory: string,
-    names: Set<string>,
-    timer: DebounceTimer,
-): void => {
-    const watcher = watchFs(directory, (_event, filename) => {
-        if (isWatchedChange(state, names, filename)) {
-            scheduleRestart(state, timer);
-        }
-    });
-
-    watcher.on("error", (): void => undefined);
-    state.watchers.push(watcher);
-};
-
-const installConfigWatchers = (state: SupervisorState): void => {
-    const watch = state.watch;
-
-    if (watch === undefined || watch.paths.length === 0) {
-        return;
-    }
-
-    const timer: DebounceTimer = { handle: null };
-
-    for (const [directory, names] of groupWatchNamesByDirectory(watch.paths)) {
-        watchConfigDirectory(state, directory, names, timer);
-    }
-};
-
-const closeWatchers = (state: SupervisorState): void => {
-    for (const watcher of state.watchers) {
-        watcher.close();
-    }
-};
-
-const shutdownOnSignal = (state: SupervisorState, signal: NodeJS.Signals): Promise<void> =>
-    new Promise<void>((resolve) => {
-        state.isShuttingDown = true;
-        closeWatchers(state);
-
-        if (!state.child) {
-            resolve();
-
-            return;
+        if (parent === directory) {
+            break;
         }
 
-        state.child.once("exit", () => {
-            resolve();
+        directory = parent;
+    }
+
+    return directory;
+};
+
+const closeWatchers = async (state: SupervisorState): Promise<void> => {
+    const watchers = [...state.watchers.values()];
+    state.watchers.clear();
+    await Promise.all(watchers.map((watcher) => watcher.close()));
+};
+
+const shutdownOnSignal = async (state: SupervisorState, signal: NodeJS.Signals): Promise<void> => {
+    state.isShuttingDown = true;
+    const closed = closeWatchers(state);
+
+    if (state.restartTimer.handle !== null) {
+        clearTimeout(state.restartTimer.handle);
+        state.restartTimer.handle = null;
+    }
+
+    const child = state.child;
+
+    if (child !== null) {
+        await new Promise<void>((resolve) => {
+            child.once("exit", resolve);
+            child.kill(signal);
         });
+    }
 
-        forwardSignal(state.child, signal);
-    });
+    await closed;
+};
 
-const installShutdown = (state: SupervisorState): void => {
-    installGracefulShutdown({
-        onSignal: (signal) => shutdownOnSignal(state, signal),
-        onForce: () => didForceKillChild(state.child),
+const installShutdown = (state: SupervisorState): (() => void) => {
+    return installGracefulShutdown({
+        onSignal: (signal) => {
+            info("Received shutdown signal - stopping dev runner...");
+
+            return shutdownOnSignal(state, signal);
+        },
+        onForce: () => state.child?.kill("SIGKILL"),
         forceKillAfterMs: FORCE_KILL_TIMEOUT_MS,
         exitCode: (signal, graceful) => state.capturedChildExit ?? (graceful ? 0 : exitCodeForSignal(signal)),
     });
 };
 
-const runDevSupervisor = async (options: DevSupervisorOptions): Promise<never> => {
-    const { entryPath, cwd, args = [], watch, fork = defaultForkRunner } = options;
+const runDevSupervisor = async (options: DevSupervisorOptions): Promise<number> => {
+    const completion = Promise.withResolvers<number>();
+    const { entryPath, configFile, storybookConfig, mcpSocketPath, devtools, cwd, args = [], watch } = options;
 
     const state: SupervisorState = {
+        finish: completion.resolve,
+        fail: completion.reject,
         runnerPath: fileURLToPath(DEV_RUNNER_URL),
         entryPath,
+        configFile,
+        storybookConfig,
+        mcpSocketPath,
+        devtools,
         cwd,
+        projectCli: installedDirectory(cwd, "@gtkx/cli"),
         args,
         watch,
-        watchers: [],
-        fork,
+        watchers: new Map(),
+        changedPaths: new Set(),
+        restartTimer: { handle: null },
         child: null,
         isShuttingDown: false,
-        isRestarting: false,
+        isRestarting: true,
+        isRestartPending: false,
         capturedChildExit: undefined,
     };
 
-    installConfigWatchers(state);
-    installShutdown(state);
-    launch(state);
-
-    return new Promise<never>((): void => undefined);
+    const stop = (): void => {
+        const timer = setTimeout(() => state.child?.kill("SIGKILL"), FORCE_KILL_TIMEOUT_MS);
+        void shutdownOnSignal(state, "SIGTERM").then(
+            () => {
+                clearTimeout(timer);
+                completion.resolve(state.capturedChildExit ?? 0);
+            },
+            (error: unknown) => {
+                clearTimeout(timer);
+                completion.reject(error);
+            },
+        );
+    };
+    options.signal?.throwIfAborted();
+    const disposeShutdown = options.signal === undefined ? installShutdown(state) : undefined;
+    options.signal?.addEventListener("abort", stop, { once: true });
+    try {
+        await Promise.race([reconcileConfigWatchers(state, watch?.paths ?? [], true), completion.promise]);
+        if (!state.isShuttingDown) {
+            launch(state);
+            runPendingRestart(state);
+        }
+        const code = await completion.promise;
+        if (options.signal === undefined) process.exitCode = code;
+        return code;
+    } finally {
+        options.signal?.removeEventListener("abort", stop);
+        disposeShutdown?.();
+        await closeWatchers(state);
+        if (state.restartTimer.handle !== null) clearTimeout(state.restartTimer.handle);
+    }
 };
 
-export {
-    RESTART_EXIT_CODE,
-    runDevSupervisor,
-    type DevWatch,
-};
+export { RESTART_EXIT_CODE, runDevSupervisor, type DevWatch };

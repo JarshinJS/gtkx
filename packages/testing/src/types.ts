@@ -1,6 +1,6 @@
 import type * as Gtk from "@gtkx/gi/gtk";
-import type { RootElement } from "@gtkx/react";
-import type { ComponentType, ErrorInfo, ReactNode } from "react";
+import type { CaughtErrorInfo, RootElement } from "@gtkx/react";
+import type { ComponentType, ErrorInfo, PropsWithChildren } from "react";
 import type { PrettyWidgetOptions } from "./pretty-widget.js";
 import type { Container } from "./traversal.js";
 
@@ -15,9 +15,9 @@ type Matcher = string | number | RegExp | MatcherFunction;
 type NormalizerFn = (text: string) => string;
 /**
  * A widget class usable as a query's `as` constraint, such as `Gtk.Button`. Abstract classes and
- * generated GInterface pseudo-classes are accepted.
+ * generated GInterface pseudo-classes that extend `Gtk.Accessible` are accepted.
  */
-type WidgetType<T extends Gtk.Widget = Gtk.Widget> = abstract new (...args: never[]) => T;
+type WidgetType<T extends Gtk.Accessible = Gtk.Accessible> = abstract new (...args: never[]) => T;
 
 /** Options controlling the default text normalizer. */
 type NormalizerOptions = {
@@ -40,7 +40,7 @@ type WaitForOptions = {
 };
 
 /** Options controlling text matching and, for asynchronous queries, polling behavior. */
-type MatcherOptions<T extends Gtk.Widget = Gtk.Widget> = {
+type MatcherOptions<T extends Gtk.Accessible = Gtk.Accessible> = {
     /** When true (the default), require an exact match; when false, match case-insensitively as a substring. */
     exact?: boolean | undefined;
     /** Custom normalizer replacing the default; cannot be combined with `trim` or `collapseWhitespace`. */
@@ -74,7 +74,7 @@ type ByRoleValue = {
 };
 
 /** Options for role queries: an accessible name matcher plus accessible state and value constraints. */
-type ByRoleOptions<T extends Gtk.Widget = Gtk.Widget> = MatcherOptions<T> & {
+type ByRoleOptions<T extends Gtk.Accessible = Gtk.Accessible> = MatcherOptions<T> & {
     /** Matcher for the widget's accessible name. */
     name?: Matcher | undefined;
     /** Required checked state; a mixed check button reads as neither, so it matches neither value. */
@@ -98,9 +98,7 @@ type ByRoleOptions<T extends Gtk.Widget = Gtk.Widget> = MatcherOptions<T> & {
 };
 
 /** A React component that wraps rendered content, receiving it as its children. */
-type WrapperComponent = ComponentType<{
-    children: ReactNode;
-}>;
+type WrapperComponent = ComponentType<Required<PropsWithChildren>>;
 
 /** A custom query, taking the scope to search as its first argument and its matcher arguments after it. */
 type Query = (container: Container, ...args: never[]) => unknown;
@@ -116,7 +114,7 @@ type BoundQuery<Q extends Query> = Q extends (container: Container, ...args: inf
 type BoundCustomQueries<Q extends QueryMap> = { [K in keyof Q]: BoundQuery<Q[K]> };
 
 /** What each variant of a query family yields for the widget type it matched. */
-type QueryFamilyReturns<T extends Gtk.Widget> = {
+type QueryFamilyReturns<T extends Gtk.Accessible> = {
     /** The single match, or null when nothing matched; throws when more than one matched. */
     queryBy: T | null;
     /** Every match, empty when nothing matched. */
@@ -135,21 +133,27 @@ type QueryFamilyReturns<T extends Gtk.Widget> = {
 type QueryKind = "role" | "text" | "name" | "value";
 
 /** The arguments a query of the given kind takes after the family's leading ones. */
-type QueryArgs<Kind extends QueryKind, T extends Gtk.Widget> = Kind extends "role"
+type QueryArgs<Kind extends QueryKind, T extends Gtk.Accessible> = Kind extends "role"
     ? [role: Gtk.AccessibleRole, options?: ByRoleOptions<T>]
     : Kind extends "name"
-        ? [name: Matcher, options?: MatcherOptions<T>]
-        : Kind extends "value"
-            ? [value: Matcher, options?: MatcherOptions<T>]
-            : [text: Matcher, options?: MatcherOptions<T>];
+      ? [name: Matcher, options?: MatcherOptions<T>]
+      : Kind extends "value"
+        ? [value: Matcher, options?: MatcherOptions<T>]
+        : [text: Matcher, options?: MatcherOptions<T>];
+
+/**
+ * The arguments a variant takes after the family's own. As in Testing Library, `findBy` and `findAllBy` take
+ * their wait options third; options given with the matcher options also apply, and the third argument wins.
+ */
+type VariantArgs<Variant> = Variant extends "findBy" | "findAllBy" ? [waitForOptions?: WaitForOptions] : [];
 
 /**
  * One family's query variants, each named for its variant followed by `Suffix` and taking `Head`
  * ahead of the family's own arguments.
  */
 type QueryFamily<Suffix extends string, Kind extends QueryKind, Head extends unknown[]> = {
-    [K in keyof QueryFamilyReturns<Gtk.Widget> as `${K & string}${Suffix}`]: <T extends Gtk.Widget = Gtk.Widget>(
-        ...args: [...Head, ...QueryArgs<Kind, T>]
+    [K in keyof QueryFamilyReturns<Gtk.Widget> as `${K & string}${Suffix}`]: <T extends Gtk.Accessible = Gtk.Widget>(
+        ...args: [...Head, ...QueryArgs<Kind, T>, ...VariantArgs<K>]
     ) => QueryFamilyReturns<T>[K];
 };
 
@@ -170,22 +174,29 @@ type QueryFamilies<Head extends unknown[]> = QueryFamily<"Role", "role", Head> &
  */
 type RenderOptions<Q extends QueryMap = Record<never, never>> = {
     /**
-     * Widget or root element to mount into; an undecorated harness window is created when omitted.
+     * Widget or root element to mount into; when omitted, the tree renders into a vertical box in an
+     * undecorated harness window.
      * A widget container that sits outside every toplevel, such as a bare `Gtk.Box`, keeps the tree
      * out of reach of a pointer and a keyboard, so every `userEvent` helper aimed at it rejects
      * after `actionabilityTimeout`; `fireEvent` drives such a tree instead.
      */
-    container?: Gtk.Widget | RootElement | undefined;
+    container?: Gtk.Accessible | RootElement | undefined;
     /** Root of the subtree that bound queries search. */
     baseElement?: Container | undefined;
     /** Component wrapped around the rendered element, such as a context provider. */
     wrapper?: WrapperComponent | undefined;
     /** Render inside React StrictMode. */
     isReactStrictMode?: boolean | undefined;
-    /** Enable widget animations during the test. */
+    /**
+     * Enable widget animations during the test. Animations are disabled when it is omitted, and each `render`
+     * applies its own value to the whole process.
+     */
     areAnimationsEnabled?: boolean | undefined;
-    /** Called for errors caught by React error boundaries. */
-    onCaughtError?: ((error: unknown, errorInfo: ErrorInfo) => void) | undefined;
+    /**
+     * Called for errors caught by React error boundaries, which never fail the test. They are logged when
+     * this is omitted.
+     */
+    onCaughtError?: ((error: unknown, errorInfo: CaughtErrorInfo) => void) | undefined;
     /** Called for errors React recovered from automatically. */
     onRecoverableError?: ((error: unknown, errorInfo: ErrorInfo) => void) | undefined;
     /** Custom queries to bind to the rendered result. */
@@ -237,12 +248,12 @@ type RenderHookOptions<Props> = {
     wrapper?: WrapperComponent;
 } & (undefined extends Props
     ? {
-            /** Props the hook is invoked with until `rerender` is given new ones. */
-            initialProps?: Props;
-        }
+          /** Props the hook is invoked with until `rerender` is given new ones. */
+          initialProps?: Props;
+      }
     : {
-            initialProps: Props;
-        });
+          initialProps: Props;
+      });
 
 /**
  * The result of {@link renderHook}: the latest hook return value plus functions to rerender with new
@@ -255,7 +266,7 @@ type RenderHookResult<Result, Props> = {
         current: Result;
     };
     /** Re-invokes the hook, keeping the previous props when none are given. */
-    rerender: (newProps?: Props) => Promise<void>;
+    rerender: (...args: [] | [newProps: Props]) => Promise<void>;
     /** Unmounts the component that calls the hook. */
     unmount: () => Promise<void>;
 };

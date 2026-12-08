@@ -18,7 +18,10 @@ type StackTransitionData = {
     closing: boolean;
 };
 
-/** Events the stack navigator emits on top of React Navigation's core events. */
+/**
+ * Events the stack navigator emits on top of React Navigation's core events. Each stack screen emits them from its
+ * native page's signals, and screen `listeners` receive them whether animation is enabled or disabled.
+ */
 type StackNavigationEventMap = {
     /** A page starts showing or hiding. */
     transitionStart: {
@@ -68,7 +71,8 @@ type StackNavigationProp<
     StackNavigationState<ParamList>,
     StackNavigationOptions,
     StackNavigationEventMap
-> & StackActionHelpers<ParamList>;
+> &
+    StackActionHelpers<ParamList>;
 
 /** Props a stack screen component receives. */
 type StackScreenProps<
@@ -112,8 +116,8 @@ type StackNavigatorProps = DefaultNavigatorOptions<
     StackNavigationEventMap,
     StackNavigationProp<ParamListBase>
 > &
-StackRouterOptions &
-StackNavigationConfig;
+    StackRouterOptions &
+    StackNavigationConfig;
 
 export type {
     StackDescriptor,

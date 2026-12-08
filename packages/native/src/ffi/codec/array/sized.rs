@@ -2,7 +2,7 @@ use anyhow::bail;
 
 use super::super::prelude::*;
 use super::ArrayCodec;
-use super::container::{ArrayContainer, BufferViewSupport};
+use super::container::{ArrayContainer, ArrayRead, BufferViewSupport};
 use crate::ffi::codec::Codec;
 
 #[derive(Debug, Clone)]
@@ -14,6 +14,14 @@ impl SizedArrayCodec {
     pub(super) fn new(size_param_index: u32) -> Self {
         Self { size_param_index }
     }
+
+    pub(super) fn extent(
+        &self,
+        ffi_args: &[ffi::Stash],
+        arg_codecs: &[Codec],
+    ) -> anyhow::Result<usize> {
+        ArrayCodec::size_from_args(ffi_args, arg_codecs, self.size_param_index as usize)
+    }
 }
 
 impl ArrayContainer for SizedArrayCodec {
@@ -22,7 +30,7 @@ impl ArrayContainer for SizedArrayCodec {
         _codec: &ArrayCodec,
         _env: &'e Env,
         _stash: &ffi::Stash,
-        _transfer: Ownership,
+        _read: ArrayRead,
     ) -> anyhow::Result<Unknown<'e>> {
         bail!(
             "A sized array cannot be decoded without its length parameter (index {})",
@@ -37,11 +45,10 @@ impl ArrayContainer for SizedArrayCodec {
         stash: &ffi::Stash,
         ffi_args: &[ffi::Stash],
         arg_codecs: &[Codec],
-        transfer: Ownership,
+        read: ArrayRead,
     ) -> anyhow::Result<Unknown<'e>> {
-        let length =
-            ArrayCodec::size_from_args(ffi_args, arg_codecs, self.size_param_index as usize)?;
-        codec.decode_length_bounded(env, self.name(), stash, length, transfer)
+        let length = self.extent(ffi_args, arg_codecs)?;
+        codec.decode_length_bounded(env, self.name(), stash, length, read)
     }
 
     fn buffer_view_support(&self) -> BufferViewSupport {
@@ -54,15 +61,10 @@ impl ArrayContainer for SizedArrayCodec {
 }
 
 impl ArrayCodec {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn validated_size(size: f64, param_index: usize) -> anyhow::Result<usize> {
-        const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
-
-        if !(0.0..=MAX_EXACT_INTEGER).contains(&size) {
-            bail!("Array size parameter at index {param_index} has invalid value: {size}");
-        }
-
-        Ok(size as usize)
+    fn validated_size(size: i128, param_index: usize) -> anyhow::Result<usize> {
+        usize::try_from(size).map_err(|_| {
+            anyhow::anyhow!("Array size parameter at index {param_index} has invalid value: {size}")
+        })
     }
 
     pub(super) fn size_from_args(
@@ -70,41 +72,46 @@ impl ArrayCodec {
         arg_codecs: &[Codec],
         size_param_index: usize,
     ) -> anyhow::Result<usize> {
-        if size_param_index >= ffi_args.len() {
+        let Some(ffi_arg) = ffi_args.get(size_param_index) else {
             bail!(
                 "Size parameter index {} is out of bounds (args count: {})",
                 size_param_index,
                 ffi_args.len()
             );
-        }
+        };
+        let arg_codec = arg_codecs.get(size_param_index).ok_or_else(|| {
+            anyhow::anyhow!("Size parameter index {size_param_index} has no argument codec")
+        })?;
 
-        let ffi_arg = &ffi_args[size_param_index];
-        let arg_codec = &arg_codecs[size_param_index];
-
-        if let Codec::Ref(ref_codec) = arg_codec
-            && let Codec::Integer(integer_codec) = ref_codec.inner_codec()
-        {
-            match ffi_arg {
-                ffi::Stash::Storage(storage) => {
-                    let size = unsafe { integer_codec.read_ptr(storage.ptr() as *const u8) };
+        if let Codec::Ref(ref_codec) = arg_codec {
+            let ptr = match ffi_arg {
+                ffi::Stash::Storage(storage) => storage.ptr(),
+                ffi::Stash::Ptr(ptr) => *ptr,
+                _ => std::ptr::null_mut(),
+            };
+            if !ptr.is_null() {
+                let size = match ref_codec.inner_codec() {
+                    Codec::Integer(kind) => Some(
+                        kind.to_stash(unsafe { kind.read_ptr(ptr.cast::<u8>()) })
+                            .to_integer()?,
+                    ),
+                    Codec::BigInt(kind) => {
+                        Some(unsafe { kind.read_stash(ptr.cast::<u8>()) }.to_integer()?)
+                    }
+                    _ => None,
+                };
+                if let Some(size) = size {
                     return Self::validated_size(size, size_param_index);
                 }
-                ffi::Stash::Ptr(ptr) if !ptr.is_null() => {
-                    let size = unsafe { integer_codec.read_ptr(*ptr as *const u8) };
-                    return Self::validated_size(size, size_param_index);
-                }
-                _ => {}
             }
         }
 
-        if let Codec::Integer(_) = arg_codec
-            && let Ok(size) = ffi_arg.to_number()
-        {
-            return Self::validated_size(size, size_param_index);
+        if matches!(arg_codec, Codec::Integer(_) | Codec::BigInt(_)) {
+            return Self::validated_size(ffi_arg.to_integer()?, size_param_index);
         }
 
         bail!(
-            "Could not extract size from parameter at index {size_param_index}: expected Ref<Integer> or Integer, got type {arg_codec:?} with ffi value {ffi_arg:?}"
+            "Could not extract size from parameter at index {size_param_index}: expected Ref<Integer> or Integer, got type {arg_codec} with ffi value {ffi_arg}"
         );
     }
 
@@ -113,8 +120,9 @@ impl ArrayCodec {
         env: &'e Env,
         ptr: *mut c_void,
         length: usize,
+        read: ArrayRead,
     ) -> anyhow::Result<Unknown<'e>> {
-        self.decode_bytes_or_items(env, ptr.cast::<u8>(), length, "sized array")
+        self.decode_bytes_or_items(env, ptr.cast::<u8>(), length, "sized array", read)
     }
 
     fn decode_sized_from_stash<'e>(
@@ -122,14 +130,15 @@ impl ArrayCodec {
         env: &'e Env,
         stash: &ffi::Stash,
         length: usize,
+        read: ArrayRead,
     ) -> Option<anyhow::Result<Unknown<'e>>> {
         let ffi::Stash::Ptr(ptr) = stash else {
             return None;
         };
         if ptr.is_null() {
-            return Some(self.decode_empty_sequence(env));
+            return Some(value::js_null(env).map_err(Into::into));
         }
-        Some(self.decode_sized_array(env, *ptr, length))
+        Some(self.decode_sized_array(env, *ptr, length, read))
     }
 
     pub(super) fn decode_length_bounded<'e>(
@@ -138,11 +147,11 @@ impl ArrayCodec {
         name: &str,
         stash: &ffi::Stash,
         length: usize,
-        transfer: Ownership,
+        read: ArrayRead,
     ) -> anyhow::Result<Unknown<'e>> {
-        match self.decode_sized_from_stash(env, stash, length) {
+        match self.decode_sized_from_stash(env, stash, length, read) {
             Some(result) => result,
-            None => self.decode_null_terminated(env, name, stash, transfer),
+            None => self.decode_null_terminated(env, name, stash, read),
         }
     }
 }

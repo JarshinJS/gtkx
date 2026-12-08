@@ -7,17 +7,47 @@ import { addContent, canAcceptText, removeContent, textRestrictionError } from "
 const asPlaceable = (node: AnyNode | null): PlaceableNode | null =>
     node !== null && (node.kind === ELEMENT_KIND || node.kind === LAZY_KIND) ? node : null;
 
-const attachPropToElement = (parent: ElementNode, node: PropNode, before: AnyNode | null): void => {
+const insertPlaceable = (list: PlaceableNode[], node: PlaceableNode, before: AnyNode | null): void => {
+    remove(list, node);
+
+    list.splice(
+        indexBeforeOrEnd(list, asPlaceable(before), (item, target) => item === target),
+        0,
+        node,
+    );
+};
+
+const placedSuccessor = (owner: ElementNode, from: number): PlaceableNode | null => {
+    const entries = owner.placements.get(DEFAULT_SLOT) ?? [];
+
+    return owner.children.slice(from).find((sibling) => entries.some((entry) => entry.node === sibling)) ?? null;
+};
+
+const propOwner = (parent: ElementNode | LazyNode | null): ElementNode | null =>
+    parent?.kind === LAZY_KIND ? parent.propertyHost : parent;
+
+const attachPropToElement = (parent: ElementNode | LazyNode, node: PropNode, before: AnyNode | null): void => {
     node.parent = parent;
+    const owner = propOwner(parent);
+
+    if (owner === null) {
+        return;
+    }
 
     for (const child of node.children) {
-        placeChild(parent, node.slot, child, asPlaceable(before));
+        placeChild(owner, node.slot, child, asPlaceable(before));
     }
 };
 
-const detachPropFromElement = (parent: ElementNode, node: PropNode): void => {
+const detachPropFromElement = (parent: ElementNode | LazyNode, node: PropNode): void => {
+    const owner = propOwner(parent);
+
+    if (owner === null) {
+        return;
+    }
+
     for (const child of node.children) {
-        unplaceChild(parent, node.slot, child);
+        unplaceChild(owner, node.slot, child);
     }
 };
 
@@ -55,17 +85,8 @@ const attachToElement = (parent: ElementNode, child: AnyNode, before: AnyNode | 
         child.parent = parent;
     }
 
-    placeChild(parent, DEFAULT_SLOT, child, asPlaceable(before));
-};
-
-const insertPlaceable = (list: PlaceableNode[], node: PlaceableNode, before: AnyNode | null): void => {
-    const beforeNode = asPlaceable(before);
-
-    list.splice(
-        indexBeforeOrEnd(list, beforeNode, (item, target) => item === target),
-        0,
-        node,
-    );
+    insertPlaceable(parent.children, child, before);
+    placeChild(parent, DEFAULT_SLOT, child, placedSuccessor(parent, parent.children.indexOf(child) + 1));
 };
 
 const insertChild = (parent: PropNode | LazyNode, child: AnyNode, before: AnyNode | null): PlaceableNode | null => {
@@ -87,7 +108,7 @@ const attachToProp = (parent: PropNode, child: AnyNode, before: AnyNode | null):
         return;
     }
 
-    const owner = parent.parent;
+    const owner = propOwner(parent.parent);
 
     if (owner === null) {
         return;
@@ -97,8 +118,10 @@ const attachToProp = (parent: PropNode, child: AnyNode, before: AnyNode | null):
 };
 
 const placeLazy = (owner: ElementNode, node: LazyNode, hasObject: boolean): void => {
-    if (hasObject) {
-        placeChild(owner, DEFAULT_SLOT, node, null);
+    const index = owner.children.indexOf(node);
+
+    if (hasObject && index !== -1) {
+        placeChild(owner, DEFAULT_SLOT, node, placedSuccessor(owner, index + 1));
     }
 };
 
@@ -121,6 +144,13 @@ const syncLazy = (node: LazyNode): void => {
 };
 
 const attachToLazy = (parent: LazyNode, child: AnyNode, before: AnyNode | null): void => {
+    if (child.kind === PROP_KIND) {
+        parent.propChildren.add(child);
+        attachPropToElement(parent, child, before);
+
+        return;
+    }
+
     if (insertChild(parent, child, before) === null) {
         return;
     }
@@ -148,6 +178,7 @@ const unplaceChildNode = (parent: ElementNode, child: AnyNode): void => {
     const placeable = asPlaceable(child);
 
     if (placeable !== null) {
+        remove(parent.children, placeable);
         unplaceChild(parent, DEFAULT_SLOT, placeable);
     }
 };
@@ -170,7 +201,7 @@ const detachFromProp = (parent: PropNode, child: AnyNode): void => {
     }
 
     remove(parent.children, placeable);
-    const owner = parent.parent;
+    const owner = propOwner(parent.parent);
 
     if (owner === null) {
         return;
@@ -180,6 +211,13 @@ const detachFromProp = (parent: PropNode, child: AnyNode): void => {
 };
 
 const detachFromLazy = (parent: LazyNode, child: AnyNode): void => {
+    if (child.kind === PROP_KIND) {
+        parent.propChildren.delete(child);
+        detachPropFromElement(parent, child);
+
+        return;
+    }
+
     const placeable = asPlaceable(child);
 
     if (placeable !== null) {

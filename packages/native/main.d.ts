@@ -1,26 +1,76 @@
-export * from "./index.js";
+export {
+    addWrapperHandler,
+    alloc,
+    bindFunction,
+    call,
+    compileDescriptor,
+    createFunction,
+    deferFinalization,
+    emitSignal,
+    getFundamentalIdentity,
+    getObjectProperty,
+    getType,
+    getTypeClass,
+    getWrapper,
+    init,
+    newObject,
+    openLibrary,
+    quit,
+    readCountedArray,
+    readField,
+    registerClass,
+    releaseHandle,
+    reportExternalMemory,
+    resolveSymbol,
+    retainWrapper,
+    setObjectProperty,
+    setValuePointer,
+    setWrapper,
+    setWrapperBorrow,
+    writeField,
+} from "./index.js";
+export type {
+    ArrayKind,
+    CallbackFailure,
+    CallbackOptions,
+    CallbackScope,
+    CallLayout,
+    CallOutput,
+    CallResult,
+    CompiledDescriptor,
+    CountedArray,
+    DecodedCallback,
+    Descriptor,
+    DestroyNotifyKind,
+    ElementOwnership,
+    ExternalObject,
+    FundamentalIdentity,
+    FunctionOptions,
+    FunctionSignature,
+    Handle,
+    LibraryHandle,
+    Ownership,
+    RecordConverterOptions,
+    Ref,
+    RegisterClassInterface,
+    RegisterClassOptions,
+    RegisterClassVfunc,
+    TypeClassOptions,
+} from "./index.js";
 
 declare module "./index.js" {
     /**
      * An opaque handle to a native memory region: a GObject, a boxed value, or a raw allocation.
-     * Produced by `alloc` and consumed by the memory and wrapper functions (`read`, `write`,
-     * `copy`, `getType`, `getWrapper`, `setWrapper`). Its bytes are not accessible from JavaScript.
+     * Produced by `alloc` and consumed by the memory and wrapper functions (`readField`, `writeField`,
+     * `getType`, `getWrapper`, `setWrapper`). Its bytes are not accessible from JavaScript.
      */
     export type Handle = { _opaque: "Handle" };
-    /**
-     * An opaque, precompiled binding of a native function, produced by `bind` and passed to `call`.
-     * It captures the resolved symbol and the marshalling of its arguments and return value.
-     */
-    export type CallDescriptor = { _opaque: "CallDescriptor" };
-    /**
-     * An opaque, precompiled binding of a struct field, produced by `bindField` and passed to
-     * `readField` and `writeField`. It captures the marshalling of the field's bytes; the byte
-     * offset the field sits at within its owner's memory is given on every access.
-     */
-    export type FieldDescriptor = { _opaque: "FieldDescriptor" };
-    /**
-     * A mutable box for an out or inout ('ref' descriptor) parameter. Pass an object with a `value`
-     * property; after `call` returns, its `value` holds the decoded native result.
-     */
+    /** A validated native value codec reusable across fields, pointer values, and function signatures. */
+    export type CompiledDescriptor = { _opaque: "CompiledDescriptor" };
+    /** A compiled ABI signature and marshalling plan shared by calls and callback trampolines. */
+    export type FunctionSignature = { _opaque: "FunctionSignature" };
+    /** A reference to a shared library that remains loaded for the life of the process. */
+    export type LibraryHandle = { _opaque: "LibraryHandle" };
     export type Ref = { value: unknown };
+    export type CallbackFailure = { nativeError: ExternalObject<Handle>; thrown: unknown };
 }

@@ -1,77 +1,117 @@
 <script setup lang="ts">
 import Button from "../components/Button.vue";
+import CodeBlock from "../components/CodeBlock.vue";
 import Icon from "../components/Icon.vue";
-import { LICENSE, REPO_URL } from "./content";
+import { CREATE_COMMAND, docsLink, REPO_URL } from "./content";
+
+const community = [
+    { name: "Contribute", href: "/contributing/", body: "Improve the framework, docs, or examples." },
+    { name: "Sponsor", href: "https://opencollective.com/gtkx", body: "Fund GTKX on Open Collective." },
+    { name: "Discussions", href: `${REPO_URL}/discussions`, body: "Ask questions and share what you build." },
+    { name: "Blog", href: "/blog/", body: "Release notes and announcements." },
+];
 </script>
 
 <template>
-  <section id="open-source" class="oss">
-    <div class="oss__inner">
-      <div class="oss__text">
-        <h2 class="oss__title">Built in the open</h2>
-        <p class="oss__body">
-          GTKX is {{ LICENSE }}-licensed and developed in public. We're open to contributions, and we welcome feedback and questions on GitHub.
-        </p>
-      </div>
-      <div class="oss__cta">
-        <Button variant="secondary" :href="REPO_URL">
-          <template #icon-left><Icon name="github" /></template>
-          Contribute on GitHub
-        </Button>
-        <Button variant="ghost" :href="`${REPO_URL}/tree/main/examples`">
-          Browse examples
-          <template #icon-right><Icon name="external" :size="15" /></template>
-        </Button>
-      </div>
-    </div>
-  </section>
+    <section id="start" class="section section--alt closing">
+        <div class="section__inner">
+            <div class="closing__head">
+                <div class="closing__text">
+                    <h2 class="section-title">Open your first window</h2>
+                    <p class="section-sub">Create a project, run it, and edit it while it stays open.</p>
+                </div>
+                <div class="closing__side">
+                    <CodeBlock variant="terminal" :frame="false" :code="CREATE_COMMAND" />
+                    <div class="closing__cta">
+                        <Button size="lg" :href="docsLink('guide/getting-started')">
+                            Get started
+                            <template #icon-right><Icon name="arrow" :size="17" /></template>
+                        </Button>
+                        <Button size="lg" variant="secondary" :href="docsLink('tutorial/')">Follow the tutorial</Button>
+                    </div>
+                </div>
+            </div>
+            <ul class="closing__community">
+                <li v-for="c in community" :key="c.name">
+                    <a :href="c.href">
+                        <b>{{ c.name }}</b>
+                        <span>{{ c.body }}</span>
+                    </a>
+                </li>
+            </ul>
+        </div>
+    </section>
 </template>
 
 <style scoped>
-.oss {
-  max-width: var(--container-lg);
-  margin: 0 auto;
-  padding: clamp(2.5rem, 5vw, 4rem) clamp(1rem, 4vw, 2.5rem);
+.section.closing {
+  border-bottom: 0;
 }
-.oss__inner {
+.closing__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 1.75rem clamp(2rem, 5vw, 4rem);
+  align-items: end;
+}
+.closing__text,
+.closing__side {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  gap: 0.9rem;
+  min-width: 0;
+}
+.closing__cta {
+  display: flex;
   flex-wrap: wrap;
-  gap: 1.6rem;
-  padding: clamp(1.8rem, 3vw, 2.6rem);
-  background: var(--bg-soft);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
+  gap: 0.75rem;
 }
-.oss__text .overline {
-  color: var(--text-brand);
-  margin-bottom: 0.6rem;
+.closing__cta > .btn {
+  flex: 1 1 auto;
 }
-.oss__title {
+.closing__community {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0 1.75rem;
+  margin: clamp(2.25rem, 5vw, 3.5rem) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.closing__community a {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  height: 100%;
+  padding: 0.9rem 0 1.1rem;
+  border-top: 1px solid var(--border-strong);
+}
+.closing__community b {
   font-family: var(--font-display);
-  font-weight: 800;
-  font-size: clamp(1.5rem, 3vw, 2.1rem);
-  letter-spacing: -0.025em;
-  margin: 0 0 0.6rem;
+  font-weight: var(--fw-bold);
   color: var(--text-1);
+  transition: var(--transition-colors);
 }
-.oss__body {
-  font-family: var(--font-body);
-  font-size: var(--text-md);
+.closing__community a:hover b {
+  color: var(--text-brand);
+}
+.closing__community span {
+  font-size: 0.9rem;
   color: var(--text-2);
-  margin: 0;
-  max-width: 34rem;
 }
-.oss__cta {
-  display: flex;
-  gap: 0.7rem;
-  flex-wrap: wrap;
+@media (max-width: 1080px) {
+  .closing__head {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+  .closing__side {
+    max-width: 36rem;
+  }
+  .closing__community {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
-@media (max-width: 720px) {
-  .oss__inner {
-    flex-direction: column;
-    align-items: flex-start;
+@media (max-width: 560px) {
+  .closing__community {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>

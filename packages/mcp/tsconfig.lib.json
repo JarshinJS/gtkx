@@ -5,13 +5,16 @@
             "path": "../utils/tsconfig.lib.json"
         },
         {
+            "path": "../react/tsconfig.lib.json"
+        },
+        {
             "path": "../config/tsconfig.lib.json"
         },
         {
             "path": "../codegen/tsconfig.lib.json"
         },
         {
-            "path": "../vitest/tsconfig.lib.json"
+            "path": "../runtime/tsconfig.lib.json"
         }
     ]
 }

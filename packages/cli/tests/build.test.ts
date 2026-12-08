@@ -1,251 +1,1350 @@
-import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { resolveHeadlessOptions, startHeadlessDisplay } from "@gtkx/vitest/headless";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
-    type CliProject,
-    createCliProject,
-    listProjectFiles,
-    removeCliProject,
-    runCli,
-    STORE_FUTURE,
-    STORE_LIBRARIES,
-} from "./cli-project.js";
+    existsSync,
+    mkdirSync,
+    mkdtempDisposableSync,
+    readFileSync,
+    readdirSync,
+    renameSync,
+    rmSync,
+    symlinkSync,
+    unlinkSync,
+    writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parse } from "yaml";
+import { createProject, linkWorkspaceBindings, writeBehaviorsApp } from "./project.js";
+import { invoke } from "./invoke.js";
 
-type AppRun = { status: number | null; stdout: string; stderr: string };
-type BrokenEntry = { title: string; args: string[] };
+const MAX_BUNDLE_LINE_LENGTH = 500;
 
-const APPLICATION_ID = "com.gtkx.clibuild";
-const READY_MARKER = "app-ready";
-const RUN_TIMEOUT = 60_000;
-const OUT_DIR = "dist";
-const BUNDLE = "bundle.mjs";
-const SCHEMA_FILE = `${APPLICATION_ID}.gschema.xml`;
-const ICON_PATH = join("icons", "hicolor", "scalable", "apps", `${APPLICATION_ID}.svg`);
-const EMITTED = ["bundle.mjs", "gtkx.node", "gtkx.gresource", "gschemas.compiled", ICON_PATH];
-const SCHEMA_TYPES = join("node_modules", ".gtkx", "env.d.ts");
-const FOLDERS_ID = `${APPLICATION_ID}.app-folders`;
-const FOLDER_CHILD = "probe-folder";
-
-const BROKEN_SCHEMA = `<?xml version="1.0" encoding="UTF-8"?>
-<schemalist>
-    <schema id="${APPLICATION_ID}">
-`;
-
-const MANIFEST = {
-    name: "gtkx-cli-build",
-    version: "1.0.0",
-    type: "module",
-    imports: { "#data/*": "./data/*" },
-};
-
-const SCHEMA = `<?xml version="1.0" encoding="UTF-8"?>
-<schemalist>
-    <schema id="${APPLICATION_ID}" path="/com/gtkx/clibuild/">
-        <key name="counter" type="i">
-            <default>7</default>
-        </key>
-    </schema>
-    <schema id="${FOLDERS_ID}" path="/com/gtkx/clibuild/app-folders/">
-        <key name="folder-children" type="as">
-            <default>['${FOLDER_CHILD}']</default>
-        </key>
-    </schema>
-</schemalist>
-`;
-
-const COLLIDING_SCHEMA = `<?xml version="1.0" encoding="UTF-8"?>
-<schemalist>
-    <schema id="${APPLICATION_ID}.app-folders" path="/com/gtkx/clibuild/dashed/">
-        <key name="counter" type="i">
-            <default>1</default>
-        </key>
-    </schema>
-    <schema id="${APPLICATION_ID}.appFolders" path="/com/gtkx/clibuild/camel/">
-        <key name="counter" type="i">
-            <default>2</default>
-        </key>
-    </schema>
-</schemalist>
-`;
-
-const APP_SOURCE = String.raw`import { css } from "@gtkx/css";
-import { GtkApplication, GtkApplicationWindow, GtkLabel } from "@gtkx/jsx/gtk";
-import { createRoot, quit, useSetting } from "@gtkx/react";
-import { useEffect } from "react";
-import schema, { com_gtkx_clibuild_appFolders as folders } from "#data/${SCHEMA_FILE}";
-import logo from "#data/logo.png";
-
-const heading = css({ fontWeight: "bold" });
-
-const App = () => {
-    const [counter] = useSetting(schema, "counter");
-    const [children] = useSetting(folders, "folder-children");
-
-    useEffect(() => {
-        process.stdout.write("${READY_MARKER} " + String(counter) + " " + children.join(",") + " " + logo + "\n");
-        quit();
-    }, [counter, children]);
-
-    return (
-        <GtkApplication>
-            <GtkApplicationWindow title="Probe">
-                <GtkLabel label="probe" cssClasses={[heading]} />
-            </GtkApplicationWindow>
-        </GtkApplication>
-    );
-};
-
-createRoot().render(<App />);
-`;
-
-const ABSENT_SOURCE = `import * as absent from "@gtkx/gi/nosuchlibrary";
-import { createRoot } from "@gtkx/react";
-
-createRoot();
-process.stdout.write(String(Object.keys(absent).length));
-`;
-
-const BROKEN_ENTRIES: BrokenEntry[] = [
-    { title: "an entry the project does not have", args: ["src/missing.tsx"] },
-    { title: "a project with no entry at all", args: [] },
-];
-
-const config = (libraries: string[], body = ""): string =>
-    `export default { applicationId: "${APPLICATION_ID}", libraries: ${JSON.stringify(libraries)}, ` +
-    `future: ${JSON.stringify(STORE_FUTURE)}${body} };\n`;
-
-const appFiles = (entry: string): Record<string, string> => ({
-    "package.json": `${JSON.stringify(MANIFEST, null, 4)}\n`,
-    [join("data", SCHEMA_FILE)]: SCHEMA,
-    [join("data", ICON_PATH)]: "<svg/>\n",
-    [join("data", "logo.png")]: "png-probe\n",
-    [join("src", entry)]: APP_SOURCE,
+afterEach(() => {
+    vi.unstubAllEnvs();
 });
-
-const emittedNames = (project: CliProject): string[] => listProjectFiles(project, OUT_DIR);
-
-const runApp = (project: CliProject): AppRun => {
-    const bundle = join(project.root, OUT_DIR, BUNDLE);
-
-    const result = spawnSync(process.execPath, [bundle], {
-        cwd: join(project.root, OUT_DIR),
-        encoding: "utf8",
-        timeout: RUN_TIMEOUT,
-    });
-
-    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
-};
 
 describe("gtkx build", () => {
-    const state: { project: CliProject; status: number | null } = {
-        project: { root: "", nodeModules: "" },
-        status: null,
-    };
-
-    beforeAll(() => {
-        state.project = createCliProject({
-            prefix: "gtkx-cli-build-",
-            config: config(STORE_LIBRARIES),
-            files: appFiles("index.tsx"),
-            hasStore: true,
-        });
-
-        state.status = runCli(state.project, ["build"]).status;
+    it("builds a project and protects files outside the requested output directory", async () => {
+        using project = createProject();
+        const output = await invoke(["build", "--cwd", project.root]);
+        expect(output).toContain("Build complete");
+        expect(readFileSync(join(project.root, "dist/bundle.mjs"), "utf8")).toContain("hello from build");
+        project.write("keep.txt", "keep");
+        await expect(invoke(["build", "--cwd", project.root, "--out", "../outside"])).rejects.toThrow();
+        expect(readFileSync(join(project.root, "keep.txt"), "utf8")).toBe("keep");
     });
 
-    afterAll(() => {
-        removeCliProject(state.project);
+    it("keeps the project root free of build staging while building and after a failed build, which restores the previous output", async () => {
+        using project = createProject();
+        using record = mkdtempDisposableSync(join(tmpdir(), "gtkx-build-root-"));
+        const recordPath = join(record.path, "root.json");
+        const inspectRoot = (failure: string): string =>
+            `import { readdirSync, writeFileSync } from "node:fs";
+            export default {
+                plugins: [{
+                    name: "inspect-root",
+                    generateBundle() {
+                        writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(readdirSync(${JSON.stringify(project.root)}).toSorted()));
+                        ${failure}
+                    },
+                }],
+            };`;
+        const rootDuringBuild = (): string[] => JSON.parse(readFileSync(recordPath, "utf8")) as string[];
+
+        await invoke(["build", "--cwd", project.root]);
+        project.write("vite.config.ts", inspectRoot(""));
+        const entries = readdirSync(project.root).toSorted();
+
+        await invoke(["build", "--cwd", project.root]);
+        expect(rootDuringBuild()).toEqual(entries);
+        expect(readdirSync(project.root).toSorted()).toEqual(entries);
+
+        const previous = readFileSync(join(project.root, "dist/bundle.mjs"), "utf8");
+        project.write("vite.config.ts", inspectRoot('throw new Error("generateBundle failed");'));
+
+        await expect(invoke(["build", "--cwd", project.root])).rejects.toThrow();
+        expect(rootDuringBuild()).toEqual(entries);
+        expect(readdirSync(project.root).toSorted()).toEqual(entries);
+        expect(readFileSync(join(project.root, "dist/bundle.mjs"), "utf8")).toBe(previous);
     });
 
-    it("emits the bundle beside the addon, the icons, the schemas and the resources", () => {
-        const emitted = emittedNames(state.project);
-        expect(state.status).toBe(0);
-        expect(EMITTED.filter((name) => !emitted.includes(name))).toEqual([]);
+    it("refuses to stage the previous output through a symlinked .gtkx", async () => {
+        using project = createProject();
+        using elsewhere = mkdtempDisposableSync(join(tmpdir(), "gtkx-build-elsewhere-"));
+        await invoke(["build", "--cwd", project.root]);
+        const previous = readFileSync(join(project.root, "dist/bundle.mjs"), "utf8");
+        rmSync(join(project.root, ".gtkx"), { recursive: true, force: true });
+        symlinkSync(elsewhere.path, join(project.root, ".gtkx"));
+
+        await expect(invoke(["build", "--cwd", project.root])).rejects.toThrow();
+        expect(readdirSync(elsewhere.path)).toEqual([]);
+        expect(readFileSync(join(project.root, "dist/bundle.mjs"), "utf8")).toBe(previous);
     });
 
-    it("declares the schemas the project's sources can read", () => {
-        expect(existsSync(join(state.project.root, SCHEMA_TYPES))).toBe(true);
+    it("reserves .gtkx, where it stages the previous output, from build output", async () => {
+        using project = createProject();
+
+        await expect(invoke(["build", "--cwd", project.root, "--out", ".gtkx"])).rejects.toThrow();
+        await expect(invoke(["build", "--cwd", project.root, "--out", ".gtkx/app"])).rejects.toThrow();
+        await invoke(["build", "--cwd", project.root, "--out", "app"]);
+
+        expect(existsSync(join(project.root, ".gtkx/app"))).toBe(false);
+        expect(existsSync(join(project.root, "app/bundle.mjs"))).toBe(true);
     });
 
-    it("emits a bundle that starts, reads its settings and reaches its resources", () => {
-        const run = runApp(state.project);
-        expect(run.stderr).toBe("");
-        expect(run.stdout).toContain(`${READY_MARKER} 7 ${FOLDER_CHILD} `);
-        expect(run.status).toBe(0);
+    it("keeps builds out of the deploy output directory that each deployment replaces", async () => {
+        using project = createProject({ deploy: { outDir: "packages" } });
+
+        await expect(invoke(["build", "--cwd", project.root, "--out", "packages/helper"])).rejects.toThrow();
+        await expect(invoke(["build", "--cwd", project.root, "--out", "packages"])).rejects.toThrow();
+        await invoke(["build", "--cwd", project.root, "--out", "build/helper"]);
+
+        expect(existsSync(join(project.root, "packages"))).toBe(false);
+        expect(existsSync(join(project.root, "build/helper/bundle.mjs"))).toBe(true);
     });
-});
 
-describe("gtkx build (an entry the command is given)", () => {
-    it("builds the named entry into the requested asset base", () => {
-        const project = createCliProject({
-            prefix: "gtkx-cli-build-entry-",
-            config: config(STORE_LIBRARIES, ", codegen: false"),
-            files: appFiles("main.tsx"),
-            hasStore: true,
-        });
+    it("keeps line breaks in production bundles so an error while loading points at a readable line", async () => {
+        using project = createProject();
+        project.write(
+            "src/index.ts",
+            'import { createElement } from "react";\nprocess.stdout.write(typeof createElement);',
+        );
 
-        try {
-            expect(runCli(project, ["build", "src/main.tsx", "--asset-base", "../share/probe"]).status).toBe(0);
-            expect(emittedNames(project)).toContain(BUNDLE);
-            expect(runApp(project).stdout).toContain(READY_MARKER);
-        } finally {
-            removeCliProject(project);
+        await invoke(["build", "--cwd", project.root]);
+        const lines = readFileSync(join(project.root, "dist/bundle.mjs"), "utf8").split("\n");
+
+        expect(Math.max(...lines.map((line) => line.length))).toBeLessThan(MAX_BUNDLE_LINE_LENGTH);
+    });
+
+    it("leaves development warnings out of production bundles", async () => {
+        using project = createProject();
+        linkWorkspaceBindings(project.root);
+        project.write(
+            "src/index.ts",
+            'import * as Adw from "@gtkx/jsx/adw";\nimport * as Gtk from "@gtkx/jsx/gtk";\nimport * as GtkxReact from "@gtkx/react";\nprocess.stdout.write(String(Object.keys({ ...Adw, ...Gtk, ...GtkxReact }).length));',
+        );
+
+        await invoke(["build", "--cwd", project.root]);
+        const dist = join(project.root, "dist");
+        const bundle = readdirSync(dist, { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
+            .map((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8"))
+            .join("\n");
+
+        expect(bundle).not.toMatch(/\bwarn(Dismissal|HiddenChildren)\b/);
+    });
+
+    it("requires the native addon by its path relative to each chunk, so bun compile can embed it", async () => {
+        using project = createProject();
+        project.write(
+            "src/index.ts",
+            'import { quit } from "@gtkx/runtime";\nprocess.stdout.write(typeof quit);\nquit();',
+        );
+
+        await invoke(["build", "--cwd", project.root]);
+        const dist = join(project.root, "dist");
+        const loaders = readdirSync(dist, { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
+            .map((entry) => join(entry.parentPath, entry.name))
+            .filter((chunk) => readFileSync(chunk, "utf8").includes("gtkx.node"));
+        const result = await promisify(execFile)(process.execPath, [join(dist, "bundle.mjs")], { timeout: 30_000 });
+
+        expect(loaders).not.toHaveLength(0);
+        for (const chunk of loaders) {
+            const addon = relative(dirname(chunk), join(dist, "gtkx.node"));
+            const specifier = addon.startsWith("../") ? addon : `./${addon}`;
+            expect(readFileSync(chunk, "utf8")).toContain(`(import.meta.url)(${JSON.stringify(specifier)})`);
+        }
+        expect(result.stdout).toBe("function");
+    });
+
+    it("lists installed packages but not linked workspace packages as bundled third-party code", async () => {
+        using project = createProject();
+        project.write(
+            "packages/studio-kit/package.json",
+            JSON.stringify({
+                name: "@studio/kit",
+                version: "0.1.0",
+                private: true,
+                type: "module",
+                exports: "./index.js",
+            }),
+        );
+        project.write("packages/studio-kit/index.js", "export const kitLabel = (count) => `kit ${count}`;");
+        mkdirSync(join(project.root, "node_modules/@studio"));
+        symlinkSync(join(project.root, "packages/studio-kit"), join(project.root, "node_modules/@studio/kit"), "dir");
+        project.write(
+            "src/index.ts",
+            'import { kitLabel } from "@studio/kit";\nimport { createElement } from "react";\nprocess.stdout.write(kitLabel(process.argv.length) + typeof createElement);',
+        );
+
+        await invoke(["build", "--cwd", project.root]);
+        const notices = readFileSync(join(project.root, "dist/BUNDLED-NOTICES"), "utf8");
+
+        expect(notices).toContain("react");
+        expect(notices).not.toContain("@studio/kit");
+    });
+
+    it("builds identical output for the same project at another path", async () => {
+        const build = async () => {
+            using project = createProject();
+            project.write(
+                "src/workers/count.ts",
+                'import { parentPort } from "node:worker_threads";\nparentPort?.postMessage(1);',
+            );
+            project.write(
+                "src/index.ts",
+                'import { Worker } from "node:worker_threads";\nnew Worker(new URL("./workers/count.ts", import.meta.url));',
+            );
+            await invoke(["build", "--cwd", project.root]);
+            const dist = join(project.root, "dist");
+            return new Map(
+                readdirSync(dist, { recursive: true, withFileTypes: true })
+                    .filter((entry) => entry.isFile())
+                    .map((entry) => join(entry.parentPath, entry.name))
+                    .map((path) => [
+                        relative(dist, path),
+                        createHash("sha256").update(readFileSync(path)).digest("hex"),
+                    ]),
+            );
+        };
+
+        expect(await build()).toEqual(await build());
+    });
+
+    it("leaves an existing gettext catalog alone in a project without @gtkx/i18n", async () => {
+        using project = createProject();
+        rmSync(join(project.root, "node_modules/@gtkx/i18n"));
+        const catalog = {
+            "po/LINGUAS": "it\n",
+            "po/POTFILES.in": "src/main.c\n",
+            "po/it.po":
+                'msgid ""\nmsgstr ""\n"Language: it\\n"\n\nmsgid "Daily Goal"\nmsgstr "Obiettivo giornaliero"\n',
+        };
+        for (const [path, content] of Object.entries(catalog)) {
+            project.write(path, content);
+        }
+
+        await invoke(["codegen", "--cwd", project.root]);
+        await invoke(["build", "--cwd", project.root]);
+
+        expect(readdirSync(join(project.root, "po")).toSorted()).toEqual(["LINGUAS", "POTFILES.in", "it.po"]);
+        for (const [path, content] of Object.entries(catalog)) {
+            expect(readFileSync(join(project.root, path), "utf8")).toBe(content);
         }
     });
-});
 
-describe("gtkx build (projects it refuses to build)", () => {
-    const state: { project: CliProject } = { project: { root: "", nodeModules: "" } };
+    it("preserves match wrappers when a production bundle imports only Regex", async () => {
+        using project = createProject({ codegen: true, libraries: ["GLib-2.0"] });
+        project.write(
+            "src/index.ts",
+            `import { Regex } from "@gtkx/gi/glib";
+            const regex = Regex.new("(hello)", 0, 0);
+            if (regex === null) throw new Error("Could not compile regex");
+            const [matched, info] = regex.match("hello", 0);
+            const replaced = regex.replaceEval("hello", 0, 0, (match, result) => {
+                result.append("[" + match.fetch(0) + "]");
+                return true;
+            });
+            process.stdout.write(JSON.stringify({ matched, matches: info.fetchAll(), replaced }));`,
+        );
 
-    beforeAll(() => {
-        state.project = createCliProject({
-            prefix: "gtkx-cli-build-broken-",
-            config: config(["Gtk-4.0"], ", codegen: false"),
-            files: { [join("src", "absent.tsx")]: ABSENT_SOURCE },
-            hasStore: true,
-        });
-    });
-
-    afterAll(() => {
-        removeCliProject(state.project);
-    });
-
-    it.each(BROKEN_ENTRIES)("fails over $title", ({ args }) => {
-        expect(runCli(state.project, ["build", ...args]).status).not.toBe(0);
-    });
-
-    it("fails over an entry that imports bindings the project has no library for", () => {
-        expect(runCli(state.project, ["build", "src/absent.tsx"]).status).not.toBe(0);
-    });
-
-    it("fails over two schema ids that cannot both keep an export name", () => {
-        const project = createCliProject({
-            prefix: "gtkx-cli-build-collision-",
-            config: config(STORE_LIBRARIES, ", codegen: false"),
-            files: { ...appFiles("index.tsx"), [join("data", SCHEMA_FILE)]: COLLIDING_SCHEMA },
-            hasStore: true,
+        await invoke(["build", "--cwd", project.root]);
+        const result = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+            timeout: 30_000,
         });
 
+        expect(JSON.parse(result.stdout)).toEqual({ matched: true, matches: ["hello", "hello"], replaced: "[hello]" });
+    });
+
+    it("keeps action entries working when a production bundle imports only an action group", async () => {
+        using project = createProject({ codegen: true, libraries: ["Gio-2.0"] });
+        project.write(
+            "src/index.ts",
+            `import { SimpleActionGroup } from "@gtkx/gi/gio";
+            const group = new SimpleActionGroup();
+            const calls: unknown[] = [];
+            group.addActionEntries([
+                { name: "open", parameterType: "s", activate: (_action, parameter) => calls.push(parameter?.unpack()) },
+                { name: "size", state: "'large'" },
+            ]);
+            group.activateAction("open", group.getActionState("size"));
+            process.stdout.write(JSON.stringify({ calls, actions: group.listActions().toSorted() }));`,
+        );
+
+        await invoke(["build", "--cwd", project.root]);
+        const result = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+            timeout: 30_000,
+        });
+
+        expect(JSON.parse(result.stdout)).toEqual({ calls: ["large"], actions: ["open", "size"] });
+    });
+
+    it("keeps a production bundle's settings schemas readable by id, summaries included", async () => {
+        using project = createProject({ codegen: true, libraries: ["Gio-2.0"] });
+        project.write(
+            "data/org.gtkx.example.gschema.xml",
+            `<schemalist>
+                <schema id="org.gtkx.example" path="/org/gtkx/example/">
+                    <key name="font" type="s">
+                        <default>'Monospace 12'</default>
+                        <summary>Editor font</summary>
+                        <description>The font used to show documents</description>
+                    </key>
+                </schema>
+            </schemalist>`,
+        );
+        project.write(
+            "src/index.ts",
+            `import { Settings, SettingsSchemaSource } from "@gtkx/gi/gio";
+            import schema from "../data/org.gtkx.example.gschema.xml";
+            const key = SettingsSchemaSource.getDefault()?.lookup(schema.id, true)?.getKey("font");
+            const font = new Settings({ schemaId: schema.id }).getString("font");
+            process.stdout.write(JSON.stringify([font, key?.getSummary(), key?.getDescription()]));`,
+        );
+
+        await invoke(["build", "--cwd", project.root]);
+        const result = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+            env: { ...process.env, GSETTINGS_BACKEND: "memory" },
+            timeout: 30_000,
+        });
+
+        expect(JSON.parse(result.stdout)).toEqual(["Monospace 12", "Editor font", "The font used to show documents"]);
+    });
+
+    it("finds a production bundle's settings schemas only through their imports under future.v3UntouchedEnvironment", async () => {
+        using project = createProject({ future: { v3UntouchedEnvironment: true } });
+        linkWorkspaceBindings(project.root);
+        project.write(
+            "data/org.gtkx.example.gschema.xml",
+            `<schemalist>
+                <schema id="org.gtkx.example" path="/org/gtkx/example/">
+                    <key name="font" type="s"><default>'Monospace 12'</default></key>
+                </schema>
+            </schemalist>`,
+        );
+        project.write(
+            "src/index.tsx",
+            `import * as Gio from "@gtkx/gi/gio";
+            import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+            import { createRoot, quit, SettingsProvider, useSetting } from "@gtkx/react";
+            import schema from "../data/org.gtkx.example.gschema.xml";
+            const Font = () => {
+                const [font] = useSetting(schema, "font");
+                const report = () => {
+                    const listed = Gio.SettingsSchemaSource.getDefault()?.lookup(schema.id, true) ?? null;
+                    process.stdout.write(JSON.stringify([process.env.GSETTINGS_SCHEMA_DIR ?? null, listed, font]));
+                    setTimeout(quit, 100);
+                };
+                return <AdwApplicationWindow title={font} onMap={report} />;
+            };
+            createRoot().render(
+                <AdwApplication applicationId="org.gtkx.example">
+                    <SettingsProvider schema={schema}>
+                        <Font />
+                    </SettingsProvider>
+                </AdwApplication>
+            );`,
+        );
+
+        await invoke(["build", "--cwd", project.root, "src/index.tsx"]);
+        const stopDisplay = await startHeadlessDisplay(resolveHeadlessOptions({ size: "640x480" }));
         try {
-            expect(runCli(project, ["build"]).status).not.toBe(0);
+            const { stdout } = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+                env: { ...process.env, GSETTINGS_SCHEMA_DIR: undefined, GSETTINGS_BACKEND: "memory" },
+                timeout: 30_000,
+            });
+
+            expect(JSON.parse(stdout)).toEqual([null, null, "Monospace 12"]);
         } finally {
-            removeCliProject(project);
+            stopDisplay();
         }
     });
 
-    it("fails over a settings schema it cannot parse", () => {
-        const project = createCliProject({
-            prefix: "gtkx-cli-build-schema-",
-            config: config(STORE_LIBRARIES, ", codegen: false"),
-            files: { ...appFiles("index.tsx"), [join("data", SCHEMA_FILE)]: BROKEN_SCHEMA },
-            hasStore: true,
+    it("adds a production bundle's icons and fonts to GTK once, leaving XDG_DATA_DIRS alone under future.v3UntouchedEnvironment", async () => {
+        using project = createProject({ applicationIcon: "data/icons", future: { v3UntouchedEnvironment: true } });
+        using installed = mkdtempDisposableSync(join(tmpdir(), "gtkx-installed-icons-"));
+        linkWorkspaceBindings(project.root);
+        project.write(
+            "data/icons/hicolor/scalable/apps/org.gtkx.example.svg",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64"/></svg>',
+        );
+        project.write("data/probe.ttf", readFileSync(new URL("fixtures/probe.ttf", import.meta.url)));
+        project.write(
+            "src/index.tsx",
+            `import * as PangoCairo from "@gtkx/gi/pangocairo";
+            import { IconTheme } from "@gtkx/gi/gtk";
+            import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+            import { createRoot, quit } from "@gtkx/react";
+            import family from "../data/probe.ttf?font";
+            const report = (window) => {
+                const theme = IconTheme.getForDisplay(window.getDisplay());
+                const families = PangoCairo.FontMap.getDefault().listFamilies().map((face) => face.getName());
+                process.stdout.write(JSON.stringify({
+                    dataDirs: process.env.XDG_DATA_DIRS ?? null,
+                    icon: theme.hasIcon("org.gtkx.example"),
+                    font: families.includes(family),
+                    searchPath: theme.getSearchPath(),
+                }));
+                setTimeout(quit, 100);
+            };
+            createRoot().render(
+                <AdwApplication applicationId="org.gtkx.example">
+                    <AdwApplicationWindow onMap={report} />
+                </AdwApplication>
+            );`,
+        );
+        const bundledIcons = join(project.root, "dist/icons");
+        const run = async (dataDirs?: string) => {
+            const { stdout } = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+                env: { ...process.env, XDG_DATA_DIRS: dataDirs },
+                timeout: 30_000,
+            });
+            const report = JSON.parse(stdout) as { searchPath: string[] };
+            return { ...report, searchPath: report.searchPath.filter((path) => path === bundledIcons) };
+        };
+
+        await invoke(["build", "--cwd", project.root, "src/index.tsx"]);
+        const stopDisplay = await startHeadlessDisplay(resolveHeadlessOptions({ size: "640x480" }));
+        try {
+            expect(await run()).toEqual({ dataDirs: null, icon: true, font: true, searchPath: [bundledIcons] });
+
+            renameSync(bundledIcons, join(installed.path, "icons"));
+            expect(await run(installed.path)).toEqual({
+                dataDirs: installed.path,
+                icon: true,
+                font: true,
+                searchPath: [],
+            });
+
+            project.write(
+                "gtkx.config.ts",
+                readFileSync(join(project.root, "gtkx.config.ts"), "utf8").replace(
+                    '"future":{"v3UntouchedEnvironment":true}',
+                    '"future":{}',
+                ),
+            );
+            await invoke(["build", "--cwd", project.root, "src/index.tsx"]);
+            expect(await run(installed.path)).toEqual({
+                dataDirs: `${join(project.root, "dist")}/:${installed.path}`,
+                icon: true,
+                font: true,
+                searchPath: [bundledIcons],
+            });
+        } finally {
+            stopDisplay();
+        }
+    });
+
+    it("bundles and packages the GSettings schemas of a workspace package the application uses", async () => {
+        using project = createProject();
+        linkWorkspaceBindings(project.root);
+        const app = join(project.root, "workspace/apps/recipes");
+        project.write(
+            "workspace/apps/recipes/package.json",
+            JSON.stringify({ name: "recipes", version: "1.0.0", type: "module", dependencies: { "@studio/ui": "*" } }),
+        );
+        project.write(
+            "workspace/apps/recipes/gtkx.config.ts",
+            `export default ${JSON.stringify({
+                applicationId: "org.gtkx.example",
+                applicationIcon: "icon.svg",
+                codegen: false,
+                agents: { reference: false, rules: false },
+                deploy: {
+                    name: "Recipes",
+                    summary: "Packages a workspace package's schema",
+                    categories: ["Utility"],
+                    description: ["An example application whose settings schema lives in a workspace package."],
+                    developer: { id: "dev.gtkx", name: "GTKX" },
+                    license: "MIT",
+                    node: { source: "host" },
+                },
+            })};`,
+        );
+        project.write("workspace/apps/recipes/LICENSE", "MIT License\n");
+        project.write(
+            "workspace/apps/recipes/icon.svg",
+            '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64"/></svg>',
+        );
+        project.write(
+            "workspace/apps/recipes/src/index.ts",
+            `import { SettingsSchemaSource } from "@gtkx/gi/gio";
+            import { settings } from "@studio/ui";
+            const key = SettingsSchemaSource.getDefault()?.lookup(settings.id, true)?.getKey("show-ratings");
+            process.stdout.write(String(key?.getSummary()));`,
+        );
+        project.write(
+            "workspace/packages/ui/package.json",
+            JSON.stringify({
+                name: "@studio/ui",
+                type: "module",
+                exports: "./src/index.ts",
+                peerDependencies: { "@gtkx/react": "*" },
+            }),
+        );
+        project.write(
+            "workspace/packages/ui/src/index.ts",
+            'export { default as settings } from "../data/org.gtkx.example.ui.gschema.xml";',
+        );
+        project.write(
+            "workspace/packages/ui/data/org.gtkx.example.ui.gschema.xml",
+            `<schemalist>
+                <schema id="org.studio.ui" path="/org/studio/ui/">
+                    <key name="show-ratings" type="b"><default>true</default><summary>Show ratings</summary></key>
+                </schema>
+            </schemalist>`,
+        );
+        mkdirSync(join(project.root, "workspace/node_modules/@studio"), { recursive: true });
+        symlinkSync("../../packages/ui", join(project.root, "workspace/node_modules/@studio/ui"), "dir");
+
+        await invoke(["build", "--cwd", app]);
+        const result = await promisify(execFile)(process.execPath, [join(app, "dist/bundle.mjs")], {
+            env: { ...process.env, GSETTINGS_BACKEND: "memory" },
+            timeout: 30_000,
+        });
+        await invoke(["deploy", "--cwd", app, "--skip-build", "--print-manifests", "--target", "deb"]);
+        const manifest = parse(readFileSync(join(app, "build", process.arch, "targets/deb/nfpm.yaml"), "utf8")) as {
+            contents: { dst: string }[];
+        };
+
+        expect(result.stdout).toBe("Show ratings");
+        expect(existsSync(join(project.root, "workspace/packages/ui/data/org.gtkx.example.ui.gschema.d.xml.ts"))).toBe(
+            true,
+        );
+        expect(manifest.contents.map((content) => content.dst)).toContain(
+            "/usr/share/glib-2.0/schemas/org.gtkx.example.ui.gschema.xml",
+        );
+    });
+
+    it("names the program after the application when a library parses options while the app loads", async () => {
+        using project = createProject({ codegen: true, libraries: ["Gio-2.0", "Gst-1.0"] });
+        project.write(
+            "src/player.ts",
+            `import * as Gst from "@gtkx/gi/gst";
+            export const isInitialized = Gst.isInitialized();`,
+        );
+        project.write(
+            "src/index.ts",
+            `import { isInitialized } from "./player.js";
+            import { Application } from "@gtkx/gi/gio";
+            if (!isInitialized) throw new Error("GStreamer is not initialized");
+            new Application({ applicationId: "org.gtkx.example" }).run(["example", ...process.argv.slice(2)]);`,
+        );
+
+        await invoke(["build", "--cwd", project.root]);
+        const result = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs"), "--help"], {
+            timeout: 30_000,
         });
 
+        expect(result.stdout).toMatch(/^Usage:\n {2}example \[/);
+    });
+
+    it("sets the program name and locale before an app's modules run, but leaves a helper's main thread to its GTKX worker", async () => {
+        using project = createProject({ codegen: true, libraries: ["GLib-2.0"] });
+        project.write("po/LINGUAS", "fr\n");
+        project.write("po/fr.po", readFileSync(new URL("../../i18n/tests/fixtures/fr.po", import.meta.url), "utf8"));
+        project.write(
+            "src/probe.ts",
+            `import { dgettext, getPrgname } from "@gtkx/gi/glib";
+            import { t } from "@gtkx/i18n";
+            export const probe = [getPrgname(), dgettext("org.gtkx.example", "Hello, {{name}}!")];
+            export const translate = () => t("Hello, {{name}}!", { name: "Ada" });`,
+        );
+        project.write(
+            "src/index.ts",
+            `#!/usr/bin/env node
+            import { probe, translate } from "./probe.ts";
+            process.stdout.write(JSON.stringify([...probe, translate()]));`,
+        );
+        project.write(
+            "src/cli/owner.ts",
+            `import { pathGetBasename } from "@gtkx/gi/glib";
+            import { quit } from "@gtkx/runtime";
+            import { parentPort } from "node:worker_threads";
+            const name = pathGetBasename("/photos/beach.png");
+            quit();
+            parentPort?.postMessage(name);`,
+        );
+        project.write(
+            "src/cli/helper.ts",
+            `import { Worker } from "node:worker_threads";
+            const worker = new Worker(new URL("./owner.ts", import.meta.url));
+            worker.once("message", (name) => {
+                process.stdout.write(name);
+                void worker.terminate();
+            });`,
+        );
+        const run = (bundle: string) =>
+            promisify(execFile)(process.execPath, [join(project.root, bundle)], {
+                env: { ...process.env, LANG: "fr_FR.UTF-8", LC_ALL: "fr_FR.UTF-8", LANGUAGE: "fr" },
+                timeout: 30_000,
+            });
+
+        await invoke(["build", "--cwd", project.root]);
+        await invoke(["build", "src/cli/helper.ts", "--out", "dist-helper", "--cwd", project.root]);
+
+        expect(JSON.parse((await run("dist/bundle.mjs")).stdout)).toEqual([
+            "example",
+            "Bonjour, {{name}} !",
+            "Bonjour, Ada !",
+        ]);
+        expect((await run("dist-helper/bundle.mjs")).stdout).toBe("beach.png");
+    });
+
+    it("bundles the entries of child processes started with fork from a URL or its file path", async () => {
+        using project = createProject();
+        linkWorkspaceBindings(project.root);
+        project.write("src/greeting.ts", 'export const greeting = "helper ran";');
+        project.write(
+            "src/helper.ts",
+            'import { greeting } from "./greeting.ts";\nprocess.send?.(`${process.argv[2]}: ${greeting}`);',
+        );
+        project.write(
+            "src/basename.ts",
+            'import { pathGetBasename } from "@gtkx/gi/glib";\nprocess.send?.(pathGetBasename("/photos/beach.png"));',
+        );
+        project.write(
+            "src/index.ts",
+            `import * as childProcess from "node:child_process";
+            import { once } from "node:events";
+            import { fileURLToPath } from "node:url";
+            const reply = async (child: childProcess.ChildProcess) => String((await once(child, "message"))[0]);
+            const replies = await Promise.all([
+                reply(childProcess.fork(new URL("./helper.ts", import.meta.url), ["url"])),
+                reply(childProcess.fork(fileURLToPath(new URL("./helper.ts", import.meta.url)), ["path"])),
+                reply(childProcess.fork(new URL("./basename.ts", import.meta.url))),
+            ]);
+            process.stdout.write(JSON.stringify(replies));`,
+        );
+
+        await invoke(["build", "--cwd", project.root]);
+        const result = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+            timeout: 30_000,
+        });
+
+        expect(JSON.parse(result.stdout)).toEqual(["url: helper ran", "path: helper ran", "beach.png"]);
+    });
+
+    it("compiles and binds the catalogs of installed and linked packages that declare a translation domain", async () => {
+        using project = createProject({
+            applicationIcon: "icon.svg",
+            deploy: {
+                name: "Charts",
+                summary: "Shows a library's translations",
+                categories: ["Utility"],
+                description: ["An application whose chart libraries ship their own translations."],
+                developer: { name: "GTKX", email: "hello@gtkx.dev" },
+                license: "MIT",
+                node: { source: "host", shouldStrip: false },
+            },
+        });
+        linkWorkspaceBindings(project.root);
+        project.write("LICENSE", "MIT License\n");
+        project.write("icon.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"/>');
+        project.write(
+            "package.json",
+            JSON.stringify({
+                name: "cli-example",
+                version: "1.0.0",
+                type: "module",
+                dependencies: { "example-charts": "1.0.0", "linked-charts": "*", "other-charts": "1.0.0" },
+            }),
+        );
+        project.write("po/LINGUAS", "fr\n");
+        project.write("po/fr.po", readFileSync(new URL("../../i18n/tests/fixtures/fr.po", import.meta.url), "utf8"));
+        const library = (directory: string, name: string, domain: string, translation: string) => {
+            project.write(
+                `${directory}/package.json`,
+                JSON.stringify({
+                    name,
+                    version: "1.0.0",
+                    type: "module",
+                    exports: "./index.js",
+                    gtkx: { translationDomain: domain },
+                    peerDependencies: { "@gtkx/i18n": "*" },
+                }),
+            );
+            project.write(`${directory}/po/LINGUAS`, "fr\n");
+            project.write(
+                `${directory}/po/fr.po`,
+                [
+                    'msgid ""',
+                    'msgstr ""',
+                    '"Language: fr\\n"',
+                    '"Content-Type: text/plain; charset=UTF-8\\n"',
+                    '"Plural-Forms: nplurals=2; plural=(n > 1);\\n"',
+                    "",
+                    'msgid "Chart of {{name}}"',
+                    `msgstr "${translation} {{name}}"`,
+                    "",
+                    'msgid "{{count}} point"',
+                    'msgid_plural "{{count}} points"',
+                    'msgstr[0] "{{count}} valeur"',
+                    'msgstr[1] "{{count}} valeurs"',
+                    "",
+                ].join("\n"),
+            );
+            project.write(
+                `${directory}/index.js`,
+                `import { t } from "@gtkx/i18n";
+                export const describe = (name, count) => [
+                    t("Chart of {{name}}", { ns: "${domain}", name }),
+                    t("{{count}} point", { ns: "${domain}", count, defaultValue_one: "{{count}} point", defaultValue_other: "{{count}} points" }),
+                ];`,
+            );
+        };
+        library("node_modules/example-charts", "example-charts", "example-charts", "Diagramme de");
+        library("node_modules/other-charts", "other-charts", "example-charts", "Graphique de");
+        library("packages/charts", "linked-charts", "linked-charts", "Courbe de");
+        symlinkSync("../packages/charts", join(project.root, "node_modules/linked-charts"), "dir");
+        project.write(
+            "src/index.ts",
+            `import { t } from "@gtkx/i18n";
+            import { describe } from "example-charts";
+            import { describe as describeLinked } from "linked-charts";
+            process.stdout.write(JSON.stringify([
+                t("Hello, {{name}}!", { name: "Ada" }),
+                ...describe("visits", 3),
+                ...describeLinked("signups", 1),
+            ]));`,
+        );
+        const run = async (bundle: string) => {
+            const { stdout } = await promisify(execFile)(process.execPath, [bundle], {
+                env: { ...process.env, LANG: "fr_FR.UTF-8", LC_ALL: "fr_FR.UTF-8", LANGUAGE: "fr" },
+                timeout: 30_000,
+            });
+            return stdout;
+        };
+        const translated = ["Bonjour, Ada !", "Diagramme de visits", "3 valeurs", "Courbe de signups", "1 valeur"];
+        const catalogs = [
+            "org.gtkx.example.example-charts.mo",
+            "org.gtkx.example.linked-charts.mo",
+            "org.gtkx.example.mo",
+        ];
+
+        const output = await invoke(["build", "--cwd", project.root]);
+        await invoke(["deploy", "--cwd", project.root, "--skip-build", "--print-manifests", "--target", "deb"]);
+
+        expect(JSON.parse(await run(join(project.root, "dist/bundle.mjs")))).toEqual(translated);
+        expect(readdirSync(join(project.root, "dist/locale/fr/LC_MESSAGES")).toSorted()).toEqual(catalogs);
+        expect(readFileSync(join(project.root, "po/org.gtkx.example.pot"), "utf8")).not.toContain("Chart of");
+        expect(output).toContain("other-charts@1.0.0");
+        expect(output).toContain("example-charts@1.0.0");
+        const stage = join(project.root, "build", process.arch, "stage");
+        expect(readdirSync(join(stage, "share/locale/fr/LC_MESSAGES")).toSorted()).toEqual(catalogs);
+        const [binary = ""] = readdirSync(join(stage, "lib"));
+        expect(JSON.parse(await run(join(stage, "lib", binary, "bundle.mjs")))).toEqual(translated);
+    });
+
+    it("warns once about a class a production bundle dropped, unless the app references it", async () => {
+        const buildEnumRow = async (itemCheck: string) => {
+            const project = createProject();
+            linkWorkspaceBindings(project.root);
+            project.write(
+                "src/index.tsx",
+                `import * as Adw from "@gtkx/gi/adw";
+                import * as GObject from "@gtkx/gi/gobject";
+                import * as Gtk from "@gtkx/gi/gtk";
+                import { AdwApplication, AdwApplicationWindow, AdwComboRow, AdwEnumListModel } from "@gtkx/jsx/adw";
+                import { GtkListBox } from "@gtkx/jsx/gtk";
+                import { createRoot } from "@gtkx/react";
+                const name = Gtk.ClosureExpression.new(GObject.TYPE_STRING, (item: GObject.Object) => ${itemCheck}, null);
+                createRoot().render(
+                    <AdwApplication applicationId="org.gtkx.droppedclass">
+                        <AdwApplicationWindow>
+                            <GtkListBox>
+                                <AdwComboRow
+                                    title="Easing"
+                                    model={<AdwEnumListModel enumType={Adw.Easing.__type__} />}
+                                    expression={name}
+                                    onMap={() => setTimeout(() => process.exit(0), 100)}
+                                />
+                            </GtkListBox>
+                        </AdwApplicationWindow>
+                    </AdwApplication>
+                );`,
+            );
+            await invoke(["build", "--cwd", project.root]);
+            return project;
+        };
+        using dropped = await buildEnumRow(`item.constructor.name`);
+        using referenced = await buildEnumRow(`item instanceof Adw.EnumListItem ? item.getName() : ""`);
+        const warnings = async (root: string) => {
+            const { stderr } = await promisify(execFile)(process.execPath, [join(root, "dist/bundle.mjs")], {
+                timeout: 30_000,
+            });
+            return stderr.split("\n").filter((line) => line.includes("Adw.EnumListItem"));
+        };
+        const stopDisplay = await startHeadlessDisplay(resolveHeadlessOptions({ size: "640x480" }));
         try {
-            expect(runCli(project, ["build"]).status).not.toBe(0);
+            expect(await warnings(dropped.root)).toHaveLength(1);
+            expect(await warnings(referenced.root)).toHaveLength(0);
         } finally {
-            removeCliProject(project);
+            stopDisplay();
         }
+    });
+
+    it("tears a column view over a JavaScript list model down while JavaScript runs when the app quits", async () => {
+        using project = createProject();
+        linkWorkspaceBindings(project.root);
+        project.write(
+            "src/index.tsx",
+            `import * as Gio from "@gtkx/gi/gio";
+            import * as GObject from "@gtkx/gi/gobject";
+            import * as Gtk from "@gtkx/gi/gtk";
+            import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+            import { GtkColumnView, GtkColumnViewColumn, GtkSignalListItemFactory } from "@gtkx/jsx/gtk";
+            import { createRoot, quit } from "@gtkx/react";
+            import { registerClass } from "@gtkx/runtime";
+            import { useMemo } from "react";
+            class NamesBase extends GObject.Object implements Gio.ListModelImpl {
+                names = ["Ada", "Grace", "Linus", "Margaret", "Barbara"].map((name) => Gtk.StringObject.new(name));
+                vfuncGetItemType(): bigint {
+                    return Gtk.StringObject.__type__;
+                }
+                vfuncGetNItems(): number {
+                    return this.names.length;
+                }
+                vfuncGetItem(position: number): GObject.Object | null {
+                    return this.names[position] ?? null;
+                }
+                vfuncDispose(): void {
+                    process.stdout.write("model disposed");
+                }
+            }
+            const Names = registerClass(NamesBase, { typeName: "ExampleNames", implements: [Gio.ListModel] });
+            const names = new Names();
+            const views = new Set<Gtk.ColumnView>();
+            const People = () => {
+                const model = useMemo(() => Gtk.NoSelection.new(names), []);
+                return (
+                    <AdwApplicationWindow onMap={() => setTimeout(quit, 300)}>
+                        <GtkColumnView ref={(view) => void (view && views.add(view))} model={model}>
+                            <GtkColumnViewColumn
+                                title="Name"
+                                factory={
+                                    <GtkSignalListItemFactory
+                                        onSetup={(cell) => (cell as Gtk.ColumnViewCell).setChild(new Gtk.Label())}
+                                        onBind={(cell) => {
+                                            const { child, item } = cell as Gtk.ColumnViewCell;
+                                            (child as Gtk.Label).label = (item as Gtk.StringObject).string;
+                                        }}
+                                    />
+                                }
+                            />
+                        </GtkColumnView>
+                    </AdwApplicationWindow>
+                );
+            };
+            createRoot().render(
+                <AdwApplication applicationId="org.gtkx.listmodelexit">
+                    <People />
+                </AdwApplication>
+            );`,
+        );
+        await invoke(["build", "--cwd", project.root]);
+        const stopDisplay = await startHeadlessDisplay(resolveHeadlessOptions({ size: "640x480" }));
+        try {
+            const { stdout, stderr } = await promisify(execFile)(
+                process.execPath,
+                [join(project.root, "dist/bundle.mjs")],
+                { timeout: 30_000 },
+            );
+
+            expect(stderr).not.toContain("still has children left");
+            expect(stdout).toBe("model disposed");
+        } finally {
+            stopDisplay();
+        }
+    });
+
+    it("quits after a render React discards placed a popover in a text view", async () => {
+        using project = createProject();
+        linkWorkspaceBindings(project.root);
+        project.write(
+            "src/index.tsx",
+            `import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+            import { GtkLabel, GtkPopover, GtkTextView } from "@gtkx/jsx/gtk";
+            import { createRoot, quit } from "@gtkx/react";
+            import { Suspense, use } from "react";
+            const pending = new Promise<never>(() => undefined);
+            const Suspended = () => use(pending);
+            createRoot().render(
+                <AdwApplication applicationId="org.gtkx.discardedpopover">
+                    <AdwApplicationWindow onMap={() => setTimeout(quit, 300)}>
+                        <Suspense fallback={<GtkLabel label="Loading" />}>
+                            <GtkTextView>
+                                <GtkPopover />
+                            </GtkTextView>
+                            <Suspended />
+                        </Suspense>
+                    </AdwApplicationWindow>
+                </AdwApplication>
+            );`,
+        );
+        await invoke(["build", "--cwd", project.root]);
+        const stopDisplay = await startHeadlessDisplay(resolveHeadlessOptions({ size: "640x480" }));
+        try {
+            const { stderr } = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+                timeout: 30_000,
+                killSignal: "SIGKILL",
+            });
+
+            expect(stderr).not.toContain("is not a child of");
+        } finally {
+            stopDisplay();
+        }
+    });
+
+    it("unmounts open menus and drop-downs whose models are elements without GTK warnings", async () => {
+        using project = createProject();
+        linkWorkspaceBindings(project.root);
+        project.write(
+            "src/index.tsx",
+            `import * as Gtk from "@gtkx/gi/gtk";
+            import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+            import { GMenu } from "@gtkx/jsx/gio";
+            import { GtkBox, GtkDropDown, GtkMenuButton, GtkPopoverMenu, GtkStringList } from "@gtkx/jsx/gtk";
+            import { createRoot, quit } from "@gtkx/react";
+            import { useEffect, useState } from "react";
+            const items = [{ section: [{ label: "Open", action: "win.open" }] }];
+            const Menus = () => {
+                const [step, setStep] = useState(0);
+                const next = () => setTimeout(() => setStep((current) => current + 1), 300);
+                useEffect(() => {
+                    if (step === 3) {
+                        setTimeout(quit, 300);
+                    }
+                }, [step]);
+                return (
+                    <GtkBox>
+                        {step === 0 && <GtkPopoverMenu menuModel={<GMenu items={items} />} visible onMap={next} />}
+                        {step === 1 && (
+                            <GtkMenuButton
+                                label="Menu"
+                                menuModel={<GMenu items={items} />}
+                                onMap={(button: Gtk.MenuButton) => {
+                                    button.popup();
+                                    next();
+                                }}
+                            />
+                        )}
+                        {step === 2 && (
+                            <GtkDropDown
+                                model={<GtkStringList strings={["alpha", "bravo"]} />}
+                                onMap={(dropDown: Gtk.DropDown) => {
+                                    dropDown.activate();
+                                    next();
+                                }}
+                            />
+                        )}
+                    </GtkBox>
+                );
+            };
+            createRoot().render(
+                <AdwApplication applicationId="org.gtkx.menuunmount">
+                    <AdwApplicationWindow>
+                        <Menus />
+                    </AdwApplicationWindow>
+                </AdwApplication>
+            );`,
+        );
+        await invoke(["build", "--cwd", project.root]);
+        const stopDisplay = await startHeadlessDisplay(resolveHeadlessOptions({ size: "640x480" }));
+        try {
+            const { stderr } = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+                timeout: 30_000,
+            });
+
+            expect(stderr).not.toMatch(/WARNING|CRITICAL/);
+        } finally {
+            stopDisplay();
+        }
+    });
+
+    it("registers element behaviors from a module the entry imports before @gtkx/react", async () => {
+        using project = createProject({ elements: { behaviors: "./src/elements.ts" } });
+        writeBehaviorsApp(project, "(labels) => { process.stdout.write(labels); setTimeout(quit, 100); }");
+        await invoke(["build", "--cwd", project.root]);
+        const stopDisplay = await startHeadlessDisplay(resolveHeadlessOptions({ size: "640x480" }));
+        try {
+            const { stdout } = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+                timeout: 30_000,
+            });
+
+            expect(stdout).toBe("Mon,Tue");
+        } finally {
+            stopDisplay();
+        }
+    });
+
+    it("names the library to declare when a build imports bindings the store lacks", async () => {
+        using project = createProject({ codegen: true, libraries: ["GLib-2.0"] });
+        project.write(
+            "src/index.ts",
+            `import { LanguageManager } from "@gtkx/gi/gtksource";
+            LanguageManager.getDefault();`,
+        );
+
+        await expect(invoke(["build", "--cwd", project.root])).rejects.toThrow(
+            'Add "GtkSource-5" to `libraries` in gtkx.config.ts',
+        );
+    });
+
+    it("points a project that reuses a binding store at the project generating it for a missing library", async () => {
+        using project = createProject({ libraries: ["Gst-1.0"] });
+        linkWorkspaceBindings(project.root);
+        project.write("src/index.ts", 'import { init } from "@gtkx/gi/gst";\ninit();');
+
+        const message = await invoke(["build", "--cwd", project.root]).then(
+            () => "",
+            (error: unknown) => (error instanceof Error ? error.message : String(error)),
+        );
+
+        expect(message).toContain('Add "Gst-1.0" to `libraries` in the project that generates the binding store');
+        expect(message).not.toContain("in gtkx.config.ts, then run");
+    });
+
+    it("names the package that loads a native addon a build cannot bundle, but emits addons imported with ?url", async () => {
+        using project = createProject();
+        const addon = "node_modules/@studio/hash-linux-x64-gnu/hash.linux-x64-gnu.node";
+        project.write(
+            "node_modules/@studio/hash-linux-x64-gnu/package.json",
+            JSON.stringify({ name: "@studio/hash-linux-x64-gnu", version: "1.0.0", main: "hash.linux-x64-gnu.node" }),
+        );
+        writeFileSync(join(project.root, addon), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0xff, 0xfe, 0x00]));
+        project.write(
+            "node_modules/@studio/hash/package.json",
+            JSON.stringify({ name: "@studio/hash", version: "1.0.0", main: "index.js" }),
+        );
+        project.write("node_modules/@studio/hash/index.js", 'module.exports = require("@studio/hash-linux-x64-gnu");');
+        project.write(
+            "src/index.ts",
+            `import addonPath from "@studio/hash-linux-x64-gnu/hash.linux-x64-gnu.node?url";
+            process.stdout.write(addonPath);`,
+        );
+
+        await invoke(["build", "--cwd", project.root]);
+        expect(readdirSync(join(project.root, "dist/assets")).some((name) => name.endsWith(".node"))).toBe(true);
+
+        project.write("src/index.ts", 'import { xxh64 } from "@studio/hash";\nprocess.stdout.write(String(xxh64));');
+        await expect(invoke(["build", "--cwd", project.root])).rejects.toThrow(
+            /@studio\/hash loads the native addon .*hash\.linux-x64-gnu\.node.*Additional native addons.*https:\/\/gtkx\.dev\/v2\/guide\/advanced-packaging#additional-native-addons/s,
+        );
+    });
+
+    it("types the asset imports a build accepts under a full library check", async () => {
+        using project = createProject();
+        project.write(
+            "tsconfig.json",
+            JSON.stringify({
+                compilerOptions: {
+                    module: "NodeNext",
+                    strict: true,
+                    skipLibCheck: false,
+                    lib: ["esnext"],
+                    types: ["node"],
+                    noEmit: true,
+                },
+                include: ["src"],
+            }),
+        );
+        project.write("src/gtkx-env.d.ts", '/// <reference types="@gtkx/cli/env" />');
+        project.write(
+            "src/index.ts",
+            `import "./theme.css";
+            import iconName from "../data/app.svg?icon";
+            import fontFamily from "../data/display.ttf?font";
+            import resourcePath from "../data/app.svg?resource";
+            import templatePath from "../data/template.txt?url";
+            import template from "../data/template.txt?raw";
+            import iconData from "../data/app.svg?inline";
+            import stylesheetPath from "./theme.css?url";
+            const values: string[] = [iconName, fontFamily, resourcePath, templatePath, template, iconData, stylesheetPath];
+            export const summary = [...values, import.meta.env.MODE, String(import.meta.hot === undefined)].join();`,
+        );
+        const tsc = fileURLToPath(new URL("../../../node_modules/.bin/tsc", import.meta.url));
+        const typecheck = async () => {
+            try {
+                await promisify(execFile)(tsc, ["-p", ".", "--pretty", "false"], {
+                    cwd: project.root,
+                    timeout: 180_000,
+                });
+                return "";
+            } catch (error) {
+                return String((error as { stdout?: unknown }).stdout);
+            }
+        };
+        expect(await typecheck()).toBe("");
+        project.write("src/logo.ts", 'export { default } from "../data/app.svg";');
+        expect(await typecheck()).toMatch(/^src\/logo\.ts\(1,25\): error TS2307: [^\n]*\n$/);
+    });
+
+    it("types the GSettings schemas the project imports, symlinked ones included, from declarations beside each", async () => {
+        using project = createProject();
+        const writeTsconfig = (compilerOptions: Record<string, unknown>) =>
+            project.write(
+                "tsconfig.json",
+                JSON.stringify({
+                    compilerOptions: { module: "NodeNext", strict: true, types: [], noEmit: true, ...compilerOptions },
+                    include: ["src", "tests"],
+                }),
+            );
+        const schema = (id: string) =>
+            `<schemalist>
+                <schema id="${id}" path="/${id.replaceAll(".", "/")}/">
+                    <key name="preview" type="b"><default>true</default></key>
+                </schema>
+            </schemalist>`;
+        const declarations = (path: string) => join(project.root, path.replace(".gschema.xml", ".gschema.d.xml.ts"));
+        const tsc = fileURLToPath(new URL("../../../node_modules/.bin/tsc", import.meta.url));
+        const typecheck = async () => {
+            try {
+                await promisify(execFile)(tsc, ["-p", ".", "--pretty", "false"], {
+                    cwd: project.root,
+                    timeout: 180_000,
+                });
+                return "";
+            } catch (error) {
+                return String((error as { stdout?: unknown }).stdout);
+            }
+        };
+        writeTsconfig({ allowArbitraryExtensions: true });
+        project.write("data/org.gtkx.example.gschema.xml", schema("org.gtkx.example"));
+        project.write("tests/fixtures/org.gtkx.example.fixture.gschema.xml", schema("org.gtkx.example.fixture"));
+        project.write("data/retired/org.gtkx.retired.gschema.xml", schema("org.gtkx.retired"));
+        project.write("data/retired/org.gtkx.custom.gschema.d.xml.ts", "export {};\n");
+        project.write("shared/org.gtkx.linked.gschema.xml", schema("org.gtkx.linked"));
+        project.write("unpacked/org.gtkx.example.gschema.xml", schema("org.gtkx.example"));
+        project.write(
+            "reference/org.gnome.desktop.interface.gschema.xml",
+            `<schemalist>
+                <schema id="org.gnome.desktop.interface" path="/org/gnome/desktop/interface/">
+                    <key name="toolbar-style" enum="org.gnome.desktop.GDesktopToolbarStyle">
+                        <default>'both-horiz'</default>
+                    </key>
+                </schema>
+            </schemalist>`,
+        );
+        symlinkSync("../shared/org.gtkx.linked.gschema.xml", join(project.root, "data/org.gtkx.linked.gschema.xml"));
+        project.write(
+            "src/linked.ts",
+            `import schema from "../data/org.gtkx.linked.gschema.xml";
+            export const id: "org.gtkx.linked" = schema.id;`,
+        );
+        project.write(
+            "src/index.ts",
+            `import schema from "../data/org.gtkx.example.gschema.xml";
+            export const id: "org.gtkx.example" = schema.id;
+            export const preview: "b" = schema.keys.preview;`,
+        );
+        project.write("src/retired.ts", 'export { default } from "../data/retired/org.gtkx.retired.gschema.xml";');
+        project.write(
+            "tests/fixture.ts",
+            `import schema from "./fixtures/org.gtkx.example.fixture.gschema.xml";
+            export const id: "org.gtkx.example.fixture" = schema.id;`,
+        );
+
+        expect(await invoke(["codegen", "--cwd", project.root])).not.toContain("allowArbitraryExtensions");
+        expect(existsSync(declarations("data/retired/org.gtkx.retired.gschema.xml"))).toBe(true);
+        expect(existsSync(declarations("unpacked/org.gtkx.example.gschema.xml"))).toBe(false);
+        expect(existsSync(declarations("reference/org.gnome.desktop.interface.gschema.xml"))).toBe(false);
+        expect(await typecheck()).toBe("");
+
+        project.write("src/typo.ts", 'export { default } from "../dta/org.gtkx.example.gschema.xml";');
+        expect(await typecheck()).toMatch(/^src\/typo\.ts\(1,25\): error TS2307: [^\n]*\n$/);
+
+        unlinkSync(join(project.root, "src/typo.ts"));
+        unlinkSync(join(project.root, "src/retired.ts"));
+        writeTsconfig({});
+        expect(await invoke(["codegen", "--cwd", project.root])).toContain("allowArbitraryExtensions");
+        expect(existsSync(declarations("data/retired/org.gtkx.retired.gschema.xml"))).toBe(false);
+        expect(existsSync(join(project.root, "data/retired/org.gtkx.custom.gschema.d.xml.ts"))).toBe(true);
+        expect(existsSync(declarations("data/org.gtkx.example.gschema.xml"))).toBe(true);
+    });
+
+    it("types and bundles the installed GSettings schemas settingsSchemas lists, without a copy of them", async () => {
+        using project = createProject({ settingsSchemas: ["org.gtkx.desktop.interface"] });
+        using system = mkdtempDisposableSync(join(tmpdir(), "gtkx-system-schemas-"));
+        linkWorkspaceBindings(project.root);
+        writeFileSync(
+            join(system.path, "org.gtkx.desktop.gschema.xml"),
+            `<schemalist>
+                <schema id="org.gtkx.desktop.interface" path="/org/gtkx/desktop/interface/">
+                    <key name="color-scheme" enum="org.gtkx.desktop.ColorScheme"><default>'prefer-light'</default></key>
+                    <key name="font-name" type="s"><default>'Sans 10'</default></key>
+                </schema>
+                <schema id="org.gtkx.desktop.unrelated" path="/org/gtkx/desktop/unrelated/">
+                    <key name="mode" type="s"><default>'none'</default></key>
+                </schema>
+            </schemalist>`,
+        );
+        writeFileSync(
+            join(system.path, "org.gtkx.desktop.enums.xml"),
+            `<schemalist>
+                <enum id="org.gtkx.desktop.ColorScheme">
+                    <value nick="default" value="0"/>
+                    <value nick="prefer-dark" value="1"/>
+                    <value nick="prefer-light" value="2"/>
+                </enum>
+            </schemalist>`,
+        );
+        await promisify(execFile)("glib-compile-schemas", [system.path]);
+        vi.stubEnv("GSETTINGS_SCHEMA_DIR", system.path);
+        project.write(
+            "tsconfig.json",
+            JSON.stringify({
+                compilerOptions: { module: "NodeNext", strict: true, types: [], noEmit: true },
+                files: ["node_modules/.gtkx/env.d.ts"],
+                include: ["types"],
+            }),
+        );
+        project.write(
+            "types/desktop.ts",
+            `import desktop from "gsettings:org.gtkx.desktop.interface";
+            export const kind: "enum" = desktop.keys["color-scheme"];
+            export const preferDark: 1 = desktop.values["color-scheme"]["prefer-dark"];`,
+        );
+        project.write(
+            "src/index.ts",
+            `import { Settings } from "@gtkx/gi/gio";
+            import desktop from "gsettings:org.gtkx.desktop.interface";
+            const scheme = new Settings({ schemaId: desktop.id }).getEnum("color-scheme");
+            process.stdout.write(JSON.stringify([scheme, desktop.values["color-scheme"]["prefer-light"]]));`,
+        );
+        const tsc = fileURLToPath(new URL("../../../node_modules/.bin/tsc", import.meta.url));
+        const typecheck = async () => {
+            try {
+                await promisify(execFile)(tsc, ["-p", ".", "--pretty", "false"], {
+                    cwd: project.root,
+                    timeout: 180_000,
+                });
+                return "";
+            } catch (error) {
+                return String((error as { stdout?: unknown }).stdout);
+            }
+        };
+
+        await invoke(["codegen", "--cwd", project.root]);
+        expect(await typecheck()).toBe("");
+        project.write(
+            "types/missing.ts",
+            'import desktop from "gsettings:org.gtkx.desktop.interface";\nexport const kind = desktop.keys.missing;',
+        );
+        expect(await typecheck()).toMatch(/^types\/missing\.ts\(2,34\): error TS2339: [^\n]*\n$/);
+
+        await invoke(["build", "--cwd", project.root]);
+        const result = await promisify(execFile)(process.execPath, [join(project.root, "dist/bundle.mjs")], {
+            env: { ...process.env, GSETTINGS_BACKEND: "memory" },
+            timeout: 30_000,
+        });
+        expect(JSON.parse(result.stdout)).toEqual([2, 2]);
+        expect(
+            readdirSync(join(project.root, "dist")).filter(
+                (name) => name.endsWith(".gschema.xml") || name === "gschemas.compiled",
+            ),
+        ).toEqual([]);
+
+        project.write(
+            "gtkx.config.ts",
+            `export default ${JSON.stringify({
+                applicationId: "org.gtkx.example",
+                codegen: false,
+                agents: { reference: false, rules: false },
+                settingsSchemas: ["org.gtkx.desktop.missing"],
+            })};`,
+        );
+        await expect(invoke(["codegen", "--cwd", project.root])).rejects.toThrow();
+    });
+
+    it("types identical copies of a GSettings schema and rejects differing copies", async () => {
+        using project = createProject();
+        project.write(
+            "tsconfig.json",
+            JSON.stringify({
+                compilerOptions: {
+                    module: "NodeNext",
+                    strict: true,
+                    skipLibCheck: false,
+                    allowArbitraryExtensions: true,
+                    types: [],
+                    noEmit: true,
+                },
+                include: ["src"],
+            }),
+        );
+        const schema = (key: string) =>
+            `<schemalist>
+                <schema id="org.gtkx.example" path="/org/gtkx/example/">
+                    <key name="${key}" type="b"><default>true</default></key>
+                </schema>
+            </schemalist>`;
+        for (const chapter of ["editor", "viewer", "linked"]) {
+            project.write(
+                `src/${chapter}/settings.ts`,
+                `import schema from "./data/org.gtkx.example.gschema.xml";\nexport const id: "org.gtkx.example" = schema.id;`,
+            );
+        }
+        project.write("src/editor/data/org.gtkx.example.gschema.xml", schema("preview"));
+        project.write("src/viewer/data/org.gtkx.example.gschema.xml", schema("preview"));
+        symlinkSync("../editor/data", join(project.root, "src/linked/data"), "dir");
+        const tsc = fileURLToPath(new URL("../../../node_modules/.bin/tsc", import.meta.url));
+
+        await invoke(["codegen", "--cwd", project.root]);
+        await promisify(execFile)(tsc, ["-p", "."], { cwd: project.root, timeout: 180_000 });
+
+        project.write("src/viewer/data/org.gtkx.example.gschema.xml", schema("sidebar"));
+        await expect(invoke(["codegen", "--cwd", project.root])).rejects.toThrow();
+    });
+
+    it("bundles stylesheets imported with ?resource, warning about unbundled url() targets, while a slower Vite plugin resolves another import", async () => {
+        using project = createProject();
+        linkWorkspaceBindings(project.root);
+        for (const name of ["base", "dark"]) {
+            project.write(`data/${name}.css`, `.${name} { color: red; }`);
+        }
+        project.write(
+            "data/style.css",
+            `@import url("base.css");
+            .style { color: red; background-image: url("missing.png"); }`,
+        );
+        project.write(
+            "vite.config.ts",
+            `export default {
+                plugins: [{
+                    name: "slow-resolve",
+                    enforce: "pre",
+                    async resolveId(source) {
+                        if (source.includes("/style.css") && !source.includes("?resource")) {
+                            await new Promise((resolve) => setTimeout(resolve, 500));
+                        }
+                        return null;
+                    },
+                }],
+            };`,
+        );
+        project.write("src/dark.ts", 'export { default } from "../data/dark.css?resource";');
+        project.write(
+            "src/index.ts",
+            `import base from "../data/base.css?resource";
+            import style from "../data/style.css?resource";
+            import dark from "./dark.ts";
+            export const paths = [base, style, dark];`,
+        );
+
+        const output = await invoke(["build", "--cwd", project.root]);
+
+        expect(readFileSync(join(project.root, "dist/bundle.mjs"), "utf8")).toContain(
+            "/org/gtkx/example/data/style.css",
+        );
+        expect(output.split("\n").filter((line) => line.includes("/org/gtkx/example/data/"))).toEqual([
+            expect.stringContaining("/org/gtkx/example/data/missing.png"),
+        ]);
     });
 });

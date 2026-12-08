@@ -2,12 +2,18 @@ import { sanitizeTypeIdentifier } from "@gtkx/utils";
 import type { CArrayType, TypeId } from "../../gir/type-id.js";
 import type { GirType } from "../../gir/type.js";
 import type { ModuleContext } from "../../writer/context.js";
+import { inoutHandleIndirection } from "../../analysis/inout-handle.js";
+import { underlyingType } from "../../analysis/type-shape.js";
 import { type GirParameter, isCallerAllocatedOut, isInoutParameter } from "../../gir/parameter.js";
+import { isBoxedRecord } from "../../gir/record.js";
+import { EXTERNAL_CALLER_ALLOCATORS } from "../../gir/external-namespaces.js";
+import { isAbstractClass } from "./constructor-props.js";
 import { recordInlineSize } from "./record-layout.js";
 import { isConstructibleRecord } from "./value-marshalable.js";
 
 type TypeName = { namespaceName: string; typeName: string };
-type CallerOutAllocation = TypeName & ({ strategy: "construct" } | { strategy: "allocate"; size: number });
+type CallerOutAllocation = TypeName &
+    ({ strategy: "construct" } | { strategy: "boxed"; size: number } | { strategy: "factory"; factory: string });
 
 const isHandlePassedInPlace = (context: ModuleContext, parameter: GirParameter): boolean => {
     if (parameter.direction !== "out" && parameter.direction !== "inout") {
@@ -15,24 +21,14 @@ const isHandlePassedInPlace = (context: ModuleContext, parameter: GirParameter):
     }
 
     return (
-        (parameter.callerAllocates || parameter.direction === "inout") &&
+        (parameter.callerAllocates || inoutHandleIndirection(context.library, parameter) === 1) &&
         parameter.type !== undefined &&
         isHandlePassing(context, parameter.type)
     );
 };
 
-const underlyingType = (context: ModuleContext, ref: TypeId): GirType | undefined => {
-    const type = context.library.typeFor(ref);
-
-    if (type?.kind !== "alias") {
-        return type;
-    }
-
-    return type.value.target === undefined ? undefined : underlyingType(context, type.value.target);
-};
-
 const underlyingParamKind = (context: ModuleContext, parameter: GirParameter): GirType["kind"] | undefined =>
-    parameter.type === undefined ? undefined : underlyingType(context, parameter.type)?.kind;
+    parameter.type === undefined ? undefined : underlyingType(context.library, parameter.type)?.kind;
 
 const resolvedTypeName = (context: ModuleContext, ref: TypeId | undefined): TypeName | undefined => {
     let current = ref;
@@ -62,21 +58,33 @@ const recordCallerOutAllocation = (
         return undefined;
     }
 
+    if (isBoxedRecord(type.value) && type.namespace.sharedLibrary !== undefined) {
+        return { ...name, strategy: "boxed", size };
+    }
+
     return isConstructibleRecord(context, type.namespace.name, type.value)
         ? { ...name, strategy: "construct" }
-        : { ...name, strategy: "allocate", size };
+        : undefined;
 };
 
 const callerOutAllocation = (context: ModuleContext, parameter: GirParameter): CallerOutAllocation | undefined => {
     const name = resolvedTypeName(context, parameter.type);
-    const type = parameter.type === undefined ? undefined : underlyingType(context, parameter.type);
+    const type = parameter.type === undefined ? undefined : underlyingType(context.library, parameter.type);
 
     if (name === undefined || type === undefined) {
         return undefined;
     }
 
+    const factory = EXTERNAL_CALLER_ALLOCATORS.get(`${name.namespaceName}.${name.typeName}`);
+
+    if (factory !== undefined) {
+        return { ...name, strategy: "factory", factory };
+    }
+
     if (type.kind === "class") {
-        return { ...name, strategy: "construct" };
+        return isAbstractClass(context, type.value, type.namespace.name)
+            ? undefined
+            : { ...name, strategy: "construct" };
     }
 
     return type.kind === "record" ? recordCallerOutAllocation(context, name, type) : undefined;
@@ -91,14 +99,19 @@ const renderCallerOutInstance = (context: ModuleContext, parameter: GirParameter
 
     const classExpression = context.qualify(allocation.namespaceName, sanitizeTypeIdentifier(allocation.typeName));
 
+    if (allocation.strategy === "factory") {
+        return `${classExpression}.${allocation.factory}()`;
+    }
+
     if (allocation.strategy === "construct") {
         return `new ${classExpression}()`;
     }
 
     context.addRuntimeImport("alloc");
+    context.addRuntimeImport("getClassType");
     context.addRuntimeImport("wrapHandle");
 
-    return `wrapHandle(alloc(${String(allocation.size)}), ${classExpression})`;
+    return `wrapHandle(alloc(${String(allocation.size)}, getClassType(${classExpression})), ${classExpression})`;
 };
 
 const isCollectibleCallerOut = (context: ModuleContext, parameter: GirParameter): boolean =>
@@ -109,7 +122,7 @@ const hasInlineElementStride = (context: ModuleContext, array: CArrayType): bool
         return false;
     }
 
-    const element = underlyingType(context, array.element);
+    const element = underlyingType(context.library, array.element);
 
     if (element === undefined) {
         return false;
@@ -144,12 +157,27 @@ const hasInlineElementStride = (context: ModuleContext, array: CArrayType): bool
     }
 };
 
+const isGArrayCallerOut = (context: ModuleContext, parameter: GirParameter): boolean => {
+    const type = underlyingType(context.library, parameter.type);
+    return isCallerAllocatedOut(parameter) && type?.kind === "list" && type.flavor === "garray";
+};
+
+const isSizedArrayCallerOut = (context: ModuleContext, parameter: GirParameter): boolean => {
+    const type = underlyingType(context.library, parameter.type);
+    return (
+        isCallerAllocatedOut(parameter) &&
+        type?.kind === "carray" &&
+        type.lengthParameterIndex !== undefined &&
+        hasInlineElementStride(context, type)
+    );
+};
+
 const isFixedArrayCallerOut = (context: ModuleContext, parameter: GirParameter): boolean => {
     if (!isCallerAllocatedOut(parameter)) {
         return false;
     }
 
-    const type = parameter.type === undefined ? undefined : underlyingType(context, parameter.type);
+    const type = parameter.type === undefined ? undefined : underlyingType(context.library, parameter.type);
 
     return (
         type?.kind === "carray" &&
@@ -164,7 +192,9 @@ const isAllocatableCallerOut = (context: ModuleContext, parameter: GirParameter)
     underlyingParamKind(context, parameter) === "record" && isCollectibleCallerOut(context, parameter);
 
 const isRecordInout = (context: ModuleContext, parameter: GirParameter): boolean =>
-    isInoutParameter(parameter) && underlyingParamKind(context, parameter) === "record";
+    isInoutParameter(parameter) &&
+    underlyingParamKind(context, parameter) === "record" &&
+    inoutHandleIndirection(context.library, parameter) === 1;
 
 const isHandlePassing = (context: ModuleContext, ref: TypeId): boolean => {
     const type = context.library.typeFor(ref);
@@ -203,17 +233,27 @@ const isGObjectTypeNamed = (context: ModuleContext, ref: TypeId, typeName: strin
 const isClosureType = (context: ModuleContext, ref: TypeId): boolean => isGObjectTypeNamed(context, ref, "Closure");
 const isValueType = (context: ModuleContext, ref: TypeId): boolean => isGObjectTypeNamed(context, ref, "Value");
 const isValueTypeName = (name: TypeName): boolean => name.namespaceName === "GObject" && name.typeName === "Value";
+const isBytesTypeName = (name: TypeName): boolean => name.namespaceName === "GLib" && name.typeName === "Bytes";
+
+const isBytesType = (context: ModuleContext, ref: TypeId): boolean => {
+    const name = context.library.nameFor(ref);
+
+    return name !== undefined && isBytesTypeName(name);
+};
 
 export {
     isAllocatableCallerOut,
+    isBytesType,
+    isBytesTypeName,
     isClosureType,
     isValueType,
     isValueTypeName,
     isHandlePassedInPlace,
     isCollectibleCallerOut,
     isFixedArrayCallerOut,
+    isSizedArrayCallerOut,
+    isGArrayCallerOut,
     isRecordInout,
     isHandlePassing,
     renderCallerOutInstance,
-    underlyingType,
 };

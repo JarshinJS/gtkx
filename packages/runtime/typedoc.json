@@ -1,17 +1,17 @@
 {
     "intentionallyNotExported": [
-        "ApplicationLike",
-        "ByteArrayInput",
         "EmitArg",
         "ErrorLike",
         "FinishResult",
         "InterfaceLayout",
         "MixinReceiver",
-        "ParsedValue",
-        "RegisterClassOptions",
-        "RegisteredClass",
+        "NativeIdentityKeys",
+        "PropertySpec",
+        "RegisteredConstructorArgs",
+        "RegisteredInstance",
+        "RegisteredParts",
+        "SignalBaseInstance",
         "SignalConnectSpec",
-        "SignalConnectable",
         "T",
         "TrimmedFinish",
         "VfuncRegistry"

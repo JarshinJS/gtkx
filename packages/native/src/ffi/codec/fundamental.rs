@@ -1,38 +1,65 @@
 use anyhow::bail;
 
 use super::prelude::*;
-use crate::ffi::library_cache::FfiCache;
-use crate::handle::{Fundamental, Handle, RefFn, UnrefFn};
+use crate::api::vtable::query_type;
+use crate::ffi::lifecycle::{FunctionResolver, TypeResolver};
+use crate::handle::{Fundamental, Handle, HandleClass, RefFn, UnrefFn};
 
 #[derive(Debug, Clone)]
 pub struct FundamentalCodec {
     pub ownership: Ownership,
-    pub shared_library: String,
-    pub ref_fn_name: String,
-    pub unref_fn_name: String,
+    pub ref_resolver: Option<FunctionResolver>,
+    pub unref_resolver: Option<FunctionResolver>,
+    pub unref_label: String,
     pub caller_allocated: bool,
     pub inline: bool,
+    pub value_safe: bool,
+    pub type_resolver: Option<TypeResolver>,
 }
 
 impl FundamentalCodec {
     pub fn lookup_fns(&self) -> anyhow::Result<(Option<RefFn>, Option<UnrefFn>)> {
-        FfiCache::with(|state| {
-            state.lookup_fundamental_fns(
-                &self.shared_library,
-                &self.ref_fn_name,
-                &self.unref_fn_name,
-            )
-        })
+        let ref_fn = self
+            .ref_resolver
+            .as_ref()
+            .map(|resolver| unsafe { resolver.get::<RefFn>() })
+            .transpose()?;
+        let unref_fn = self
+            .unref_resolver
+            .as_ref()
+            .map(|resolver| unsafe { resolver.get::<UnrefFn>() })
+            .transpose()?;
+        anyhow::ensure!(
+            ref_fn.is_some() || unref_fn.is_none(),
+            "Fundamental type declares unref '{}' without a ref function; a wrapper built from it would release a reference it never took",
+            self.unref_label
+        );
+        Ok((ref_fn, unref_fn))
     }
 
-    fn wrap_ptr(&self, ptr: *mut c_void) -> anyhow::Result<Handle> {
+    /// The instance size of the declared type, which bounds every instance of it or of a subtype.
+    /// A fundamental whose type is not instantiatable, such as `GVariant`, has none.
+    fn instance_size(&self) -> anyhow::Result<Option<usize>> {
+        let type_ = self
+            .type_resolver
+            .as_ref()
+            .map(TypeResolver::get)
+            .transpose()?
+            .flatten();
+        Ok(type_
+            .and_then(query_type)
+            .map(|query| query.instance_size as usize)
+            .filter(|&size| size > 0))
+    }
+
+    fn wrap(&self, ptr: *mut c_void, transfer: Ownership) -> anyhow::Result<Handle> {
         let (ref_fn, unref_fn) = self.lookup_fns()?;
-        let fundamental = if self.ownership.is_full() {
+        let fundamental = if transfer.is_full() {
             unsafe { Fundamental::from_glib_full(ptr, unref_fn) }
         } else {
             unsafe { Fundamental::from_glib_none(ptr, ref_fn, unref_fn) }
         };
-        Ok(fundamental.into())
+        Ok(Handle::from(fundamental).with_declared_bytes(self.instance_size()?))
     }
 }
 
@@ -41,14 +68,45 @@ impl Encoder for FundamentalCodec {
         "Fundamental"
     }
 
-    fn transfer_release(&self) -> Option<ffi::ReleaseKind> {
-        if self.ownership.is_borrowed() {
-            return None;
-        }
-        let Ok((Some(_), Some(unref_fn))) = self.lookup_fns() else {
-            return None;
+    /// The release function the codec is about to call is the exact primitive here: a fundamental
+    /// need not be a `GTypeInstance` at all, so reading a `GType` out of an arbitrary fundamental
+    /// pointer would itself be the unsafe act the check exists to prevent.
+    fn check_instance(&self, handle: &Handle) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(
+                handle.class(),
+                HandleClass::Fundamental | HandleClass::Opaque
+            ),
+            "Expected an instance of the fundamental type released by {}, got a {:?} handle",
+            self.unref_label,
+            handle.class()
+        );
+
+        let (Some(expected), Some(actual)) = (self.lookup_fns()?.1, handle.fundamental_unref_fn())
+        else {
+            return Ok(());
         };
-        Some(ffi::ReleaseKind::Fundamental(unref_fn))
+        anyhow::ensure!(
+            std::ptr::fn_addr_eq(expected, actual),
+            "Expected an instance of the fundamental type released by {}, got one released by a different function",
+            self.unref_label
+        );
+
+        Ok(())
+    }
+
+    fn owned_release(&self) -> anyhow::Result<Option<ffi::ReleaseKind>> {
+        if self.ownership.is_borrowed() {
+            return Ok(None);
+        }
+        Ok(self.lookup_fns()?.1.map(ffi::ReleaseKind::Function))
+    }
+
+    fn transfer_release(&self) -> anyhow::Result<Option<ffi::ReleaseKind>> {
+        if self.ownership.is_borrowed() || self.lookup_fns()?.0.is_none() {
+            return Ok(None);
+        }
+        self.owned_release()
     }
 
     unsafe fn ref_for_transfer(&self, ptr: *mut c_void) -> anyhow::Result<*mut c_void> {
@@ -69,7 +127,10 @@ impl Decoder for FundamentalCodec {
 
     fn decode_call<'e>(&self, env: &'e Env, stash: &ffi::Stash) -> anyhow::Result<Unknown<'e>> {
         self.decode_call_non_null(env, stash, "Fundamental", |ptr| {
-            Ok(value::handle_to_unknown(env, self.wrap_ptr(ptr)?)?)
+            Ok(value::handle_to_unknown(
+                env,
+                self.wrap(ptr, self.ownership)?,
+            )?)
         })
     }
 
@@ -77,17 +138,11 @@ impl Decoder for FundamentalCodec {
         if self.caller_allocated {
             return Ok(value::handle_to_unknown(
                 env,
-                Handle::from_glib_borrow(ptr),
+                Handle::from_glib_borrow(ptr).with_declared_bytes(self.instance_size()?),
             )?);
         }
 
-        let (ref_fn, unref_fn) = self.lookup_fns()?;
-        let fundamental = if transfer.is_full() {
-            unsafe { Fundamental::from_glib_full(ptr, unref_fn) }
-        } else {
-            unsafe { Fundamental::from_glib_none(ptr, ref_fn, unref_fn) }
-        };
-        Ok(value::handle_to_unknown(env, fundamental.into())?)
+        Ok(value::handle_to_unknown(env, self.wrap(ptr, transfer)?)?)
     });
 }
 
@@ -110,8 +165,9 @@ impl PtrWriter for FundamentalCodec {
                 slot,
                 value,
                 "Fundamental field write",
+                |handle| Encoder::check_instance(self, handle),
                 |new_ptr| unsafe { ref_fn.map_or(new_ptr, |f| f(new_ptr)) },
-                ref_fn.and(unref_fn).map(ffi::ReleaseKind::Fundamental),
+                ref_fn.and(unref_fn).map(ffi::ReleaseKind::Function),
             );
         }
         swap_owned_slot(
@@ -119,6 +175,7 @@ impl PtrWriter for FundamentalCodec {
             value,
             init,
             "Fundamental field write",
+            |handle| Encoder::check_instance(self, handle),
             |new_ptr| unsafe { ref_fn.map_or(new_ptr, |f| f(new_ptr)) },
             |old_ptr| unsafe {
                 if let Some(unref_fn) = unref_fn {

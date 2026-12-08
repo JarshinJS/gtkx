@@ -111,12 +111,7 @@ const PLAN_POLICY: GlPlanPolicy = {
 
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
-const GROUP_BEARING_PARAM_KINDS: Set<ParamPlan["kind"]> = new Set([
-    "scalar",
-    "array-in",
-    "ref-out",
-    "ref-array-out",
-]);
+const GROUP_BEARING_PARAM_KINDS: Set<ParamPlan["kind"]> = new Set(["scalar", "array-in", "ref-out", "ref-array-out"]);
 
 const GL_SELECTION: GlSelection = { api: "gl", version: 4.6, profile: "core" };
 
@@ -133,8 +128,8 @@ const enumLiteral = (token: GlEnum): string | undefined => {
         return undefined;
     }
 
-    if (value > MAX_SAFE) {
-        return undefined;
+    if (value > MAX_SAFE || value < -MAX_SAFE) {
+        return /^0[xX]/.test(text) ? `0x${text.slice(2).toLowerCase()}n` : `${text}n`;
     }
 
     if (/^0[xX]/.test(text)) {
@@ -214,6 +209,10 @@ const planSelectedCommand = (registry: ReturnType<typeof loadGlRegistry>, name: 
 
     if (OVERRIDE_OWNED.has(name)) {
         return { command: name, reason: "override-owned" };
+    }
+
+    if (name === "glGetDebugMessageLog") {
+        return { command: name, reason: "unsupported-shape" };
     }
 
     const plan = planCommand(command, PLAN_POLICY);

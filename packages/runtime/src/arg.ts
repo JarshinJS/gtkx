@@ -1,4 +1,4 @@
-import type { Descriptor } from "@gtkx/native";
+import type { Descriptor } from "./descriptor-types.js";
 
 /** How one argument of a native call or signal emission is marshalled and which way it flows. */
 type Arg = {
@@ -12,7 +12,10 @@ type Arg = {
     isConsumed?: boolean;
     /** When true, the argument is a `GValue` the callee fills in, packed into the result as what it holds. */
     isUnpacked?: boolean;
-    /** When true, the caller must provide the argument: `undefined` is rejected instead of reaching C as `NULL`. */
+    /**
+     * When true, the caller must provide the argument: `undefined` is rejected instead of reaching
+     * C as `NULL`, and so is `null` for a type that reaches C as a pointer.
+     */
     isRequired?: boolean;
 };
 

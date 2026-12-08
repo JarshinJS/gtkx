@@ -1,20 +1,18 @@
-import type * as GObject from "@gtkx/gi/gobject";
-import type { SignalHandler } from "@gtkx/runtime";
+import { offSignal, onSignal, type SignalHandler } from "@gtkx/runtime";
 import { useCallback, useRef, useSyncExternalStore } from "react";
-import { type RefProp, resolveRefProp } from "../utils/ref-prop.js";
 
-type ObjectValueCache<T extends GObject.Object, V> = {
+type ObjectValueCache<T extends object, V> = {
     object: T | null;
     signal: string;
     value: V;
 };
 
-function useObjectValue<T extends GObject.Object, V>(
-    object: RefProp<T>,
+function useObjectValue<T extends object, V>(
+    object: T | null | undefined,
     signal: string,
     read: (object: T | null) => V,
 ): V {
-    const resolved = resolveRefProp(object);
+    const resolved = object ?? null;
     const cacheRef = useRef<ObjectValueCache<T, V> | null>(null);
 
     const subscribe = useCallback(
@@ -28,9 +26,12 @@ function useObjectValue<T extends GObject.Object, V>(
                 onStoreChange();
             };
 
-            resolved.on(signal, handler);
+            onSignal(resolved, signal, handler);
+            cacheRef.current = null;
 
-            return () => resolved.off(signal, handler);
+            return () => {
+                offSignal(resolved, signal, handler);
+            };
         },
         [resolved, signal],
     );

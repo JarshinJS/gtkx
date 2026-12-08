@@ -2,9 +2,11 @@ import * as Gdk from "@gtkx/gi/gdk";
 import * as Gtk from "@gtkx/gi/gtk";
 import { EDITABLE_ROLES, type EditableTarget, getEditableDelegate, isEditable, readEditableText } from "../editable.js";
 import { formatRoleList } from "../role-helpers.js";
-import { getWidgetSelection } from "../widget-accessible-properties.js";
+import type { UserEventState } from "./state.js";
 import { callBooleanGetter } from "../widget-getters.js";
 import { wrapEvent } from "./event-wrapper.js";
+import { applyKeyActions, characterActions, followKeyFocus, parseTypedInput, type TypedStep } from "./keyboard.js";
+import { usageError } from "../usage-error.js";
 
 type SignalWatchTarget = {
     on(signal: string, handler: (...args: unknown[]) => unknown, isAfter?: boolean): unknown;
@@ -28,9 +30,9 @@ const CLEAR_REFUSED = "Cannot clear element: the widget refuses to delete part o
 const SELECTION_DELETE_COUNT = 1;
 const SINGLE_CHARACTER_LENGTH = 1;
 const TEXT_END_POSITION = -1;
+const SHORTCUT_MODIFIERS = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.META_MASK;
 
 const isWidgetEditable = (widget: Gtk.Widget): boolean => callBooleanGetter(widget, "getEditable") ?? true;
-const readSelection = (widget: EditableTarget): string => getWidgetSelection(widget) ?? "";
 const hasSelectedText = (widget: Gtk.Editable): boolean => widget.getSelectionBounds()[0];
 
 const getDelegateText = (widget: Gtk.Editable): Gtk.Text | null => {
@@ -43,16 +45,6 @@ const getSelectionLength = (buffer: Gtk.TextBuffer): number => {
     const [isSelected, start, end] = buffer.getSelectionBounds();
 
     return isSelected ? end.getOffset() - start.getOffset() : 0;
-};
-
-const deleteSelection = (widget: EditableTarget): void => {
-    if (widget instanceof Gtk.TextView) {
-        widget.getBuffer().deleteSelection(false, true);
-
-        return;
-    }
-
-    widget.deleteSelection();
 };
 
 const focusPlainEditable = (widget: Gtk.Editable): void => {
@@ -90,22 +82,36 @@ const focusEditable = (widget: EditableTarget): void => {
     }
 };
 
+const runTextBufferUserAction = (buffer: Gtk.TextBuffer, action: () => void): void => {
+    try {
+        buffer.beginUserAction();
+        action();
+    } finally {
+        buffer.endUserAction();
+    }
+};
+
 const insertTextViewText = (widget: Gtk.TextView, text: string, kind: InsertKind): void => {
     const buffer = widget.getBuffer();
     const length = getSelectionLength(buffer);
-    buffer.beginUserAction();
+    const isSeparateInsertion = kind === "typing" && length > SINGLE_CHARACTER_LENGTH;
+    const insert = (): void => {
+        widget.emit("insert-at-cursor", text);
+    };
 
-    if (length > 0) {
-        widget.emit("delete-from-cursor", Gtk.DeleteType.CHARS, SELECTION_DELETE_COUNT);
-
-        if (kind === "typing" && length > SINGLE_CHARACTER_LENGTH) {
-            buffer.endUserAction();
-            buffer.beginUserAction();
+    runTextBufferUserAction(buffer, () => {
+        if (length > 0) {
+            widget.emit("delete-from-cursor", Gtk.DeleteType.CHARS, SELECTION_DELETE_COUNT);
         }
-    }
 
-    widget.emit("insert-at-cursor", text);
-    buffer.endUserAction();
+        if (!isSeparateInsertion) {
+            insert();
+        }
+    });
+
+    if (isSeparateInsertion) {
+        runTextBufferUserAction(buffer, insert);
+    }
 };
 
 const insertDelegateText = (target: Gtk.Text, text: string): void => {
@@ -126,7 +132,7 @@ const insertPlainText = (widget: Gtk.Editable, text: string): void => {
     }
 
     const position = widget.getPosition();
-    const newPosition = widget.insertText(text, text.length, position);
+    const newPosition = widget.insertText(text, -1, position);
     widget.setPosition(newPosition);
 };
 
@@ -177,10 +183,6 @@ const applyInitialSelection = (widget: EditableTarget, options: TypeOptions): vo
     widget.selectRegion(start, end);
 };
 
-const writeClipboardText = (widget: Gtk.Widget, text: string): void => {
-    widget.getClipboard().set(text);
-};
-
 const resetClipboard = (): void => {
     Gdk.Display.getDefault()?.getClipboard().setContent(null);
 };
@@ -188,34 +190,49 @@ const resetClipboard = (): void => {
 const runEditableEvent = (
     widget: Gtk.Widget,
     failure: string,
-    action: (editable: EditableTarget) => void,
+    action: (editable: EditableTarget) => void | Promise<void>,
 ): Promise<void> =>
     wrapEvent(widget, () => {
         if (!isEditable(widget)) {
-            throw new Error(`${failure}: ${EDITABLE_REQUIRED}`);
+            throw usageError(new Error(`${failure}: ${EDITABLE_REQUIRED}`));
         }
 
-        action(widget);
+        return action(widget);
     });
 
-/**
- * Focuses the widget unless `shouldFocus` is false, applies any initial selection, and inserts the
- * text at the cursor, deleting the text the widget has selected first, the way typing over a
- * selection does in GTK4. Focusing works the way clicking into the widget does, leaving its text
- * unselected: a `Gtk.Editable` takes its caret to the end of its text, a `Gtk.TextView` keeps the
- * caret where it stands, and the replaced text stays on the widget's undo stack either way.
- *
- * @throws When the widget is neither a Gtk.Editable nor a Gtk.TextView.
- */
-const type = (widget: Gtk.Widget, text: string, options?: TypeOptions): Promise<void> =>
-    runEditableEvent(widget, "Cannot type into element", (editable) => {
+const typeStep = async (widget: Gtk.Widget, state: UserEventState, step: TypedStep): Promise<void> => {
+    if ("actions" in step) {
+        await applyKeyActions(widget, state, step.actions);
+
+        return;
+    }
+
+    if (!isEditable(widget) || (state.modifierState & SHORTCUT_MODIFIERS) !== 0) {
+        await applyKeyActions(widget, state, characterActions(step.text));
+
+        return;
+    }
+
+    insertEditableText(widget, step.text, "typing");
+};
+
+/** Types into an editable widget one character per edit, pressing the keys named in braces such as `{Enter}`; a doubled opening brace types a literal `{`. */
+const type = (state: UserEventState, widget: Gtk.Widget, text: string, options?: TypeOptions): Promise<void> => {
+    const steps = parseTypedInput(text);
+
+    return runEditableEvent(widget, "Cannot type into element", async (editable) => {
         if (options?.shouldFocus ?? true) {
             focusEditable(editable);
         }
 
         applyInitialSelection(editable, options ?? {});
-        insertEditableText(editable, text, "typing");
+        const keyWidget = followKeyFocus(editable);
+
+        for (const step of steps) {
+            await typeStep(keyWidget(), state, step);
+        }
     });
+};
 
 const hasNonEditableChar = (iter: Gtk.TextIter, isDefaultEditable: boolean): boolean => {
     while (!iter.isEnd()) {
@@ -236,11 +253,11 @@ const hasProtectedText = (widget: EditableTarget): boolean =>
 
 const requireClearableText = (editable: EditableTarget): void => {
     if (!isWidgetEditable(editable)) {
-        throw new Error("Cannot clear element: the widget is not editable");
+        throw usageError(new Error("Cannot clear element: the widget is not editable"));
     }
 
     if (hasProtectedText(editable)) {
-        throw new Error(CLEAR_REFUSED);
+        throw usageError(new Error(CLEAR_REFUSED));
     }
 };
 
@@ -282,52 +299,34 @@ const clearEditable = (editable: EditableTarget): void => {
     }
 
     if (!didDeleteAllText(editable)) {
-        throw new Error(CLEAR_REFUSED);
+        throw usageError(new Error(CLEAR_REFUSED));
     }
 };
 
-/**
- * Focuses an editable widget and deletes its whole text through the widget's own editing API, so the
- * deletion emits the signals an edit made by hand emits. Text a tag protects is detected before the
- * deletion runs, leaving such a widget untouched. A widget that writes a new value back in response
- * to the deletion, as an input mask does, is cleared successfully and keeps whatever it wrote.
- *
- * @throws When the widget is neither a Gtk.Editable nor a Gtk.TextView, when it refuses edits, when
- * a tag protects part of its text, or when a handler blocks the deletion.
- */
-const clear = (widget: Gtk.Widget): Promise<void> =>
-    runEditableEvent(widget, "Cannot clear element", clearEditable);
+/** Deletes all text from an editable widget. */
+const clear = (widget: Gtk.Widget): Promise<void> => runEditableEvent(widget, "Cannot clear element", clearEditable);
 
-/**
- * Writes an editable widget's selected text to its clipboard, or the empty string when nothing is selected.
- *
- * @throws When the widget is neither a Gtk.Editable nor a Gtk.TextView.
- */
-const copy = (widget: Gtk.Widget): Promise<void> =>
-    runEditableEvent(widget, "Cannot copy", (editable) => {
-        writeClipboardText(editable, readSelection(editable));
+/** Copies the current selection. */
+const copy = (widget: Gtk.Widget): Promise<void> => runClipboardEvent(widget, "copy-clipboard");
+
+/** Cuts the current selection. */
+const cut = (widget: Gtk.Widget): Promise<void> => runClipboardEvent(widget, "cut-clipboard");
+
+const runClipboardEvent = (widget: Gtk.Widget, signal: "copy-clipboard" | "cut-clipboard"): Promise<void> =>
+    runEditableEvent(widget, `Cannot ${signal}`, (editable) => {
+        const target = editable instanceof Gtk.TextView ? editable : getDelegateText(editable);
+
+        if (target === null) {
+            throw usageError(new TypeError("The editable widget has no native clipboard action"));
+        }
+
+        target.emit(signal);
     });
 
-/**
- * Writes an editable widget's selected text to its clipboard, then deletes that selection.
- *
- * @throws When the widget is neither a Gtk.Editable nor a Gtk.TextView.
- */
-const cut = (widget: Gtk.Widget): Promise<void> =>
-    runEditableEvent(widget, "Cannot cut", (editable) => {
-        writeClipboardText(editable, readSelection(editable));
-        deleteSelection(editable);
-    });
-
-/**
- * Inserts the given text at an editable widget's cursor, reading the clipboard instead when no text
- * is given, and deleting the text the widget has selected first, the way a paste does in GTK4.
- *
- * @throws When the widget is neither a Gtk.Editable nor a Gtk.TextView.
- */
+/** Pastes text or clipboard contents. */
 const paste = async (widget: Gtk.Widget, text?: string): Promise<void> => {
     if (!isEditable(widget)) {
-        throw new Error(`Cannot paste: ${EDITABLE_REQUIRED}`);
+        throw usageError(new Error(`Cannot paste: ${EDITABLE_REQUIRED}`));
     }
 
     const content = text ?? (await widget.getClipboard().readTextAsync(null)) ?? "";

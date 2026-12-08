@@ -1,14 +1,15 @@
-import type { ExternalObject, Handle, RegisterClassProperty } from "@gtkx/native";
-import type { AnyClass } from "@gtkx/utils";
-import { camelCase, kebabCase, toCamelIdentifier } from "@gtkx/utils";
+import { type ExternalObject, getObjectProperty, getTypeClass, type Handle, setObjectProperty } from "./native.js";
+import { type AnyClass, camelCase, kebabCase, toCamelIdentifier } from "@gtkx/utils";
+import type { Descriptor } from "./descriptor-types.js";
+import type { ElementPropertyEntry } from "./element-metadata.js";
 import { bind } from "./bind.js";
-import { biguint64T, fundamentalT, refT, sizedArrayT, stringT, structT, uint32T, voidT } from "./descriptors.js";
+import { fundamentalT, gtypeT, refT, sizedArrayT, stringT, structT, uint32T, voidT } from "./descriptors.js";
 import { LIB, PARAM_T, VALUE_T } from "./library.js";
 import {
     getParamFlags,
     getParamValueType,
+    isParamConstructed,
     isParamConstructOnly,
-    isParamExplicitlyNotified,
     isParamLaxlyValidated,
     isParamReadable,
     isParamWritable,
@@ -25,10 +26,20 @@ import {
     instanceClassName,
     type InterfaceProperty,
 } from "./registry.js";
-import { TYPE_INTERFACE, TYPE_INVALID, TYPE_OBJECT, typeFundamental, typeIsA, typeName } from "./type.js";
+import {
+    TYPE_GTYPE,
+    TYPE_INTERFACE,
+    TYPE_INVALID,
+    TYPE_OBJECT,
+    TYPE_POINTER,
+    typeFundamental,
+    typeIsA,
+    typeName,
+} from "./type.js";
 import {
     fromValue,
     newValueForType,
+    toValueForType,
     valueGuardOverrideFor,
     type ValueNarrower,
     valueNarrowerFor,
@@ -45,34 +56,49 @@ type PropertyCheck = {
     canHoldValue: ValueGuard;
     narrowValue: ValueNarrower;
     write?: ValueWriter;
-    scratch?: ExternalObject<Handle>;
 };
 
 type AccessorBase = PropertyCheck & {
     storage: symbol;
     delegate?: InterfaceProperty;
+    target?: PropertyTargetResolver;
 };
 
 type DeclaredAccessor = AccessorBase & {
     isInterfaceProperty?: false;
     memberName: string;
-    hasGeneratedMember: boolean;
+    hasMemberAccessor: boolean;
 };
 
-type InterfaceAccessor = AccessorBase & { isInterfaceProperty: true };
+type InterfaceAccessor = AccessorBase & { isInterfaceProperty: true; memberName?: string };
 type PropertyAccessor = DeclaredAccessor | InterfaceAccessor;
 /** A `GObject.ParamSpec` wrapper describing one property's name, type, flags and default. */
 type PropertySpec = object;
 
+/**
+ * Returns the object whose same-named properties back an interface's properties on `instance`, or
+ * `null` when it has none.
+ */
+type PropertyTargetResolver = (instance: object) => object | null;
+
+type InterfacePropertyTarget = {
+    method: string;
+    resolve: PropertyTargetResolver;
+};
+
 type PropertyDispatch = {
     accessors: PropertyAccessor[];
     delegates: Map<string, InterfaceProperty>;
+    targets: Map<string, PropertyTargetResolver>;
+    memberAccessors: Set<string>;
+    elementProperties: Record<string, ElementPropertyEntry>;
 };
 
 type PropertyDispatchSource = {
     klass: AnyClass;
     properties: Record<string, PropertySpec>;
     adoptedTypes: bigint[];
+    methods: ReadonlyMap<string, unknown>;
 };
 
 type ConstructProperty = {
@@ -97,11 +123,10 @@ const OVERRIDE_PARAM_T = fundamentalT(LIB, "g_param_spec_ref_sink", "g_param_spe
 });
 
 const interfaceStorages: Map<string, symbol> = new Map();
+const interfacePropertyTargets: Map<bigint, InterfacePropertyTarget> = new Map();
 const paramSpecDefaultValue = bind(LIB, "g_param_spec_get_default_value", [PARAM_T], VALUE_T);
 const paramSpecName = bind(LIB, "g_param_spec_get_name", [PARAM_T], stringT("borrowed"));
-const typeClassRef = bind(LIB, "g_type_class_ref", [biguint64T], CLASS_T);
-const typeClassUnref = bind(LIB, "g_type_class_unref", [CLASS_T], voidT);
-const coercionChecks: Map<bigint, Map<string, PropertyCheck | null>> = new Map();
+const propertyChecks: Map<bigint, Map<string, PropertyCheck | null>> = new Map();
 const classFindProperty = bind(LIB, "g_object_class_find_property", [CLASS_T, stringT("borrowed")], PARAM_T);
 
 const classListProperties = bind(
@@ -111,8 +136,26 @@ const classListProperties = bind(
     sizedArrayT(PARAM_T, 1, "full"),
 );
 
-const defaultInterfaceRef = bind(LIB, "g_type_default_interface_ref", [biguint64T], CLASS_T);
-const defaultInterfaceUnref = bind(LIB, "g_type_default_interface_unref", [CLASS_T], voidT);
+const interfaceListProperties = bind(
+    LIB,
+    "g_object_interface_list_properties",
+    [CLASS_T, refT(uint32T)],
+    sizedArrayT(PARAM_T, 1, "full"),
+);
+const classInstallProperty = bind(LIB, "g_object_class_install_property", [CLASS_T, uint32T, PARAM_T], voidT);
+const classOverrideProperty = bind(
+    LIB,
+    "g_object_class_override_property",
+    [CLASS_T, uint32T, stringT("borrowed")],
+    voidT,
+);
+
+const defaultInterfaceRef = bind(
+    LIB,
+    "g_type_default_interface_ref",
+    [gtypeT],
+    structT("full", { sharedLibrary: LIB, freeFnName: "g_type_default_interface_unref" }),
+);
 const interfaceFindProperty = bind(LIB, "g_object_interface_find_property", [CLASS_T, stringT("borrowed")], PARAM_T);
 const paramSpecOverrideNew = bind(LIB, "g_param_spec_override", [stringT("borrowed"), PARAM_T], OVERRIDE_PARAM_T);
 
@@ -168,21 +211,13 @@ const sourceLabel = (source: bigint | AnyClass, gtype: bigint): string =>
 const findInterfaceSpec = (gtype: bigint, name: string): ExternalObject<Handle> | null => {
     const vtable = defaultInterfaceRef(gtype) as ExternalObject<Handle>;
 
-    try {
-        return interfaceFindProperty(vtable, name) as ExternalObject<Handle> | null;
-    } finally {
-        defaultInterfaceUnref(vtable);
-    }
+    return interfaceFindProperty(vtable, name) as ExternalObject<Handle> | null;
 };
 
 const findClassSpec = (gtype: bigint, name: string): ExternalObject<Handle> | null => {
-    const klass = typeClassRef(gtype) as ExternalObject<Handle>;
+    const klass = getTypeClass(gtype);
 
-    try {
-        return classFindProperty(klass, name) as ExternalObject<Handle> | null;
-    } finally {
-        typeClassUnref(klass);
-    }
+    return classFindProperty(klass, name) as ExternalObject<Handle> | null;
 };
 
 const findSourceSpec = (source: bigint | AnyClass, name: string): ExternalObject<Handle> => {
@@ -191,14 +226,14 @@ const findSourceSpec = (source: bigint | AnyClass, name: string): ExternalObject
 
     if (!isInterface && !typeIsA(gtype, TYPE_OBJECT)) {
         throw new TypeError(
-            `paramSpecOverride: '${sourceLabel(source, gtype)}' is neither a registered object class nor an interface`,
+            `ParamSpec.override: '${sourceLabel(source, gtype)}' is neither a registered object class nor an interface`,
         );
     }
 
     const pspec = isInterface ? findInterfaceSpec(gtype, name) : findClassSpec(gtype, name);
 
     if (pspec === null) {
-        throw new TypeError(`paramSpecOverride: type '${sourceLabel(source, gtype)}' has no property named '${name}'`);
+        throw new TypeError(`ParamSpec.override: type '${sourceLabel(source, gtype)}' has no property named '${name}'`);
     }
 
     return pspec;
@@ -215,12 +250,19 @@ const findSourceSpec = (source: bigint | AnyClass, name: string): ExternalObject
  * @param source The GType, wrapper class or interface declaring the property.
  * @returns Handle of the override spec.
  */
-const newParamSpecOverride = (name: string, source: bigint | AnyClass): ExternalObject<Handle> =>
-    paramSpecOverrideNew(name, findSourceSpec(source, name)) as ExternalObject<Handle>;
+const newParamSpecOverride = (name: string, source: bigint | AnyClass): ExternalObject<Handle> => {
+    const canonicalName = canonicalCase(name);
+
+    return paramSpecOverrideNew(canonicalName, findSourceSpec(source, canonicalName)) as ExternalObject<Handle>;
+};
 
 function describeValue(value: unknown): string {
     if (typeof value === "string") {
         return JSON.stringify(value);
+    }
+
+    if (typeof value === "function") {
+        return "a function";
     }
 
     if (typeof value === "object" && value !== null) {
@@ -242,13 +284,19 @@ function serveTail(check: PropertyCheck, value: unknown): string {
     return `cannot serve property '${check.propertyName}' from ${describeValue(value)}; ${holdsReason(check)}`;
 }
 
+function holdingRefusal(instance: object, check: PropertyCheck, value: unknown, options?: ErrorOptions): Error {
+    const message = propertyMessage(instance, check, refusalTail(check, value, holdsReason(check)));
+    const isUnfitNumber = typeof value === "number" && WHOLE_NUMBER_RANGES.has(typeFundamental(check.valueType));
+
+    return isUnfitNumber ? new RangeError(message, options) : new TypeError(message, options);
+}
+
 function assertValueFits(instance: object, check: PropertyCheck, value: unknown): void {
     if (check.canHoldValue(value)) {
         return;
     }
 
-    const tail = refusalTail(check, value, holdsReason(check));
-    throw new TypeError(propertyMessage(instance, check, tail));
+    throw holdingRefusal(instance, check, value);
 }
 
 function assertValueServes(instance: object, check: PropertyCheck, value: unknown): void {
@@ -284,6 +332,24 @@ function assertWritable(instance: object, check: PropertyCheck, value: unknown):
     throw new TypeError(propertyMessage(instance, check, refusalTail(check, value, READ_ONLY_REASON)));
 }
 
+function assertReadable(instance: object, check: PropertyCheck): void {
+    if (isParamReadable(check.flags)) {
+        return;
+    }
+
+    throw new TypeError(
+        propertyMessage(instance, check, `cannot read property '${check.propertyName}'; the property is write-only`),
+    );
+}
+
+function assertMutable(instance: object, check: PropertyCheck, value: unknown): void {
+    assertWritable(instance, check, value);
+
+    if (isParamConstructOnly(check.flags)) {
+        throw new TypeError(propertyMessage(instance, check, refusalTail(check, value, CONSTRUCT_ONLY_REASON)));
+    }
+}
+
 function writeHeld(check: PropertyCheck, gValue: ExternalObject<Handle>, value: unknown): void {
     check.write ??= valueWriterFor(check.valueType);
     check.write(gValue, check.narrowValue(value));
@@ -308,14 +374,19 @@ function checkedValueFor(instance: object, check: PropertyCheck, value: unknown)
 }
 
 function assertValueAccepted(instance: object, check: PropertyCheck, value: unknown): void {
-    check.scratch ??= newValueForType(check.valueType);
-    fillCheckedValue(instance, check, check.scratch, value);
+    checkedValueFor(instance, check, value);
 }
 
-function constructValueFor(wrapper: object, check: PropertyCheck, value: unknown): ConstructProperty {
+function constructValueFor(
+    wrapper: object,
+    check: PropertyCheck,
+    value: unknown,
+    isFitting: boolean,
+): ConstructProperty {
     assertWritable(wrapper, check, value);
+    const fitted = isFitting ? fittedNumberValue(check, value) : undefined;
 
-    return { name: check.propertyName, value: checkedValueFor(wrapper, check, value) };
+    return { name: check.propertyName, value: fitted ?? checkedValueFor(wrapper, check, value) };
 }
 
 /**
@@ -323,45 +394,142 @@ function constructValueFor(wrapper: object, check: PropertyCheck, value: unknown
  * rather than looking for a generated accessor, which codegen omits when a method shares the name.
  */
 function isReadableProperty(gtype: bigint, propertyName: string): boolean {
-    const klass = typeClassRef(gtype) as ExternalObject<Handle>;
+    const klass = getTypeClass(gtype);
+    const pspec = findPropertySpec(klass, propertyName);
 
+    return pspec !== null && isParamReadable(getParamFlags(pspec));
+}
+
+function lookupPropertyCheck(gtype: bigint, name: string): PropertyCheck | null {
+    const klass = getTypeClass(gtype);
+    const pspec = findPropertySpec(klass, name);
+
+    return pspec === null ? null : checkFor(pspec, name);
+}
+
+function propertyCheckFor(gtype: bigint, name: string): PropertyCheck | null {
+    const checks = propertyChecks.getOrInsertComputed(gtype, () => new Map<string, PropertyCheck | null>());
+
+    return checks.getOrInsertComputed(name, () => lookupPropertyCheck(gtype, name));
+}
+
+/**
+ * Runs a descriptor conversion of a property value, reporting a value the property cannot hold by
+ * the object and property it was meant for rather than by the conversion that rejected it.
+ */
+function convertPropertyValue<T>(instance: object, gtype: bigint, name: string, value: unknown, convert: () => T): T {
     try {
-        const pspec = findPropertySpec(klass, propertyName);
+        return convert();
+    } catch (error) {
+        const check = propertyCheckFor(gtype, name);
 
-        return pspec !== null && isParamReadable(getParamFlags(pspec));
-    } finally {
-        typeClassUnref(klass);
+        if (check === null || check.canHoldValue(value)) {
+            throw error;
+        }
+
+        throw holdingRefusal(instance, check, value, { cause: error });
     }
 }
 
-function lookupCoercionCheck(gtype: bigint, name: string): PropertyCheck | null {
-    const klass = typeClassRef(gtype) as ExternalObject<Handle>;
-
-    try {
-        const pspec = findPropertySpec(klass, name);
-
-        return pspec === null ? null : checkFor(pspec, name);
-    } finally {
-        typeClassUnref(klass);
-    }
+function fitToParamSpec(check: PropertyCheck, gValue: ExternalObject<Handle>): void {
+    wasParamValueModified(check.handle, gValue);
 }
 
-function coercionCheckFor(gtype: bigint, name: string): PropertyCheck | null {
-    let checks = coercionChecks.get(gtype);
-
-    if (checks === undefined) {
-        checks = new Map();
-        coercionChecks.set(gtype, checks);
+function fittedNumberValue(check: PropertyCheck, value: unknown): ExternalObject<Handle> | undefined {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+        return undefined;
     }
 
-    let check = checks.get(name);
+    const number = truncateToWhole(check, value);
 
-    if (check === undefined) {
-        check = lookupCoercionCheck(gtype, name);
-        checks.set(name, check);
+    if (!check.canHoldValue(number)) {
+        return undefined;
+    }
+
+    const gValue = newValueForType(check.valueType);
+    writeHeld(check, gValue, number);
+    fitToParamSpec(check, gValue);
+
+    return gValue;
+}
+
+/**
+ * Builds the value of a construct property declared with a descriptor. When fitting, a finite number the property can
+ * hold is fitted to it in the value passed to the constructor; any other value is converted through the descriptor and
+ * rejected when the property's ParamSpec would replace it, so construction never runs without a property the type
+ * relies on.
+ */
+function constructValueForDescriptor(
+    wrapper: object,
+    gtype: bigint,
+    name: string,
+    descriptor: Descriptor,
+    value: unknown,
+    isFitting: boolean,
+): ExternalObject<Handle> {
+    const check = propertyCheckFor(gtype, name);
+
+    if (check === null) {
+        throw new TypeError(`No GObject property named '${name}'`);
+    }
+
+    const fitted = isFitting ? fittedNumberValue(check, value) : undefined;
+
+    if (fitted !== undefined) {
+        return fitted;
+    }
+
+    const gValue = convertPropertyValue(wrapper, gtype, name, value, () =>
+        toValueForType(descriptor, value, check.valueType),
+    );
+    assertValueValidates(wrapper, check, value, gValue);
+
+    return gValue;
+}
+
+function propertyValueType(gtype: bigint, name: string): bigint {
+    const check = propertyCheckFor(gtype, name);
+    if (check === null) throw new TypeError(`No GObject property named '${name}'`);
+    return check.valueType;
+}
+
+function objectPropertyCheckFor(instance: object, name: string): PropertyCheck {
+    const gtype = getInstanceType(instance);
+    const check = typeIsA(gtype, TYPE_OBJECT) ? propertyCheckFor(gtype, name) : null;
+
+    if (check === null) {
+        throw new TypeError(`${instanceClassName(instance)} has no GObject property named '${name}'`);
     }
 
     return check;
+}
+
+function readableObjectPropertyFor(instance: object, name: string): ConstructProperty {
+    const check = objectPropertyCheckFor(instance, name);
+    assertReadable(instance, check);
+
+    return { name: check.propertyName, value: newValueForType(check.valueType) };
+}
+
+function writableObjectPropertyFor(
+    instance: object,
+    name: string,
+    value: unknown,
+    descriptor?: Descriptor,
+): ConstructProperty {
+    const check = objectPropertyCheckFor(instance, name);
+    assertMutable(instance, check, value);
+    const requiresDescriptor =
+        descriptor !== undefined &&
+        (descriptor.kind === "array" ||
+            descriptor.kind === "hashtable" ||
+            (typeFundamental(check.valueType) === TYPE_POINTER && check.valueType !== TYPE_GTYPE));
+    if (!requiresDescriptor) {
+        return { name: check.propertyName, value: checkedValueFor(instance, check, value) };
+    }
+    const gValue = toValueForType(descriptor, check.narrowValue(value), check.valueType);
+    assertValueValidates(instance, check, value, gValue);
+    return { name: check.propertyName, value: gValue };
 }
 
 function truncateToWhole(check: PropertyCheck, value: number): number {
@@ -375,15 +543,15 @@ function truncateToWhole(check: PropertyCheck, value: number): number {
 }
 
 function validatedNumber(check: PropertyCheck, number: number): number {
-    check.scratch ??= newValueForType(check.valueType);
+    const gValue = newValueForType(check.valueType);
 
     try {
-        writeHeld(check, check.scratch, number);
+        writeHeld(check, gValue, number);
     } catch {
         return number;
     }
 
-    return wasParamValueModified(check.handle, check.scratch) ? (fromValue(check.scratch) as number) : number;
+    return wasParamValueModified(check.handle, gValue) ? (fromValue(gValue) as number) : number;
 }
 
 function coerceNumber(check: PropertyCheck, value: number): number {
@@ -397,23 +565,22 @@ function coercePropertyValue(gtype: bigint, propertyName: string, value: unknown
         return value;
     }
 
-    const check = coercionCheckFor(gtype, propertyName);
+    const check = propertyCheckFor(gtype, propertyName);
 
     return check === null ? value : coerceNumber(check, value);
 }
 
 /**
- * Fits a number to what a GObject property accepts, the way an animation writing a value on every
- * frame needs: a fractional number headed for a property that holds whole numbers, such as a
- * `gint`, an enum, or flags, is truncated toward zero, and a number outside the range the
- * property's `GObject.ParamSpec` allows is clamped to it, so the write that follows never trips
- * GObject's range check. Anything that is not a finite number, a number the property cannot hold
- * at all, and a name the object installs no property under come back unchanged.
+ * Coerces a finite number to a native property's accepted range. Integer, enum, and flag values
+ * are truncated toward zero, then clamped to the `GObject.ParamSpec` range.
  *
- * @param obj The object the value is about to be written to.
- * @param propertyName The property name, dashed or camelCased.
- * @param value The value about to be written.
- * @returns The value as the property accepts it.
+ * Non-finite and nonnumeric values, values the property cannot hold, and values for unknown
+ * properties are returned unchanged.
+ *
+ * @param obj Object whose property will be written.
+ * @param propertyName Dashed or camelCased property name.
+ * @param value Value to coerce.
+ * @returns The coerced value, or the original value when coercion does not apply.
  */
 function coerceObjectProperty(obj: object, propertyName: string, value: unknown): unknown {
     if (typeof value !== "number") {
@@ -425,21 +592,33 @@ function coerceObjectProperty(obj: object, propertyName: string, value: unknown)
     return gtype === TYPE_INVALID ? value : coercePropertyValue(gtype, propertyName, value);
 }
 
+/**
+ * Reads the default value a native property's `GObject.ParamSpec` declares.
+ *
+ * @param obj Object whose class declares the property.
+ * @param propertyName Dashed or camelCased property name.
+ * @returns The default value converted to JavaScript.
+ * @throws {TypeError} When the object has no GObject property of that name.
+ */
+function getObjectPropertyDefault(obj: object, propertyName: string): unknown {
+    return fromValue(defaultValueFor(objectPropertyCheckFor(obj, propertyName).handle));
+}
+
 function constructPropertyFor(
     gtype: bigint,
     name: string,
     value: unknown,
     wrapper: object,
+    isFitting: boolean,
 ): ConstructProperty | undefined {
-    const klass = typeClassRef(gtype) as ExternalObject<Handle>;
+    const klass = getTypeClass(gtype);
+    const pspec = findPropertySpec(klass, name);
 
-    try {
-        const pspec = findPropertySpec(klass, name);
-
-        return pspec === null ? undefined : constructValueFor(wrapper, checkFor(pspec, name), value);
-    } finally {
-        typeClassUnref(klass);
+    if (pspec === null) {
+        throw new TypeError(`No property ${name} on ${typeLabel(gtype)}`);
     }
+
+    return value === undefined ? undefined : constructValueFor(wrapper, checkFor(pspec, name), value, isFitting);
 }
 
 function readStored(instance: Record<symbol, unknown>, accessor: PropertyAccessor): unknown {
@@ -450,16 +629,12 @@ function readStored(instance: Record<symbol, unknown>, accessor: PropertyAccesso
     return instance[accessor.storage];
 }
 
-function storeValue(instance: Record<symbol, unknown>, accessor: PropertyAccessor, value: unknown): void {
-    instance[accessor.storage] = heldValue(value);
-}
-
 function writeStored(instance: Record<symbol, unknown>, accessor: PropertyAccessor, value: unknown): void {
     if (readStored(instance, accessor) === heldValue(value)) {
         return;
     }
 
-    storeValue(instance, accessor, value);
+    instance[accessor.storage] = heldValue(value);
     (instance as NotifyingObject).notify?.(accessor.propertyName);
 }
 
@@ -512,12 +687,35 @@ function checkedSetter(accessor: DeclaredAccessor): (this: object, value: unknow
     };
 }
 
-function hasOwnMember(prototype: object, alias: string): boolean {
-    return Object.getOwnPropertyDescriptor(prototype, alias) !== undefined;
+function memberDescriptorFor(prototype: object, name: string): PropertyDescriptor | undefined {
+    let current: object | null = prototype;
+
+    while (current !== null) {
+        const descriptor = Object.getOwnPropertyDescriptor(current, name);
+
+        if (descriptor !== undefined) {
+            return descriptor;
+        }
+
+        current = Reflect.getPrototypeOf(current);
+    }
+
+    return undefined;
+}
+
+function isMemberAccessor(descriptor: PropertyDescriptor | undefined): boolean {
+    return descriptor !== undefined && ("get" in descriptor || "set" in descriptor);
 }
 
 function defineAccessor(prototype: object, descriptor: PropertyDescriptor, alias: string): void {
-    if (hasOwnMember(prototype, alias)) {
+    if (Object.getOwnPropertyDescriptor(prototype, alias) !== undefined) {
+        return;
+    }
+
+    const parent = Reflect.getPrototypeOf(prototype);
+    const inherited = parent === null ? undefined : memberDescriptorFor(parent, alias);
+
+    if (inherited !== undefined && !isMemberAccessor(inherited)) {
         return;
     }
 
@@ -526,13 +724,13 @@ function defineAccessor(prototype: object, descriptor: PropertyDescriptor, alias
 
 function installAccessors(klass: AnyClass, accessor: DeclaredAccessor): void {
     const prototype = (klass as { prototype: object }).prototype;
-    accessor.hasGeneratedMember = !hasOwnMember(prototype, accessor.memberName);
+    accessor.hasMemberAccessor = isMemberAccessor(Object.getOwnPropertyDescriptor(prototype, accessor.memberName));
 
     const descriptor: PropertyDescriptor = {
         configurable: true,
         enumerable: true,
-        get: accessor.hasGeneratedMember ? storedGetter(accessor) : memberGetter(accessor),
-        set: accessor.hasGeneratedMember ? checkedSetter(accessor) : memberSetter(accessor),
+        get: accessor.hasMemberAccessor ? memberGetter(accessor) : storedGetter(accessor),
+        set: accessor.hasMemberAccessor ? memberSetter(accessor) : checkedSetter(accessor),
     };
 
     for (const alias of accessorNames(accessor.name)) {
@@ -564,18 +762,24 @@ function interfaceAccessorFor(dispatch: PropertyDispatch, pspec: PropertySpec): 
         isInterfaceProperty: true,
     };
 
-    if (delegate !== undefined) {
+    const target = dispatch.targets.get(propertyName);
+
+    if (target !== undefined) {
+        accessor.target = target;
+    }
+
+    const memberName = camelCase(propertyName);
+
+    if (dispatch.memberAccessors.has(memberName)) {
+        accessor.memberName = memberName;
+    } else if (delegate !== undefined) {
         accessor.delegate = delegate;
     }
 
     return accessor;
 }
 
-function resolveAccessor(
-    dispatch: PropertyDispatch,
-    propertyId: number,
-    pspec: PropertySpec,
-): PropertyAccessor {
+function resolveAccessor(dispatch: PropertyDispatch, propertyId: number, pspec: PropertySpec): PropertyAccessor {
     const accessor = dispatch.accessors[propertyId - FIRST_PROPERTY_ID];
 
     if (accessor !== undefined) {
@@ -599,14 +803,56 @@ function callMember(instance: object, member: string, args: unknown[]): unknown 
 }
 
 function backingMemberFor(instance: object, accessor: DeclaredAccessor): string | undefined {
-    if (accessor.hasGeneratedMember && !Object.hasOwn(instance, accessor.memberName)) {
+    if (accessor.hasMemberAccessor) {
+        return accessor.memberName;
+    }
+
+    const descriptor = Object.getOwnPropertyDescriptor(instance, accessor.memberName);
+
+    if (descriptor === undefined || ("value" in descriptor && typeof descriptor.value === "function")) {
         return undefined;
     }
 
     return accessor.memberName;
 }
 
+function targetOf(instance: object, accessor: PropertyAccessor, target: PropertyTargetResolver): object {
+    const resolved = target(instance);
+
+    if (resolved === null) {
+        throw new TypeError(
+            `registerClass: ${instanceClassName(instance)} has no object to forward its ` +
+                `'${accessor.propertyName}' property to yet`,
+        );
+    }
+
+    return resolved;
+}
+
+function readTarget(instance: object, accessor: PropertyAccessor, target: PropertyTargetResolver): unknown {
+    const object = targetOf(instance, accessor, target);
+    const property = readableObjectPropertyFor(object, accessor.propertyName);
+    getObjectProperty(getHandle(object), property.name, property.value);
+
+    return fromValue(property.value);
+}
+
+function writeTarget(
+    instance: object,
+    accessor: PropertyAccessor,
+    target: PropertyTargetResolver,
+    value: unknown,
+): void {
+    const object = targetOf(instance, accessor, target);
+    const property = writableObjectPropertyFor(object, accessor.propertyName, value);
+    setObjectProperty(getHandle(object), property.name, property.value);
+}
+
 function readCurrent(instance: object, accessor: PropertyAccessor): unknown {
+    if (accessor.target !== undefined) {
+        return readTarget(instance, accessor, accessor.target);
+    }
+
     const getter = accessor.delegate?.getter;
 
     if (getter !== undefined) {
@@ -614,7 +860,9 @@ function readCurrent(instance: object, accessor: PropertyAccessor): unknown {
     }
 
     if (accessor.isInterfaceProperty === true) {
-        return readStored(instance as Record<symbol, unknown>, accessor);
+        return accessor.memberName === undefined
+            ? readStored(instance as Record<symbol, unknown>, accessor)
+            : (instance as Record<string, unknown>)[accessor.memberName];
     }
 
     const member = backingMemberFor(instance, accessor);
@@ -624,15 +872,27 @@ function readCurrent(instance: object, accessor: PropertyAccessor): unknown {
         : (instance as Record<string, unknown>)[member];
 }
 
-function storeCurrent(instance: Record<symbol, unknown>, accessor: PropertyAccessor, value: unknown): void {
-    if (isParamExplicitlyNotified(accessor.flags)) {
-        writeStored(instance, accessor, value);
-    } else {
-        storeValue(instance, accessor, value);
+function assertWriteIsRead(instance: object, accessor: InterfaceAccessor): void {
+    const getter = accessor.delegate?.getter;
+
+    if (getter === undefined || isParamConstructed(accessor.flags)) {
+        return;
     }
+
+    throw new TypeError(
+        `registerClass: ${instanceClassName(instance)} reads the '${accessor.propertyName}' property through ` +
+            `'${getter}', which no write reaches; define a '${camelCase(accessor.propertyName)}' getter and setter ` +
+            "on the class to handle both",
+    );
 }
 
 function writeCurrent(instance: object, accessor: PropertyAccessor, value: unknown): void {
+    if (accessor.target !== undefined) {
+        writeTarget(instance, accessor, accessor.target, value);
+
+        return;
+    }
+
     const setter = accessor.delegate?.setter;
 
     if (setter !== undefined) {
@@ -642,7 +902,12 @@ function writeCurrent(instance: object, accessor: PropertyAccessor, value: unkno
     }
 
     if (accessor.isInterfaceProperty === true) {
-        writeStored(instance as Record<symbol, unknown>, accessor, value);
+        if (accessor.memberName === undefined) {
+            assertWriteIsRead(instance, accessor);
+            writeStored(instance as Record<symbol, unknown>, accessor, value);
+        } else {
+            (instance as Record<string, unknown>)[accessor.memberName] = value;
+        }
 
         return;
     }
@@ -650,7 +915,7 @@ function writeCurrent(instance: object, accessor: PropertyAccessor, value: unkno
     const member = backingMemberFor(instance, accessor);
 
     if (member === undefined) {
-        storeCurrent(instance as Record<symbol, unknown>, accessor, value);
+        writeStored(instance as Record<symbol, unknown>, accessor, value);
 
         return;
     }
@@ -684,7 +949,7 @@ function assertCanonicalName(klass: AnyClass, name: string, propertyName: string
 
     throw new TypeError(
         `registerClass: ${klass.name} keys the property '${name}' to a GObject.ParamSpec named ` +
-        `'${propertyName}', which is the name GObject notifies under; name the ParamSpec '${canonicalCase(name)}'`,
+            `'${propertyName}', which is the name GObject notifies under; name the ParamSpec '${canonicalCase(name)}'`,
     );
 }
 
@@ -694,24 +959,20 @@ function assertCanonicalNames(klass: AnyClass, properties: Record<string, Proper
     }
 }
 
-function buildAccessor(klass: AnyClass, name: string, pspec: PropertySpec): DeclaredAccessor {
-    const accessor: DeclaredAccessor = {
+function buildAccessor(name: string, pspec: PropertySpec): DeclaredAccessor {
+    return {
         ...checkFor(getHandle(pspec), name),
         memberName: camelCase(name),
         storage: Symbol(`gtkx:property:${name}`),
-        hasGeneratedMember: false,
+        hasMemberAccessor: false,
     };
-
-    installAccessors(klass, accessor);
-
-    return accessor;
 }
 
 function buildAccessors(source: PropertyDispatchSource): DeclaredAccessor[] {
     const { klass, properties } = source;
     assertCanonicalNames(klass, properties);
 
-    return Object.entries(properties).map(([name, pspec]) => buildAccessor(klass, name, pspec));
+    return Object.entries(properties).map(([name, pspec]) => buildAccessor(name, pspec));
 }
 
 function addInterfaceDelegates(delegates: Map<string, InterfaceProperty>, gtype: bigint): void {
@@ -722,6 +983,70 @@ function addInterfaceDelegates(delegates: Map<string, InterfaceProperty>, gtype:
             delegates.set(name, delegate);
         }
     }
+}
+
+function interfaceMemberAccessorsFor(klass: AnyClass, adoptedTypes: bigint[]): Set<string> {
+    const prototype = (klass as { prototype: object }).prototype;
+    const members: Set<string> = new Set();
+
+    for (const gtype of adoptedTypes) {
+        const pspecs = interfaceListProperties(defaultInterfaceRef(gtype), { value: 0 }) as ExternalObject<Handle>[];
+
+        for (const pspec of pspecs) {
+            const memberName = camelCase(paramSpecName(pspec) as string);
+
+            if (isMemberAccessor(memberDescriptorFor(prototype, memberName))) {
+                members.add(memberName);
+            }
+        }
+    }
+
+    return members;
+}
+
+function interfacePropertyNames(gtype: bigint): string[] {
+    const pspecs = interfaceListProperties(defaultInterfaceRef(gtype), { value: 0 }) as ExternalObject<Handle>[];
+
+    return pspecs.map((pspec) => paramSpecName(pspec) as string);
+}
+
+function interfaceTargetsFor(source: PropertyDispatchSource): Map<string, PropertyTargetResolver> {
+    const targets: Map<string, PropertyTargetResolver> = new Map();
+
+    for (const gtype of source.adoptedTypes) {
+        const target = interfacePropertyTargets.get(gtype);
+
+        if (target === undefined || !source.methods.has(target.method)) {
+            continue;
+        }
+
+        for (const name of interfacePropertyNames(gtype)) {
+            if (!targets.has(name)) {
+                targets.set(name, target.resolve);
+            }
+        }
+    }
+
+    return targets;
+}
+
+/**
+ * Forwards the properties an interface declares to another object, for each class that adopts the
+ * interface through `registerClass` and defines `method`: reads and writes of those properties go to
+ * the same-named properties of the object `resolve` returns for the instance, as GTK's
+ * `gtk_editable_delegate_get_property` and `gtk_editable_delegate_set_property` do for a
+ * `Gtk.Editable` that returns a delegate from `get_delegate`.
+ *
+ * @param iface The interface's generated class.
+ * @param method The instance method that opts a class in, such as `vfuncGetDelegate`.
+ * @param resolve Returns the object backing the properties, or `null` while there is none.
+ */
+function registerInterfacePropertyTarget<T extends object>(
+    iface: AnyClass & { [Symbol.hasInstance](value: unknown): value is T },
+    method: string,
+    resolve: (instance: T) => object | null,
+): void {
+    interfacePropertyTargets.set(getClassType(iface), { method, resolve: resolve as PropertyTargetResolver });
 }
 
 function interfaceDelegatesFor(adoptedTypes: bigint[]): Map<string, InterfaceProperty> {
@@ -748,9 +1073,35 @@ function recordDeclaredNames(klass: AnyClass, accessors: DeclaredAccessor[]): vo
 
 function buildPropertyDispatch(source: PropertyDispatchSource): PropertyDispatch {
     const declared = buildAccessors(source);
-    recordDeclaredNames(source.klass, declared);
 
-    return { accessors: [...declared], delegates: interfaceDelegatesFor(source.adoptedTypes) };
+    const elementProperties = Object.fromEntries(
+        declared.map((accessor) => {
+            const entry: ElementPropertyEntry = [accessor.propertyName, accessor.flags];
+            if (isParamWritable(accessor.flags) && !isParamConstructOnly(accessor.flags)) {
+                entry.push(fromValue(defaultValueFor(accessor.handle)));
+            }
+
+            return [accessor.memberName, entry];
+        }),
+    );
+
+    return {
+        accessors: [...declared],
+        delegates: interfaceDelegatesFor(source.adoptedTypes),
+        targets: interfaceTargetsFor(source),
+        memberAccessors: interfaceMemberAccessorsFor(source.klass, source.adoptedTypes),
+        elementProperties,
+    };
+}
+
+function installPropertyDispatch(klass: AnyClass, dispatch: PropertyDispatch): void {
+    const declared = dispatch.accessors.filter((accessor) => accessor.isInterfaceProperty !== true);
+
+    for (const accessor of declared) {
+        installAccessors(klass, accessor);
+    }
+
+    recordDeclaredNames(klass, declared);
 }
 
 /**
@@ -758,33 +1109,58 @@ function buildPropertyDispatch(source: PropertyDispatchSource): PropertyDispatch
  * `undefined` when the accessor names no property the class declared itself.
  */
 function getDeclaredPropertyName(object: object, accessor: string): string | undefined {
-    const declared = (object as Record<PropertyKey, unknown>)[DECLARED_NAMES] as
-        | Record<string, string> |
-        undefined;
+    const declared = (object as Record<PropertyKey, unknown>)[DECLARED_NAMES] as Record<string, string> | undefined;
 
     return declared?.[accessor];
 }
 
-function toNativeProperties(properties: Record<string, PropertySpec>): RegisterClassProperty[] {
-    return Object.values(properties).map((pspec, index) => ({
-        id: index + FIRST_PROPERTY_ID,
-        pspec: getHandle(pspec),
-    }));
+function installClassProperties(
+    klass: ExternalObject<Handle>,
+    properties: Record<string, PropertySpec>,
+    interfaces: bigint[],
+): void {
+    let nextId = FIRST_PROPERTY_ID;
+    for (const pspec of Object.values(properties)) {
+        classInstallProperty(klass, nextId++, getHandle(pspec));
+    }
+    for (const type of interfaces) {
+        nextId = installInterfaceProperties(klass, type, nextId);
+    }
+}
+
+function installInterfaceProperties(klass: ExternalObject<Handle>, type: bigint, nextId: number): number {
+    const vtable = defaultInterfaceRef(type);
+    const pspecs = interfaceListProperties(vtable, { value: 0 }) as ExternalObject<Handle>[];
+    for (const pspec of pspecs) {
+        const name = paramSpecName(pspec) as string;
+        if (classFindProperty(klass, name) === null) {
+            classOverrideProperty(klass, nextId++, name);
+        }
+    }
+
+    return nextId;
 }
 
 export {
     buildPropertyDispatch,
     coerceObjectProperty,
     getDeclaredPropertyName,
+    getObjectPropertyDefault,
     isReadableProperty,
-    coercePropertyValue,
     constructPropertyFor,
+    constructValueForDescriptor,
+    convertPropertyValue,
     GET_PROPERTY_VFUNC,
     makeGetProperty,
     makeSetProperty,
     newParamSpecOverride,
+    readableObjectPropertyFor,
+    propertyValueType,
+    registerInterfacePropertyTarget,
     SET_PROPERTY_VFUNC,
-    toNativeProperties,
+    installClassProperties,
+    installPropertyDispatch,
+    writableObjectPropertyFor,
     type ConstructProperty,
     type PropertyDispatch,
     type PropertySpec,

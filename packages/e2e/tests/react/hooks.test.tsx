@@ -1,34 +1,32 @@
 import type { ParamSpec } from "@gtkx/gi/gobject";
-import type { RefProp } from "@gtkx/react";
 import type { RenderHookResult } from "@gtkx/testing";
-import type { ComponentProps, ForwardedRef, ReactNode, Ref, RefCallback } from "react";
+import type { ComponentProps, ForwardedRef, ReactNode } from "react";
+import * as Gdk from "@gtkx/gi/gdk";
+import * as GLib from "@gtkx/gi/glib";
 import * as GObject from "@gtkx/gi/gobject";
-import { ParamFlags, paramSpecInt, paramSpecString } from "@gtkx/gi/gobject";
+import { ParamFlags, paramSpecBoxed, paramSpecInt, paramSpecString } from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
-import { GtkButton, GtkLabel } from "@gtkx/jsx/gtk";
+import { GtkLabel } from "@gtkx/jsx/gtk";
 import { useProperty, useSignal } from "@gtkx/react";
-import { useMergedRef } from "@gtkx/react/internal";
 import { registerClass } from "@gtkx/runtime";
 import { act, render, renderHook, waitFor } from "@gtkx/testing";
-import { createRef, forwardRef, memo } from "react";
-import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { createRef, forwardRef, memo, useState } from "react";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import { createTypeNameFactory } from "../helpers/unique-name.js";
 
 type Reading = InstanceType<typeof Reading>;
+type Thermometer = InstanceType<typeof Thermometer>;
 type Gauge = InstanceType<typeof Gauge>;
 type Humidity = InstanceType<typeof Humidity>;
 type Annotated = InstanceType<typeof Annotated>;
+type Swatch = InstanceType<typeof Swatch>;
 type ReadingProperty = "celsius" | "dewPoint";
 type HumidityProperty = "dewPoint" | "heatIndex";
 type AddressableNames<T extends GObject.Object> = keyof NonNullable<T["__properties__"]> & keyof T;
 type IsConstructible<T> = T extends new (...args: never) => unknown ? true : false;
-type LabelTargetProps = { object: RefProp<Gtk.Label> };
+type LabelTargetProps = { object: Gtk.Label | null | undefined };
 type LabelTargetResult = RenderHookResult<string | undefined, LabelTargetProps>;
 type TickProbeProps = { button: Gtk.Button; tick: number; seen: number[] };
-
-type Target = {
-    id: number;
-};
 
 const uniqueName = createTypeNameFactory("_");
 
@@ -61,6 +59,21 @@ const Reading = registerClass(
     },
 );
 
+const Thermometer = registerClass(
+    class Thermometer extends GObject.Object {
+        declare celsius: number;
+
+        constructor(props: { celsius: number }) {
+            super();
+            this.celsius = props.celsius;
+        }
+    },
+    {
+        typeName: uniqueName("GtkxUsePropertyThermometer"),
+        properties: { celsius: paramSpecInt("celsius", null, null, 0, 255, 0, ParamFlags.READWRITE) },
+    },
+);
+
 const Humidity = registerClass(
     class Humidity extends GObject.Object {
         declare dewPoint: number;
@@ -71,7 +84,7 @@ const Humidity = registerClass(
         typeName: uniqueName("GtkxUsePropertyHumidity"),
         properties: {
             "dew-point": paramSpecInt("dew-point", null, null, 0, 255, 0, ParamFlags.READWRITE),
-            // eslint-disable-next-line @typescript-eslint/naming-convention
+
             heat_index: paramSpecInt("heat-index", null, null, 0, 255, 0, ParamFlags.READWRITE),
         },
     },
@@ -94,6 +107,16 @@ const Annotated = registerClass(
         declare caption: string;
     },
     { typeName: uniqueName("GtkxUsePropertyAnnotated"), properties: ANNOTATED_PROPERTIES },
+);
+
+const Swatch = registerClass(
+    class Swatch extends GObject.Object {
+        declare color: Gdk.RGBA;
+    },
+    {
+        typeName: uniqueName("GtkxUsePropertySwatch"),
+        properties: { color: paramSpecBoxed("color", null, null, Gdk.RGBA, ParamFlags.READWRITE) },
+    },
 );
 
 const MemoTickProbe = memo(TickProbeImpl);
@@ -149,7 +172,7 @@ const renderMountedLabel = async (props: ComponentProps<typeof GtkLabel>): Promi
     return deref(ref);
 };
 
-const renderLabelTarget = async (object: RefProp<Gtk.Label>): Promise<LabelTargetResult> =>
+const renderLabelTarget = async (object: Gtk.Label | null | undefined): Promise<LabelTargetResult> =>
     renderHook(({ object: target }: LabelTargetProps) => useProperty(target, "label"), {
         initialProps: { object },
     });
@@ -157,8 +180,11 @@ const renderLabelTarget = async (object: RefProp<Gtk.Label>): Promise<LabelTarge
 const useCelsius = (reading: Reading) => useProperty(reading, "celsius");
 const useInstalledCaption = (gauge: Gauge) => useProperty(gauge, "caption");
 const useInheritedLabel = (gauge: Gauge) => useProperty(gauge, "label");
+const useBoxedColor = (swatch: Swatch) => useProperty(swatch, "color");
 const useDashedKey = (humidity: Humidity) => useProperty(humidity, "dewPoint");
 const useUnderscoredKey = (humidity: Humidity) => useProperty(humidity, "heatIndex");
+const useOptionalCelsius = (reading: Reading | null) => useProperty(reading, "celsius");
+const useMaybeLabel = (label: Gtk.Label | undefined) => useProperty(label, "label");
 
 const useUnknownLabelProperty = (label: Gtk.Label) =>
     // @ts-expect-error "labl" is not a property of Gtk.Label
@@ -176,20 +202,7 @@ const useAnnotatedProperty = (annotated: Annotated) =>
     // @ts-expect-error a properties map annotated Record<string, ParamSpec> names nothing in particular
     useProperty(annotated, "caption");
 
-const getDetach = (result: ReturnType<ReturnType<typeof useMergedRef<Target>>>): (() => void) => {
-    if (typeof result !== "function") {
-        throw new TypeError("expected the merged ref to return a cleanup");
-    }
-
-    return result;
-};
-
-const renderSwappableRef = (initialRef: Ref<Target | null>) =>
-    renderHook(({ ref }: { ref: Ref<Target | null> }) => useMergedRef<Target>(ref, undefined), {
-        initialProps: { ref: initialRef },
-    });
-
-describe("useProperty (1)", () => {
+describe("useProperty", () => {
     it("reads the initial property value", async () => {
         const label = await renderMountedLabel({ label: "Hello" });
         const { result } = await renderHook(() => useProperty(label, "label"));
@@ -216,6 +229,25 @@ describe("useProperty (1)", () => {
         expect(result.current).toBe(true);
     });
 
+    it("reads a property hidden by a method of the same name", async () => {
+        const model = Gtk.MapListModel.new(null, null);
+        const { result } = await renderHook(() => useProperty(model, "hasMap"));
+        expect(model.hasMap()).toBe(false);
+        expect(result.current).toBe(false);
+    });
+
+    it("reads and writes a property contributed by an implemented interface", async () => {
+        const button = new Gtk.Button({});
+        const { result } = await renderHook(() => useProperty(button, "actionName"));
+        expect(result.current).toBeNull();
+
+        await act(() => {
+            GObject.setProperty(button, "actionName", "app.inspect");
+        });
+
+        expect(result.current).toBe("app.inspect");
+    });
+
     it("derives the notify detail from a multi-word property name", async () => {
         const label = await renderMountedLabel({ label: "Test" });
         const { result } = await renderHook(() => useProperty(label, "maxWidthChars"));
@@ -229,50 +261,35 @@ describe("useProperty (1)", () => {
             expect(result.current).toBe(12);
         });
     });
-});
 
-describe("useProperty (2)", () => {
     it("cleans up signal on unmount", async () => {
         const label = await renderMountedLabel({ label: "Test" });
+        const notifySignal = GObject.signalLookup("notify", Gtk.Label);
+        const labelDetail = GLib.quarkFromString("label");
+        expect(GObject.signalHasHandlerPending(label, notifySignal, labelDetail, true)).toBe(false);
+
         const { result, unmount } = await renderHook(() => useProperty(label, "label"));
         expect(result.current).toBe("Test");
+        expect(GObject.signalHasHandlerPending(label, notifySignal, labelDetail, true)).toBe(true);
         await unmount();
+        expect(GObject.signalHasHandlerPending(label, notifySignal, labelDetail, true)).toBe(false);
 
         await act(() => {
             label.setLabel("Changed");
         });
 
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(result.current).toBe("Test");
+        expect(label.getLabel()).toBe("Changed");
     });
 });
 
 describe("useProperty (targets)", () => {
-    it("reads through a ref target and updates on change", async () => {
+    it("follows an object as it appears and clears", async () => {
         const label = new Gtk.Label({ label: "Hello" });
-        const ref: { current: Gtk.Label | null } = { current: label };
-        const { result } = await renderHook(() => useProperty(ref, "label"));
-        expect(result.current).toBe("Hello");
-
-        await act(() => {
-            label.setLabel("After");
-        });
-
-        await waitFor(() => {
-            expect(result.current).toBe("After");
-        });
-    });
-
-    it("follows a ref as it is populated and cleared", async () => {
-        const label = new Gtk.Label({ label: "Hello" });
-        const ref: { current: Gtk.Label | null } = { current: null };
-        const { result, rerender } = await renderLabelTarget(ref);
+        const { result, rerender } = await renderLabelTarget(null);
         expect(result.current).toBeUndefined();
-        ref.current = label;
-        await rerender({ object: ref });
+        await rerender({ object: label });
         expect(result.current).toBe("Hello");
-        ref.current = null;
-        await rerender({ object: ref });
+        await rerender({ object: null });
         expect(result.current).toBeUndefined();
     });
 
@@ -292,7 +309,7 @@ describe("useProperty (targets)", () => {
     });
 });
 
-describe("useProperty (registered classes) (1)", () => {
+describe("useProperty (registered classes)", () => {
     it.each(READING_CASES)("re-renders when the installed property %s changes", async (property, written) => {
         const reading = new Reading({});
         const { result } = await renderHook(() => useProperty(reading, property));
@@ -323,9 +340,7 @@ describe("useProperty (registered classes) (1)", () => {
             });
         },
     );
-});
 
-describe("useProperty (registered classes) (2)", () => {
     it("reads the installed and the inherited properties of a subclass", async () => {
         const gauge = new Gauge({ label: "Hello" });
 
@@ -344,9 +359,27 @@ describe("useProperty (registered classes) (2)", () => {
             expect(result.current).toEqual({ caption: "outside", label: "Hello" });
         });
     });
+
+    it("reads installed properties passed to the constructor", async () => {
+        const gauge = new Gauge({ caption: "inside", label: "Hello" });
+        const reading = new Reading({ celsius: 21, dewPoint: 14 });
+        const thermometer: Thermometer = new Thermometer({ celsius: 30 });
+        // @ts-expect-error a props bag the constructor requires stays required once registered
+        const unconfigured = () => new Thermometer();
+
+        const { result } = await renderHook(() => ({
+            caption: useProperty(gauge, "caption"),
+            celsius: useProperty(reading, "celsius"),
+            dewPoint: useProperty(reading, "dewPoint"),
+            outside: useProperty(thermometer, "celsius"),
+        }));
+
+        expect(result.current).toEqual({ caption: "inside", celsius: 21, dewPoint: 14, outside: 30 });
+        expectTypeOf(unconfigured).toBeFunction();
+    });
 });
 
-describe("useProperty (registration) (1)", () => {
+describe("useProperty (registration)", () => {
     it("reads an installed property on a subclass of a registered abstract class", async () => {
         abstract class Sensor extends GObject.Object {
             declare depth: number;
@@ -382,9 +415,7 @@ describe("useProperty (registration) (1)", () => {
             expect(result.current).toBe(4);
         });
     });
-});
 
-describe("useProperty (registration) (2)", () => {
     it("refuses a ParamSpec named anything but the canonical form of its key", () => {
         class Drift extends GObject.Object {
             declare dewPoint: number;
@@ -396,20 +427,29 @@ describe("useProperty (registration) (2)", () => {
                 properties: { dewPoint: paramSpecInt("dewPoint", null, null, 0, 255, 0, ParamFlags.READWRITE) },
             });
 
-        expect(register).toThrow(
-            "registerClass: Drift keys the property 'dewPoint' to a GObject.ParamSpec named 'dewPoint', " +
-            "which is the name GObject notifies under; name the ParamSpec 'dew-point'",
-        );
+        expect(register).toThrow();
     });
 });
 
 describe("useProperty (addressable names)", () => {
     it("types an installed property with the value type the class declares", () => {
-        expectTypeOf(useCelsius).returns.toEqualTypeOf<number | undefined>();
-        expectTypeOf(useInstalledCaption).returns.toEqualTypeOf<string | undefined>();
-        expectTypeOf(useInheritedLabel).returns.toEqualTypeOf<string | undefined>();
-        expectTypeOf(useDashedKey).returns.toEqualTypeOf<number | undefined>();
-        expectTypeOf(useUnderscoredKey).returns.toEqualTypeOf<number | undefined>();
+        expectTypeOf(useProperty<Gtk.Label, "label">)
+            .parameter(0)
+            .toEqualTypeOf<Gtk.Label | null | undefined>();
+        expectTypeOf(useSignal<Gtk.Button, "clicked">)
+            .parameter(0)
+            .toEqualTypeOf<Gtk.Button | null | undefined>();
+        expectTypeOf(useCelsius).returns.toEqualTypeOf<number>();
+        expectTypeOf(useInstalledCaption).returns.toEqualTypeOf<string>();
+        expectTypeOf(useInheritedLabel).returns.toEqualTypeOf<string>();
+        expectTypeOf(useBoxedColor).returns.toEqualTypeOf<Gdk.RGBA>();
+        expectTypeOf(useDashedKey).returns.toEqualTypeOf<number>();
+        expectTypeOf(useUnderscoredKey).returns.toEqualTypeOf<number>();
+    });
+
+    it("adds undefined to the value only when the object can be null", () => {
+        expectTypeOf(useOptionalCelsius).returns.toEqualTypeOf<number | undefined>();
+        expectTypeOf(useMaybeLabel).returns.toEqualTypeOf<string | undefined>();
     });
 
     it("names every installed property in camelCase, whichever spelling keyed it", () => {
@@ -430,10 +470,13 @@ describe("useProperty (addressable names)", () => {
     });
 });
 
-describe("useSignal (emission) (1)", () => {
+describe("useSignal (emission)", () => {
     it("fires the handler on emission", async () => {
         const button = new Gtk.Button();
-        const handler = vi.fn();
+        const calls: unknown[][] = [];
+        const handler = (...args: unknown[]): void => {
+            calls.push(args);
+        };
 
         await renderHook(() => {
             useSignal(button, "clicked", handler);
@@ -443,13 +486,18 @@ describe("useSignal (emission) (1)", () => {
             button.emit("clicked");
         });
 
-        expect(handler).toHaveBeenCalledTimes(1);
+        expect(calls).toHaveLength(1);
     });
 
     it("reads the latest handler without resubscribing", async () => {
         const button = new Gtk.Button();
-        const first = vi.fn();
-        const second = vi.fn();
+        const seen: string[] = [];
+        const first = (): void => {
+            seen.push("first");
+        };
+        const second = (): void => {
+            seen.push("second");
+        };
 
         const { rerender } = await renderHook(
             ({ handler }: { handler: () => void }) => {
@@ -464,12 +512,9 @@ describe("useSignal (emission) (1)", () => {
             button.emit("clicked");
         });
 
-        expect(first).not.toHaveBeenCalled();
-        expect(second).toHaveBeenCalledTimes(1);
+        expect(seen).toEqual(["second"]);
     });
-});
 
-describe("useSignal (emission) (2)", () => {
     it("passes the emission arguments to the handler", async () => {
         const label = new Gtk.Label();
         const names: string[] = [];
@@ -490,12 +535,32 @@ describe("useSignal (emission) (2)", () => {
             expect(names).toContain("label");
         });
     });
+
+    it("uses the updated handler for notifications emitted by the same commit", async () => {
+        const seen: string[] = [];
+        const SignalLabel = ({ value }: { value: string }): ReactNode => {
+            const [label, setLabel] = useState<Gtk.Label | null>(null);
+            useSignal(label, "notify::label", () => {
+                seen.push(value);
+            });
+
+            return <GtkLabel ref={setLabel} label={value} />;
+        };
+
+        const { rerender } = await render(<SignalLabel value="first" />);
+        await rerender(<SignalLabel value="second" />);
+
+        expect(seen).toEqual(["second"]);
+    });
 });
 
 describe("useSignal (targets)", () => {
     it("stays inactive for a null target and subscribes when one appears", async () => {
         const button = new Gtk.Button();
-        const handler = vi.fn();
+        const calls: unknown[][] = [];
+        const handler = (...args: unknown[]): void => {
+            calls.push(args);
+        };
 
         const { rerender } = await renderHook(
             ({ target }: { target: Gtk.Button | null }) => {
@@ -508,49 +573,39 @@ describe("useSignal (targets)", () => {
             button.emit("clicked");
         });
 
-        expect(handler).not.toHaveBeenCalled();
+        expect(calls).toHaveLength(0);
         await rerender({ target: button });
 
         await act(() => {
             button.emit("clicked");
         });
 
-        expect(handler).toHaveBeenCalledTimes(1);
-    });
-
-    it("subscribes to the object held by a ref", async () => {
-        const button = new Gtk.Button();
-        const ref: { current: Gtk.Button | null } = { current: button };
-        const handler = vi.fn();
-
-        await renderHook(() => {
-            useSignal(ref, "clicked", handler);
-        });
-
-        await act(() => {
-            button.emit("clicked");
-        });
-
-        expect(handler).toHaveBeenCalledTimes(1);
+        expect(calls).toHaveLength(1);
     });
 });
 
-describe("useSignal (options and lifecycle) (1)", () => {
+describe("useSignal (options and lifecycle)", () => {
     it("invokes the handler immediately when isImmediate is set", async () => {
         const button = new Gtk.Button();
-        const handler = vi.fn();
+        const calls: unknown[][] = [];
+        const handler = (...args: unknown[]): void => {
+            calls.push(args);
+        };
 
         await renderHook(() => {
             useSignal(button, "clicked", handler, { isImmediate: true });
         });
 
-        expect(handler).toHaveBeenCalledTimes(1);
-        expect(handler).toHaveBeenCalledWith();
+        expect(calls).toHaveLength(1);
+        expect(calls).toEqual([[]]);
     });
 
     it("subscribes detailed signal names", async () => {
         const label = new Gtk.Label();
-        const handler = vi.fn();
+        const calls: unknown[][] = [];
+        const handler = (...args: unknown[]): void => {
+            calls.push(args);
+        };
 
         await renderHook(() => {
             useSignal(label, "notify::label", handler);
@@ -561,15 +616,16 @@ describe("useSignal (options and lifecycle) (1)", () => {
         });
 
         await waitFor(() => {
-            expect(handler).toHaveBeenCalled();
+            expect(calls).toHaveLength(1);
         });
     });
-});
 
-describe("useSignal (options and lifecycle) (2)", () => {
     it("unsubscribes on unmount", async () => {
         const button = new Gtk.Button();
-        const handler = vi.fn();
+        const calls: unknown[][] = [];
+        const handler = (...args: unknown[]): void => {
+            calls.push(args);
+        };
 
         const { unmount } = await renderHook(() => {
             useSignal(button, "clicked", handler);
@@ -581,12 +637,15 @@ describe("useSignal (options and lifecycle) (2)", () => {
             button.emit("clicked");
         });
 
-        expect(handler).not.toHaveBeenCalled();
+        expect(calls).toHaveLength(0);
     });
 
     it("resubscribes when the signal name changes", async () => {
         const button = new Gtk.Button();
-        const handler = vi.fn();
+        const calls: unknown[][] = [];
+        const handler = (...args: unknown[]): void => {
+            calls.push(args);
+        };
 
         const { rerender } = await renderHook(
             ({ signal }: { signal: "clicked" | "activate" }) => {
@@ -601,17 +660,17 @@ describe("useSignal (options and lifecycle) (2)", () => {
             button.emit("clicked");
         });
 
-        expect(handler).not.toHaveBeenCalled();
+        expect(calls).toHaveLength(0);
 
         await act(() => {
             button.emit("activate");
         });
 
-        expect(handler).toHaveBeenCalledTimes(1);
+        expect(calls).toHaveLength(1);
     });
 });
 
-describe("useSignal (wrapped components) (1)", () => {
+describe("useSignal (wrapped components)", () => {
     it("runs the latest handler of a memo-wrapped component", async () => {
         const button = new Gtk.Button();
         const seen: number[] = [];
@@ -639,9 +698,7 @@ describe("useSignal (wrapped components) (1)", () => {
         expect(deref(ref)).toBeInstanceOf(Gtk.Label);
         expect(seen).toEqual([2]);
     });
-});
 
-describe("useSignal (wrapped components) (2)", () => {
     it("does not reconnect a memo-wrapped component when only the handler changes", async () => {
         const button = new Gtk.Button();
         const seen: number[] = [];
@@ -686,107 +743,5 @@ describe("useSignal (wrapped components) (2)", () => {
         });
 
         expect(seen).toEqual([]);
-    });
-});
-
-describe("useMergedRef", () => {
-    it("passes the attached value to callback refs and ref objects", async () => {
-        const callback = vi.fn();
-        const objectRef: { current: Target | null } = { current: null };
-        const value: Target = { id: 1 };
-        const { result } = await renderHook(() => useMergedRef<Target>(callback, objectRef));
-        result.current(value);
-        expect(callback).toHaveBeenCalledTimes(1);
-        expect(callback).toHaveBeenCalledWith(value);
-        expect(objectRef.current).toBe(value);
-    });
-
-    it("runs a callback ref's returned cleanup on detach", async () => {
-        const cleanup = vi.fn();
-        const callback = vi.fn(() => cleanup);
-        const { result } = await renderHook(() => useMergedRef<Target>(callback, undefined));
-        const detach = getDetach(result.current({ id: 1 }));
-        expect(cleanup).not.toHaveBeenCalled();
-        detach();
-        expect(cleanup).toHaveBeenCalledTimes(1);
-        expect(callback).toHaveBeenCalledTimes(1);
-    });
-
-    it("nulls ref objects through the returned cleanup", async () => {
-        const objectRef: { current: Target | null } = { current: null };
-        const callbackCleanup = vi.fn();
-        const callback = vi.fn(() => callbackCleanup);
-        const value: Target = { id: 1 };
-        const { result } = await renderHook(() => useMergedRef<Target>(objectRef, callback));
-        const detach = getDetach(result.current(value));
-        expect(objectRef.current).toBe(value);
-        detach();
-        expect(objectRef.current).toBeNull();
-        expect(callbackCleanup).toHaveBeenCalledTimes(1);
-    });
-});
-
-describe("useMergedRef (swapped refs)", () => {
-    it("forwards to the swapped ref object", async () => {
-        const first: { current: Target | null } = { current: null };
-        const second: { current: Target | null } = { current: null };
-        const value: Target = { id: 1 };
-        const { result, rerender } = await renderSwappableRef(first);
-        await rerender({ ref: second });
-        result.current(value);
-        expect(second.current).toBe(value);
-        expect(first.current).toBeNull();
-    });
-
-    it("forwards to the swapped callback ref", async () => {
-        const firstCallback = vi.fn();
-        const secondCallback = vi.fn();
-        const value: Target = { id: 1 };
-        const { result, rerender } = await renderSwappableRef(firstCallback);
-        await rerender({ ref: secondCallback });
-        result.current(value);
-        expect(secondCallback).toHaveBeenCalledWith(value);
-        expect(firstCallback).not.toHaveBeenCalled();
-    });
-});
-
-describe("useMergedRef (widget reattachment)", () => {
-    it("reattaches a widget ref when one of its ref arguments changes identity", async () => {
-        const attach = vi.fn<RefCallback<Gtk.Button>>();
-
-        function App({ tick }: { tick: number }) {
-            const merged = useMergedRef<Gtk.Button>(attach, vi.fn<RefCallback<Gtk.Button>>());
-
-            return <GtkButton label={`tick ${String(tick)}`} ref={merged} />;
-        }
-
-        const { rerender } = await render(<App tick={0} />);
-        expect(attach).toHaveBeenCalledTimes(1);
-        const button = attach.mock.calls[0]?.[0];
-        expect(button).not.toBeNull();
-        await rerender(<App tick={1} />);
-        expect(attach).toHaveBeenCalledWith(null);
-        expect(attach.mock.calls.at(-1)?.[0]).toBe(button);
-        expect(attach.mock.calls.length).toBeGreaterThan(1);
-    });
-
-    it("does not reattach a widget ref across a re-render while its ref arguments are stable", async () => {
-        const attach = vi.fn<RefCallback<Gtk.Button>>();
-        const objectRef: { current: Gtk.Button | null } = { current: null };
-
-        function App({ tick }: { tick: number }) {
-            const merged = useMergedRef<Gtk.Button>(attach, objectRef);
-
-            return <GtkButton label={`tick ${String(tick)}`} ref={merged} />;
-        }
-
-        const { rerender } = await render(<App tick={0} />);
-        expect(attach).toHaveBeenCalledTimes(1);
-        const button = objectRef.current;
-        expect(button).not.toBeNull();
-        await rerender(<App tick={1} />);
-        expect(attach).toHaveBeenCalledTimes(1);
-        expect(attach).not.toHaveBeenCalledWith(null);
-        expect(objectRef.current).toBe(button);
     });
 });

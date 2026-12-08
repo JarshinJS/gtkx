@@ -1,9 +1,10 @@
-import { type ExternalObject, getHandle, type Handle, read, t } from "@gtkx/runtime";
-import type { PathData } from "./types.js";
-import { PathDataType } from "./enums.js";
+import { type ExternalObject, getHandle, type Handle, t, wrapHandle } from "@gtkx/runtime";
+import { readCountedArray } from "@gtkx/runtime/internal";
+import type { PathData, Point } from "./types.js";
+import { PathDataType, type Status } from "./enums.js";
+import { checkStatus } from "./status.js";
 
 type PathBuffer = ExternalObject<Handle>;
-type Point = { x: number; y: number };
 type SegmentReader = (data: PathBuffer, base: number) => PathData;
 
 const ELEMENT_SIZE = 16;
@@ -11,7 +12,6 @@ const DATA_OFFSET = 8;
 const NUM_DATA_OFFSET = 16;
 const DOUBLE = t.fieldAt(t.float64);
 const INT = t.fieldAt(t.int32);
-const NUM_DATA = t.field(t.int32, NUM_DATA_OFFSET);
 
 const readPoint = (data: PathBuffer, base: number): Point => ({
     x: DOUBLE.read(data, base) as number,
@@ -31,45 +31,23 @@ const readCurveTo: SegmentReader = (data, base) => {
 
 const readClosePath: SegmentReader = () => ({ type: "closePath" });
 
-const segmentReaderFor = (headerType: PathDataType): SegmentReader | null => {
-    switch (headerType) {
-        case PathDataType.MOVE_TO: {
-            return readMoveTo;
-        }
-        case PathDataType.LINE_TO: {
-            return readLineTo;
-        }
-        case PathDataType.CURVE_TO: {
-            return readCurveTo;
-        }
-        case PathDataType.CLOSE_PATH: {
-            return readClosePath;
-        }
-        default: {
-            return null;
-        }
-    }
+const segmentReaders: Record<PathDataType, SegmentReader> = {
+    [PathDataType.MOVE_TO]: readMoveTo,
+    [PathDataType.LINE_TO]: readLineTo,
+    [PathDataType.CURVE_TO]: readCurveTo,
+    [PathDataType.CLOSE_PATH]: readClosePath,
 };
 
 const parsePath = (pathHandle: PathBuffer): PathData[] => {
-    const numData = NUM_DATA.read(pathHandle) as number;
-
-    if (numData === 0) {
-        return [];
-    }
-
-    const data = read(pathHandle, t.struct("borrowed", { size: numData * ELEMENT_SIZE }), DATA_OFFSET) as PathBuffer;
+    checkStatus(INT.read(pathHandle, 0) as Status, "path");
+    const { length, data } = readCountedArray(pathHandle, DATA_OFFSET, NUM_DATA_OFFSET, ELEMENT_SIZE);
     const segments: PathData[] = [];
     let index = 0;
 
-    while (index < numData) {
+    while (index < length) {
         const base = index * ELEMENT_SIZE;
-        const reader = segmentReaderFor(INT.read(data, base) as PathDataType);
-
-        if (reader !== null) {
-            segments.push(reader(data, base));
-        }
-
+        const reader = segmentReaders[INT.read(data, base) as PathDataType];
+        segments.push(reader(data, base));
         index += INT.read(data, base + 4) as number;
     }
 
@@ -77,8 +55,8 @@ const parsePath = (pathHandle: PathBuffer): PathData[] => {
 };
 
 /**
- * A cairo path (`cairo_path_t`). Instances come from the bindings that hand one back, and the bindings that take
- * one, such as `Gsk.PathBuilder.addCairoPath`, accept it as is.
+ * A cairo path (`cairo_path_t`). `Context.copyPath()` and `Context.copyPathFlat()` return one, and
+ * `Context.appendPath` and bindings that take one, such as `Gsk.PathBuilder.addCairoPath`, accept it as is.
  */
 abstract class Path {
     /** Reads the segments of the path in drawing order. */
@@ -87,4 +65,10 @@ abstract class Path {
     }
 }
 
-export { parsePath, Path };
+const wrapPath = (pathHandle: PathBuffer): Path => {
+    checkStatus(INT.read(pathHandle, 0) as Status, "path");
+
+    return wrapHandle(pathHandle, Path);
+};
+
+export { parsePath, Path, wrapPath };

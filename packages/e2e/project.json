@@ -1,0 +1,100 @@
+{
+    "$schema": "../../node_modules/nx/schemas/project-schema.json",
+    "name": "@gtkx/e2e",
+    "namedInputs": {
+        "integration": [
+            "default",
+            "{workspaceRoot}/packages/native/src/**/*",
+            "{workspaceRoot}/packages/native/Cargo.toml",
+            "{workspaceRoot}/packages/native/Cargo.lock",
+            "{workspaceRoot}/packages/native/build.rs",
+            "{workspaceRoot}/rust-toolchain.toml",
+            "nativeEnvironment"
+        ]
+    },
+    "targets": {
+        "lint": {},
+        "codegen": {
+            "command": "gtkx codegen",
+            "options": {
+                "cwd": "{projectRoot}"
+            },
+            "cache": true,
+            "dependsOn": ["gtkx:bindings", "@gtkx/cli:build"],
+            "outputs": [
+                "{projectRoot}/node_modules/.gtkx",
+                "{projectRoot}/tests/fixtures/com.gtkx.test.useSetting.gschema.d.xml.ts"
+            ],
+            "inputs": [
+                "default",
+                "^production",
+                {
+                    "dependentTasksOutputFiles": "**/*.{js,d.ts,json}",
+                    "transitive": true
+                }
+            ]
+        },
+        "_test:fixtures": {
+            "cache": true,
+            "dependsOn": ["@gtkx/utils:build", "_test:fixtures:compile"],
+            "inputs": [
+                "{projectRoot}/tests/helpers/native-fixtures*.ts",
+                "{workspaceRoot}/packages/codegen/src/**/*",
+                "{workspaceRoot}/packages/codegen/overrides/**/*",
+                "{workspaceRoot}/packages/runtime/package.json",
+                "{workspaceRoot}/packages/utils/src/**/*",
+                "sharedGlobals",
+                "nativeEnvironment"
+            ],
+            "outputs": [
+                "{workspaceRoot}/build/native-tests/node_modules/.gtkx",
+                "{projectRoot}/tests/native/node_modules"
+            ],
+            "command": "pnpm run _test:fixtures",
+            "options": {
+                "cwd": "{projectRoot}"
+            }
+        },
+        "_test:fixtures:compile": {
+            "command": "tsx tests/helpers/native-fixtures-compile.ts",
+            "options": {
+                "cwd": "{projectRoot}"
+            },
+            "cache": true,
+            "dependsOn": ["@gtkx/utils:build"],
+            "inputs": [
+                "{projectRoot}/tests/helpers/native-fixtures-compile.ts",
+                "{workspaceRoot}/packages/utils/src/**/*",
+                "sharedGlobals",
+                "nativeEnvironment"
+            ],
+            "outputs": ["{workspaceRoot}/build/native-tests/gi-tests/build"]
+        },
+        "e2e": {
+            "command": "vitest run",
+            "options": {
+                "cwd": "{projectRoot}"
+            },
+            "dependsOn": ["^build", "gtkx:bindings", "codegen", "@gtkx/native:test-asan"],
+            "inputs": [
+                "...",
+                "integration",
+                "^production",
+                {
+                    "dependentTasksOutputFiles": "**/*.{js,node,d.ts}",
+                    "transitive": true
+                }
+            ],
+            "cache": true
+        },
+        "lint-oxlint": {
+            "dependsOn": ["...", "codegen", "_test:fixtures"]
+        },
+        "typecheck": {
+            "dependsOn": ["...", "^build", "codegen", "_test:fixtures"]
+        },
+        "lint-eslint": {
+            "dependsOn": ["...", "codegen", "_test:fixtures"]
+        }
+    }
+}

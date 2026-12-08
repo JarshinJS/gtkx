@@ -1,18 +1,22 @@
+import * as Adw from "@gtkx/gi/adw";
+import * as GLib from "@gtkx/gi/glib";
 import * as Gtk from "@gtkx/gi/gtk";
+import * as Pango from "@gtkx/gi/pango";
 import {
     isAccessibleNumberMatch,
     readAccessibleBooleanProperty,
     readAccessibleFlag,
     readAccessibleInt,
+    readAccessibleNumber,
     readAccessibleRelation,
     readAccessibleState,
-    readAccessibleNumber as readNativeNumber,
-    readAccessibleString as readNativeString,
+    readAccessibleString,
 } from "./accessible-native.js";
 import { EDITABLE_ROLES, isEditable, readEditableText } from "./editable.js";
-import { isNameFromAuthor, isNameProhibited } from "./role-naming.js";
-import { children, descendants, relationCandidates } from "./traversal.js";
+import { isNameFromAuthor, isNameFromContent, isNameProhibited } from "./role-naming.js";
+import { type ChildContainer, children, descendants, relationCandidates } from "./traversal.js";
 import { callBooleanGetter, callStringGetter, getCallableMethod } from "./widget-getters.js";
+import { requireWidget } from "./widget-target.js";
 
 type WidgetValueField = "now" | "min" | "max";
 type CheckedState = "checked" | "unchecked" | "mixed";
@@ -45,12 +49,6 @@ const VALUE_PROPERTIES: Record<WidgetValueField, Gtk.AccessibleProperty> = {
     max: Gtk.AccessibleProperty.VALUE_MAX,
 };
 
-const readAccessibleString = (widget: Gtk.Widget, property: Gtk.AccessibleProperty): string | null =>
-    readNativeString(widget, property);
-
-const readAccessibleNumber = (widget: Gtk.Widget, property: Gtk.AccessibleProperty): number | null =>
-    readNativeNumber(widget, property);
-
 const readAccessibleWidgets = (widget: Gtk.Widget, relation: Gtk.AccessibleRelation): Gtk.Widget[] | null => {
     const targets = readAccessibleRelation(widget, relation, relationCandidates(widget));
     const widgets = targets.filter((target): target is Gtk.Widget => target instanceof Gtk.Widget);
@@ -58,24 +56,22 @@ const readAccessibleWidgets = (widget: Gtk.Widget, relation: Gtk.AccessibleRelat
     return widgets.length > 0 ? widgets : null;
 };
 
-const readAccessibleBoolean = (widget: Gtk.Widget, state: Gtk.AccessibleState): boolean | null =>
-    readAccessibleFlag(widget, state);
+const stripMnemonic = (text: string): string => text.replaceAll(/_(.)/g, "$1");
+const isUnderlineUsed = (widget: object): boolean => callBooleanGetter(widget, "getUseUnderline") ?? false;
 
-const getLabelText = (widget: Gtk.Widget): string | null => {
-    if (widget instanceof Gtk.Label) {
-        return widget.getLabel();
+const readNamingText = (widget: object, getter: string, value: string): string => {
+    if (getter === EDITABLE_TEXT_GETTER) {
+        return value;
     }
 
-    return readAccessibleString(widget, Gtk.AccessibleProperty.LABEL);
+    if (callBooleanGetter(widget, "getUseMarkup")) {
+        return Pango.parseMarkup(value, -1, isUnderlineUsed(widget) ? "_" : "\0")[2];
+    }
+
+    return isUnderlineUsed(widget) ? stripMnemonic(value) : value;
 };
 
-const stripMnemonic = (text: string): string => text.replaceAll(/_(.)/g, "$1");
-const isUnderlineUsed = (widget: Gtk.Widget): boolean => callBooleanGetter(widget, "getUseUnderline") ?? false;
-
-const readNamingText = (widget: Gtk.Widget, getter: string, value: string): string =>
-    getter !== EDITABLE_TEXT_GETTER && isUnderlineUsed(widget) ? stripMnemonic(value) : value;
-
-const readFirstText = (widget: Gtk.Widget, getters: string[]): string | null => {
+const readFirstText = (widget: object, getters: string[]): string | null => {
     for (const getter of getters) {
         const value = callStringGetter(widget, getter);
 
@@ -87,16 +83,39 @@ const readFirstText = (widget: Gtk.Widget, getters: string[]): string | null => 
     return null;
 };
 
+const textDecoder = new TextDecoder();
+const TRAILING_NULS = /\0+$/;
+
+const readGetterText = (widget: Gtk.Accessible): string | null =>
+    widget instanceof Gtk.Label ? widget.getText() || null : readFirstText(widget, DEFAULT_TEXT_GETTERS);
+
+const readAccessibleTextContents = (widget: Gtk.Accessible): string | null => {
+    if (!(widget instanceof Gtk.AccessibleText)) {
+        return null;
+    }
+
+    const contents = widget.vfuncGetContents(0, GLib.MAXUINT32).getData();
+    const text = contents ? textDecoder.decode(contents).replace(TRAILING_NULS, "") : "";
+
+    return text.length > 0 ? text : null;
+};
+
 /**
  * Returns a widget's own text by trying its label, text, and title getters in
- * order, or null when none produce a value.
+ * order, then the contents it exposes through `Gtk.AccessibleText`, or null
+ * when none produce a value.
  *
  * @param widget The widget to read text from.
  */
-const getWidgetText = (widget: Gtk.Widget): string | null => readFirstText(widget, DEFAULT_TEXT_GETTERS);
+const getWidgetText = (widget: Gtk.Accessible): string | null =>
+    readGetterText(widget) ?? readAccessibleTextContents(widget);
 
 const namingLabelText = (widget: Gtk.Widget): string | null => {
-    const text = getLabelText(widget);
+    if (widget instanceof Gtk.Label) {
+        return widget.getText();
+    }
+
+    const text = readAccessibleString(widget, Gtk.AccessibleProperty.LABEL);
 
     if (text === null) {
         return null;
@@ -106,14 +125,28 @@ const namingLabelText = (widget: Gtk.Widget): string | null => {
 };
 
 const isNamingLabelRole = (role: Gtk.AccessibleRole, shouldIncludePresentation: boolean): boolean =>
-    role === Gtk.AccessibleRole.LABEL ||
-    (shouldIncludePresentation && role === Gtk.AccessibleRole.PRESENTATION);
+    role === Gtk.AccessibleRole.LABEL || (shouldIncludePresentation && role === Gtk.AccessibleRole.PRESENTATION);
+
+const accessibleDescendants = function* (widget: Gtk.Widget): Generator<Gtk.Widget> {
+    for (const child of children(widget)) {
+        if (readAccessibleFlag(child, Gtk.AccessibleState.HIDDEN) !== true) {
+            yield child;
+            yield* accessibleDescendants(child);
+        }
+    }
+};
+
+const MENU_ITEM_ROLES: Set<Gtk.AccessibleRole> = new Set<Gtk.AccessibleRole>([
+    Gtk.AccessibleRole.MENU_ITEM,
+    Gtk.AccessibleRole.MENU_ITEM_CHECKBOX,
+    Gtk.AccessibleRole.MENU_ITEM_RADIO,
+]);
 
 const collectLabels = (widget: Gtk.Widget): string[] => {
-    const isIncludePresentation = widget.getAccessibleRole() === Gtk.AccessibleRole.MENU_ITEM;
+    const isIncludePresentation = MENU_ITEM_ROLES.has(widget.getAccessibleRole());
     const labels: string[] = [];
 
-    for (const descendant of descendants(widget)) {
+    for (const descendant of accessibleDescendants(widget)) {
         if (!isNamingLabelRole(descendant.getAccessibleRole(), isIncludePresentation)) {
             continue;
         }
@@ -129,11 +162,11 @@ const collectLabels = (widget: Gtk.Widget): string[] => {
 };
 
 const getWidgetLabelText = (widget: Gtk.Widget): string | null => {
-    if (widget.getAccessibleRole() !== Gtk.AccessibleRole.LABEL) {
+    if (!(widget instanceof Gtk.Label) && widget.getAccessibleRole() !== Gtk.AccessibleRole.LABEL) {
         return null;
     }
 
-    return namingLabelText(widget);
+    return namingLabelText(widget) ?? readAccessibleTextContents(widget);
 };
 
 const textContentParts = (widget: Gtk.Widget): string[] => {
@@ -143,7 +176,7 @@ const textContentParts = (widget: Gtk.Widget): string[] => {
         return [own];
     }
 
-    return [...children(widget)].flatMap((child) => textContentParts(child));
+    return [...children(widget)].flatMap(textContentParts);
 };
 
 const getWidgetTextContent = (widget: Gtk.Widget): string | null => {
@@ -153,14 +186,22 @@ const getWidgetTextContent = (widget: Gtk.Widget): string | null => {
 };
 
 const isDropDownFaceCandidate = (widget: Gtk.Widget): boolean =>
-    !(widget instanceof Gtk.Popover) && widget.getChildVisible();
+    !(widget instanceof Gtk.Popover) && widget.getVisible() && widget.getChildVisible();
 
-const dropDownChildFaceText = (child: Gtk.Widget): string | null =>
-    isDropDownFaceCandidate(child) ? getWidgetLabelText(child) ?? dropDownFaceText(child) : null;
+const dropDownFace = function* (widget: ChildContainer): Generator<Gtk.Widget> {
+    for (const child of children(widget)) {
+        if (!isDropDownFaceCandidate(child)) {
+            continue;
+        }
+
+        yield child;
+        yield* dropDownFace(child);
+    }
+};
 
 const dropDownFaceText = (widget: Gtk.Widget): string | null => {
-    for (const child of children(widget)) {
-        const text = dropDownChildFaceText(child);
+    for (const child of dropDownFace(widget)) {
+        const text = getWidgetLabelText(child);
 
         if (text !== null) {
             return text;
@@ -168,6 +209,19 @@ const dropDownFaceText = (widget: Gtk.Widget): string | null => {
     }
 
     return null;
+};
+
+const comboRowDisplayValue = (widget: Adw.ComboRow): string => {
+    if (widget.getUseSubtitle()) {
+        return widget.getSubtitle() ?? "";
+    }
+
+    const factory = widget.getFactory();
+    const current = dropDownFace(widget).find(
+        (child) => child instanceof Gtk.ListView && child.getFactory() === factory,
+    );
+
+    return current === undefined ? "" : (dropDownFaceText(current) ?? "");
 };
 
 const tabPanelTitle = (widget: Gtk.Widget): string | null => {
@@ -181,10 +235,12 @@ const tabPanelTitle = (widget: Gtk.Widget): string | null => {
 };
 
 const nameFromAuthor = (widget: Gtk.Widget): string | null =>
-    getWidgetLabelledByText(widget) ?? readAccessibleString(widget, Gtk.AccessibleProperty.LABEL);
+    getWidgetLabelledByName(widget) ??
+    readAccessibleString(widget, Gtk.AccessibleProperty.LABEL) ??
+    readFirstText(widget, ["getTitle"]);
 
 const nameFromContent = (widget: Gtk.Widget): string | null => {
-    const ownText = getWidgetText(widget);
+    const ownText = readGetterText(widget);
 
     if (ownText) {
         return ownText;
@@ -193,6 +249,22 @@ const nameFromContent = (widget: Gtk.Widget): string | null => {
     const childLabels = collectLabels(widget);
 
     return childLabels.length > 0 ? childLabels.join(" ") : null;
+};
+
+const nameFromAllowedSources = (widget: Gtk.Widget, role: Gtk.AccessibleRole): string | null => {
+    const authored = isNameFromAuthor(role) ? nameFromAuthor(widget) : null;
+
+    if (authored) {
+        return authored;
+    }
+
+    const content = isNameFromContent(role) ? nameFromContent(widget) : null;
+
+    if (content) {
+        return content;
+    }
+
+    return isNameFromAuthor(role) ? callStringGetter(widget, "getTooltipText") : null;
 };
 
 const getWidgetAccessibleName = (widget: Gtk.Widget): string | null => {
@@ -206,18 +278,10 @@ const getWidgetAccessibleName = (widget: Gtk.Widget): string | null => {
         return tabPanelTitle(widget);
     }
 
-    const authored = isNameFromAuthor(role) ? nameFromAuthor(widget) : null;
-
-    if (authored) {
-        return authored;
-    }
-
-    return nameFromContent(widget) ?? callStringGetter(widget, "getTooltipText");
+    return nameFromAllowedSources(widget, role);
 };
 
-const getWidgetName = (widget: Gtk.Widget): string | null => {
-    return widget.getName();
-};
+const getWidgetName = (widget: Gtk.Widget): string | null => widget.getName();
 
 const nonEmptyText = (text: string | null): string | null => (text === null || text === "" ? null : text);
 
@@ -239,10 +303,15 @@ const getWidgetPlaceholderText = (widget: Gtk.Widget): string | null => {
     );
 };
 
-const comboBoxDisplayValue = (widget: Gtk.Widget): string | null =>
-    widget instanceof Gtk.DropDown
+const comboBoxDisplayValue = (widget: Gtk.Widget): string | null => {
+    if (widget instanceof Adw.ComboRow) {
+        return comboRowDisplayValue(widget);
+    }
+
+    return widget instanceof Gtk.DropDown
         ? (dropDownFaceText(widget) ?? getWidgetValueText(widget))
         : (getWidgetValueText(widget) ?? dropDownFaceText(widget));
+};
 
 const getWidgetDisplayValue = (widget: Gtk.Widget): string | null => {
     if (EDITABLE_ROLES.has(widget.getAccessibleRole()) && isEditable(widget)) {
@@ -264,21 +333,34 @@ const hasDisplayValue = (widget: Gtk.Widget): boolean => {
 
 const isWidgetDisabled = (widget: Gtk.Widget): boolean => !widget.isSensitive();
 
-const hasZeroOpacityAncestor = (widget: Gtk.Widget): boolean => {
+/**
+ * Why a widget does not count as visible: the nearest widget, itself or an ancestor, that is hidden,
+ * that its container does not show, such as a collapsed revealer's child or an inactive stack page,
+ * or that is fully transparent.
+ */
+type HiddenCause = { widget: Gtk.Widget; cause: "hidden" | "unshown" | "transparent" };
+
+const findHiddenCause = (widget: Gtk.Widget): HiddenCause | null => {
     let current: Gtk.Widget | null = widget;
 
     while (current) {
+        if (!current.getVisible()) {
+            return { widget: current, cause: "hidden" };
+        }
+
+        if (!current.getChildVisible()) {
+            return { widget: current, cause: "unshown" };
+        }
+
         if (current.getOpacity() === 0) {
-            return true;
+            return { widget: current, cause: "transparent" };
         }
 
         current = current.getParent();
     }
 
-    return false;
+    return null;
 };
-
-const isWidgetVisible = (widget: Gtk.Widget): boolean => widget.isVisible() && !hasZeroOpacityAncestor(widget);
 
 const getWidgetRequiredState = (widget: Gtk.Widget): boolean | null =>
     readAccessibleBooleanProperty(widget, Gtk.AccessibleProperty.REQUIRED);
@@ -299,7 +381,7 @@ const sliceSelectedText = (widget: Gtk.Widget, start: number, end: number): stri
 
     const text = callStringGetter(widget, "getText");
 
-    /* eslint-disable-next-line @typescript-eslint/no-misused-spread -- bounds are code point offsets */
+    /* Selection bounds are code point offsets. */
     return text === null ? null : [...text].slice(start, end).join("");
 };
 
@@ -318,8 +400,6 @@ const readBoundedSelection = (widget: Gtk.Widget): string | null => {
 const getWidgetSelection = (widget: Gtk.Widget): string | null =>
     widget instanceof Gtk.TextView ? readTextViewSelection(widget) : readBoundedSelection(widget);
 
-const checkedFromActive = (isActive: boolean): CheckedState => (isActive ? "checked" : "unchecked");
-
 const isRadioToggle = (widget: Gtk.Widget): widget is Gtk.ToggleButton =>
     widget instanceof Gtk.ToggleButton && widget.getAccessibleRole() === Gtk.AccessibleRole.RADIO;
 
@@ -331,7 +411,11 @@ const getWidgetCheckedState = (widget: Gtk.Widget): CheckedState | null => {
         return state;
     }
 
-    return isRadioToggle(widget) ? checkedFromActive(widget.getActive()) : null;
+    if (!isRadioToggle(widget)) {
+        return null;
+    }
+
+    return widget.getActive() ? "checked" : "unchecked";
 };
 
 const isWidgetChecked = (widget: Gtk.Widget): boolean | null => {
@@ -343,7 +427,7 @@ const isWidgetChecked = (widget: Gtk.Widget): boolean | null => {
 const getWidgetPressedState = (widget: Gtk.Widget): boolean | null => {
     const tristate = readAccessibleState(widget, Gtk.AccessibleState.PRESSED);
 
-    return tristate === null ? null : PRESSED_BY_TRISTATE.get(tristate) ?? null;
+    return tristate === null ? null : (PRESSED_BY_TRISTATE.get(tristate) ?? null);
 };
 
 const getWidgetExpandedState = (widget: Gtk.Widget): boolean | null => {
@@ -351,11 +435,11 @@ const getWidgetExpandedState = (widget: Gtk.Widget): boolean | null => {
         return widget.getListRow()?.getExpanded() ?? null;
     }
 
-    return readAccessibleBoolean(widget, Gtk.AccessibleState.EXPANDED);
+    return readAccessibleFlag(widget, Gtk.AccessibleState.EXPANDED);
 };
 
 const getWidgetSelectedState = (widget: Gtk.Widget): boolean | null => {
-    const selected = readAccessibleBoolean(widget, Gtk.AccessibleState.SELECTED);
+    const selected = readAccessibleFlag(widget, Gtk.AccessibleState.SELECTED);
 
     if (selected !== null) {
         return selected;
@@ -368,26 +452,18 @@ const getWidgetSelectedState = (widget: Gtk.Widget): boolean | null => {
     return null;
 };
 
-const getWidgetLevel = (widget: Gtk.Widget): number | null => {
-    return readAccessibleInt(widget, Gtk.AccessibleProperty.LEVEL);
-};
+const getWidgetLevel = (widget: Gtk.Widget): number | null => readAccessibleInt(widget, Gtk.AccessibleProperty.LEVEL);
 
-const getWidgetInvalidState = (widget: Gtk.Widget): Gtk.AccessibleInvalidState | null => {
-    const value = readAccessibleState(widget, Gtk.AccessibleState.INVALID);
-
-    return value ?? null;
-};
+const getWidgetInvalidState = (widget: Gtk.Widget): Gtk.AccessibleInvalidState | null =>
+    readAccessibleState(widget, Gtk.AccessibleState.INVALID);
 
 const getWidgetErrorMessage = (widget: Gtk.Widget): Gtk.Widget[] | null =>
     readAccessibleWidgets(widget, Gtk.AccessibleRelation.ERROR_MESSAGE);
 
-const getWidgetBusyState = (widget: Gtk.Widget): boolean | null => {
-    return readAccessibleBoolean(widget, Gtk.AccessibleState.BUSY);
-};
+const getWidgetBusyState = (widget: Gtk.Widget): boolean | null => readAccessibleFlag(widget, Gtk.AccessibleState.BUSY);
 
-const getWidgetDescription = (widget: Gtk.Widget): string | null => {
-    return readAccessibleString(widget, Gtk.AccessibleProperty.DESCRIPTION);
-};
+const getWidgetDescription = (widget: Gtk.Widget): string | null =>
+    readAccessibleString(widget, Gtk.AccessibleProperty.DESCRIPTION);
 
 const getWidgetValueNow = (widget: Gtk.Widget): number | null =>
     readAccessibleNumber(widget, Gtk.AccessibleProperty.VALUE_NOW);
@@ -398,23 +474,11 @@ const getWidgetValueText = (widget: Gtk.Widget): string | null =>
 const isWidgetValueMatch = (widget: Gtk.Widget, field: WidgetValueField, expected: number): boolean =>
     isAccessibleNumberMatch(widget, VALUE_PROPERTIES[field], expected);
 
-const getWidgetOwnLabel = (widget: Gtk.Widget): string | null => {
-    return readAccessibleString(widget, Gtk.AccessibleProperty.LABEL);
-};
+const getWidgetOwnLabel = (widget: Gtk.Widget): string | null =>
+    readAccessibleString(widget, Gtk.AccessibleProperty.LABEL);
 
-const collectAccessibleNames = (targets: Gtk.Widget[]): string[] => {
-    const texts: string[] = [];
-
-    for (const target of targets) {
-        const text = getWidgetAccessibleName(target);
-
-        if (text) {
-            texts.push(text);
-        }
-    }
-
-    return texts;
-};
+const collectAccessibleNames = (targets: Gtk.Widget[]): string[] =>
+    targets.map(getWidgetAccessibleName).filter((text): text is string => text !== null && text !== "");
 
 const isSelfLabelling = (widget: Gtk.Widget, targets: Gtk.Widget[]): boolean => {
     const own = new Set(descendants(widget));
@@ -422,27 +486,41 @@ const isSelfLabelling = (widget: Gtk.Widget, targets: Gtk.Widget[]): boolean => 
     return targets.every((target) => own.has(target));
 };
 
+const joinTexts = (texts: string[]): string | null => (texts.length > 0 ? texts.join(" ") : null);
+
+const labelledByText = (targets: Gtk.Widget[]): string | null => joinTexts(collectAccessibleNames(targets));
+
+const referencedName = (target: Gtk.Widget, isPresentationIncluded: boolean): string =>
+    getWidgetAccessibleName(target) ||
+    (isPresentationIncluded ? namingLabelText(target) : null) ||
+    collectLabels(target).join(" ");
+
+const getWidgetLabelledByName = (widget: Gtk.Widget): string | null => {
+    const targets = readAccessibleWidgets(widget, Gtk.AccessibleRelation.LABELLED_BY);
+    const isPresentationIncluded = MENU_ITEM_ROLES.has(widget.getAccessibleRole());
+
+    return targets === null
+        ? null
+        : joinTexts(
+              targets.map((target) => referencedName(target, isPresentationIncluded)).filter((text) => text !== ""),
+          );
+};
+
 const getWidgetLabelledByText = (widget: Gtk.Widget): string | null => {
     const targets = readAccessibleWidgets(widget, Gtk.AccessibleRelation.LABELLED_BY);
 
-    if (targets === null) {
-        return null;
-    }
-
-    const texts = collectAccessibleNames(targets);
-
-    return texts.length > 0 ? texts.join(" ") : null;
+    return targets === null ? null : labelledByText(targets);
 };
 
 const getWidgetExternalLabelText = (widget: Gtk.Widget): string | null => {
     const targets = readAccessibleWidgets(widget, Gtk.AccessibleRelation.LABELLED_BY);
 
-    return targets === null || isSelfLabelling(widget, targets) ? null : getWidgetLabelledByText(widget);
+    return targets === null || isSelfLabelling(widget, targets) ? null : labelledByText(targets);
 };
 
 const isTooltipUsedAsName = (widget: Gtk.Widget): boolean =>
     readAccessibleString(widget, Gtk.AccessibleProperty.LABEL) === null &&
-    getWidgetText(widget) === null &&
+    readGetterText(widget) === null &&
     collectLabels(widget).length === 0;
 
 const getWidgetDescribedByText = (widget: Gtk.Widget): string | null => {
@@ -462,27 +540,40 @@ const getWidgetDescribedByText = (widget: Gtk.Widget): string | null => {
     return isTooltipUsedAsName(widget) ? null : callStringGetter(widget, "getTooltipText");
 };
 
+const isHiddenWithin = (widget: Gtk.Widget, hiddenWidgets: Map<Gtk.Widget, boolean>): boolean => {
+    const cached = hiddenWidgets.get(widget);
+
+    if (cached !== undefined) {
+        return cached;
+    }
+
+    const parent = widget.getParent();
+
+    const isHidden =
+        readAccessibleFlag(widget, Gtk.AccessibleState.HIDDEN) === true ||
+        (parent !== null && isHiddenWithin(parent, hiddenWidgets));
+
+    hiddenWidgets.set(widget, isHidden);
+
+    return isHidden;
+};
+
+const buildInaccessibilityCheck = (): ((target: Gtk.Accessible) => boolean) => {
+    const hiddenWidgets: Map<Gtk.Widget, boolean> = new Map();
+
+    return (target) => isHiddenWithin(requireWidget(target), hiddenWidgets);
+};
+
 /**
  * Returns whether a widget is excluded from the accessibility tree, because it or one of its
  * ancestors is marked hidden.
  *
- * @param widget The widget to test.
+ * @param target The widget to test.
  */
-const isInaccessible = (widget: Gtk.Widget): boolean => {
-    let current: Gtk.Widget | null = widget;
-
-    while (current) {
-        if (readAccessibleBoolean(current, Gtk.AccessibleState.HIDDEN) === true) {
-            return true;
-        }
-
-        current = current.getParent();
-    }
-
-    return false;
-};
+const isInaccessible = (target: Gtk.Accessible): boolean => buildInaccessibilityCheck()(target);
 
 export {
+    buildInaccessibilityCheck,
     namingLabelText,
     getWidgetText,
     getWidgetTextContent,
@@ -493,7 +584,7 @@ export {
     getWidgetDisplayValue,
     hasDisplayValue,
     isWidgetDisabled,
-    isWidgetVisible,
+    findHiddenCause,
     getWidgetRequiredState,
     getWidgetSelection,
     getWidgetDescribedByText,

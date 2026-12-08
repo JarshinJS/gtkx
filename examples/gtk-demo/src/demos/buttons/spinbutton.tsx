@@ -32,9 +32,8 @@ const MONTHS = [
     "December",
 ];
 
-// eslint-disable-next-line gtkx/no-library-prefix
 const GTK_INPUT_ERROR = -1;
-const DECIMAL_PREFIX_PATTERN = /^\s*([+-]?\d+)/;
+const DECIMAL_PATTERN = /^\s*([+-]?\d+)$/;
 
 const spinbuttonDemo: Demo = {
     id: "spinbutton",
@@ -50,7 +49,7 @@ const spinbuttonDemo: Demo = {
 };
 
 const parseDecimal = (text: string): number => {
-    const match = DECIMAL_PREFIX_PATTERN.exec(text);
+    const match = DECIMAL_PATTERN.exec(text);
 
     return match ? Number(match[1]) : NaN;
 };
@@ -65,8 +64,8 @@ const parseTimeOfDay = (text: string): number | null => {
         return null;
     }
 
-    const hours = parseDecimal(parts[0] ?? "");
-    const minutes = parseDecimal(parts[1] ?? "");
+    const hours = parseDecimal(parts[0] as string);
+    const minutes = parseDecimal(parts[1] as string);
 
     if (!isValidTimeOfDay(hours, minutes)) {
         return null;
@@ -84,11 +83,7 @@ const handleHexInput = (spin: Gtk.SpinButton): [number, number] => {
     }
 
     const sign = match[1] === "-" ? -1 : 1;
-    const parsed = sign * Number.parseInt(match[2] ?? "", 16);
-
-    if (Number.isNaN(parsed)) {
-        return [GTK_INPUT_ERROR, 0];
-    }
+    const parsed = sign * Number.parseInt(match[2] as string, 16);
 
     return [1, parsed];
 };
@@ -123,6 +118,10 @@ const handleTimeOutput = (spin: Gtk.SpinButton) => {
 const handleMonthInput = (spin: Gtk.SpinButton): [number, number] => {
     const text = spin.getText().toLowerCase();
 
+    if (text.length === 0) {
+        return [GTK_INPUT_ERROR, 0];
+    }
+
     for (const [i, month] of MONTHS.entries()) {
         if (month.toLowerCase().startsWith(text)) {
             return [1, i + 1];
@@ -135,7 +134,7 @@ const handleMonthInput = (spin: Gtk.SpinButton): [number, number] => {
 const handleMonthOutput = (spin: Gtk.SpinButton) => {
     const value = spin.getValue();
     const index = Math.round(value) - 1;
-    spin.setText(MONTHS[index] ?? "January");
+    spin.setText(MONTHS[index] as string);
 
     return true;
 };

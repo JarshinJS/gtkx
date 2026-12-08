@@ -1,11 +1,4 @@
 {
-    "entryPoints": [
-        "./dist/index.d.ts",
-        "./dist/vite-plugin.d.ts"
-    ],
-    "intentionallyNotExported": [
-        "LoadConfigOptions",
-        "ResolvedReactCompilerOptions",
-        "configSchema"
-    ]
+    "entryPoints": ["./src/index.ts", "./src/vite-plugin.ts"],
+    "intentionallyNotExported": ["ResolvedReactCompilerOptions"]
 }

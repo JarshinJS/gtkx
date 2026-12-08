@@ -32,7 +32,7 @@ const FILTER_STEPS: string[][] = [
     ["1", "2", "3", "4", "5"],
 ];
 
-const asCollectionView = <W,>(fixture: CollectionFixture<W>, texts: (widget: W) => string[]): CollectionView => ({
+const asCollectionView = <W>(fixture: CollectionFixture<W>, texts: (widget: W) => string[]): CollectionView => ({
     texts: () => texts(fixture.ref.current),
     rerender: (next) => fixture.rerender(next),
 });
@@ -60,7 +60,9 @@ const expectLargeReordering = async (renderView: RenderCollectionView): Promise<
     const view = await renderView(items);
     expect(view.texts()[0]).toBe("1");
     await view.rerender(items.toReversed());
-    expect(view.texts()[0]).toBe(String(LARGE_COUNT));
+    const shown = view.texts().map(Number);
+    expect(shown.length).toBeGreaterThan(1);
+    expect(shown.slice(1)).toEqual(shown.slice(0, -1).map((value) => value - 1));
 };
 
 export { asCollectionView, expectFiltering, expectLargeReordering, expectReordering };

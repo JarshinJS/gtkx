@@ -1,21 +1,32 @@
 import * as GObject from "@gtkx/gi/gobject";
-import { getSignalBaseName, type SignalHandler } from "@gtkx/runtime";
-import { getOrInsert, toCamelIdentifier } from "@gtkx/utils";
-import type { HandlerRecord, SignalTarget } from "./node.js";
-import { type TypeInfo, typeInfoFor } from "./metadata.js";
+import { getSignalBaseName, offSignal, onSignal, type SignalHandler } from "@gtkx/runtime";
+import { getObjectProperty } from "@gtkx/runtime/internal";
+import { toCamelIdentifier } from "@gtkx/utils";
+import { type Dispatch, type HandlerRecord, isFromCurrentRender, isUncommitted, type SignalTarget } from "./node.js";
+import { isReadableProperty, type TypeInfo, typeInfoFor } from "./metadata.js";
 
 type NotifyBinding = { property: string | null };
 
+type PendingWrite = string | null | typeof CHILD_PLACEMENT;
+
 const NOTIFY_SIGNAL = "notify";
 const NOTIFY_DETAIL_PREFIX = "notify::";
-const pendingWrites: (string | null)[] = [];
+const SHUTDOWN_SIGNAL = "shutdown";
+const CHILD_PLACEMENT = Symbol("child placement");
+const pendingWrites: PendingWrite[] = [];
+const queuedNotifies: Map<HandlerRecord, Map<string, () => unknown>> = new Map();
+const heldNotifies: WeakMap<SignalTarget, Map<HandlerRecord, Map<string, () => unknown>>> = new WeakMap();
+const valuesBeforePlacement: Map<HandlerRecord, unknown> = new Map();
 const canonicalNames: Map<string, string> = new Map();
+const retainedShutdownHandlers: Set<HandlerRecord> = new Set();
+let isFlushScheduled = false;
+let renderingDepth = 0;
 
 const isApplyingWrite = (): boolean => pendingWrites.length > 0;
-const canonicalName = (property: string): string => getOrInsert(canonicalNames, property, toCamelIdentifier);
+const canonicalName = (property: string): string => canonicalNames.getOrInsertComputed(property, toCamelIdentifier);
 
-const runWrite = <T>(property: string | null, write: () => T): T => {
-    pendingWrites.push(property === null ? null : canonicalName(property));
+const runWrite = <T>(pending: PendingWrite, write: () => T): T => {
+    pendingWrites.push(typeof pending === "string" ? canonicalName(pending) : pending);
 
     try {
         return write();
@@ -24,8 +35,23 @@ const runWrite = <T>(property: string | null, write: () => T): T => {
     }
 };
 
-const applyWrite = <T>(property: string, write: () => T): T => runWrite(property, write);
+const applyWrite: <T>(property: string, write: () => T) => T = runWrite;
 const applyMutation = <T>(write: () => T): T => runWrite(null, write);
+
+/**
+ * Runs `render`, the renderer's part of React's render phase, such as creating an instance or placing its first
+ * children. The signals that work makes the objects of the render's new elements emit reach their handlers before React
+ * commits them, as GTK setting up the items of a new list item factory does.
+ */
+const whileRendering = <T>(render: () => T): T => {
+    renderingDepth += 1;
+
+    try {
+        return render();
+    } finally {
+        renderingDepth -= 1;
+    }
+};
 
 const notifyBindingFor = (signal: string): NotifyBinding | null => {
     if (signal === NOTIFY_SIGNAL) {
@@ -49,62 +75,234 @@ const notifiedProperty = (notify: NotifyBinding, args: unknown[]): string | null
     return pspec instanceof GObject.ParamSpec ? canonicalName(pspec.getName()) : null;
 };
 
-const isSuppressedNotify = (notify: NotifyBinding, args: unknown[]): boolean => {
-    const notified = notifiedProperty(notify, args);
-
-    return notified === null || pendingWrites.includes(null) || pendingWrites.includes(notified);
-};
-
-const isSuppressed = (record: HandlerRecord, notify: NotifyBinding | null, args: unknown[]): boolean => {
-    if (!record.isBlockable || !isApplyingWrite()) {
-        return false;
-    }
-
-    return notify === null || isSuppressedNotify(notify, args);
-};
-
 const isBlockableSignal = (info: TypeInfo, signal: string): boolean =>
     info.userEventSignals.has(getSignalBaseName(signal));
 
-const invokeHandler = (
-    target: SignalTarget,
-    record: HandlerRecord,
-    notify: NotifyBinding | null,
-    args: unknown[],
-): unknown => {
+const invokeHandler = (record: HandlerRecord, notify: NotifyBinding | null, args: unknown[]): unknown => {
     const property = notify?.property ?? null;
 
     return property === null
-        ? record.handler(...args, target.object)
-        : record.handler(Reflect.get(target.object, property), target.object);
+        ? record.handler(...args, record.object)
+        : record.handler(getObjectProperty(record.object, property), record.object);
 };
 
-const wrapHandler = (target: SignalTarget, record: HandlerRecord, notify: NotifyBinding | null): SignalHandler =>
+const queuePlacementNotify = (record: HandlerRecord, property: string, deliver: () => unknown): void => {
+    queuedNotifies.getOrInsertComputed(record, () => new Map()).set(property, deliver);
+};
+
+const dropQueuedNotify = (record: HandlerRecord, property: string): void => {
+    queuedNotifies.get(record)?.delete(property);
+};
+
+const isUnchangedSincePlacement = (record: HandlerRecord, property: string): boolean =>
+    valuesBeforePlacement.has(record) &&
+    Object.is(valuesBeforePlacement.get(record), getObjectProperty(record.object, property));
+
+const flushQueuedNotifies = (): void => {
+    isFlushScheduled = false;
+    const deliveries = [...queuedNotifies].flatMap(([record, byProperty]) =>
+        [...byProperty]
+            .filter(([property]) => !isUnchangedSincePlacement(record, property))
+            .map(([, deliver]) => deliver),
+    );
+    queuedNotifies.clear();
+    valuesBeforePlacement.clear();
+
+    for (const deliver of deliveries) {
+        deliver();
+    }
+};
+
+const recordValuesBeforePlacement = (target: SignalTarget): void => {
+    const info = typeInfoFor(target.typeName);
+
+    for (const record of target.handlers.values()) {
+        const property = notifyBindingFor(record.signal)?.property ?? null;
+
+        if (property !== null && !valuesBeforePlacement.has(record) && isReadableProperty(info, property)) {
+            valuesBeforePlacement.set(record, getObjectProperty(record.object, property));
+        }
+    }
+};
+
+/**
+ * Attaches, detaches or reorders a child of `target`. Signals the change causes stay blocked, but property
+ * notifications are queued and delivered after the commit, unless the commit writes the property itself or the
+ * value of a property `target` notifies ends up unchanged.
+ */
+const applyPlacement = <T>(target: SignalTarget, write: () => T): T => {
+    recordValuesBeforePlacement(target);
+
+    return runWrite(CHILD_PLACEMENT, write);
+};
+
+/**
+ * Drops the notifications of `property` that child placement queued for `object`, for a property the commit leaves at
+ * the value its prop asks for.
+ */
+const settleQueuedNotifies = (object: GObject.Object, property: string): void => {
+    const name = canonicalName(property);
+
+    for (const record of queuedNotifies.keys()) {
+        if (record.object === object) {
+            dropQueuedNotify(record, name);
+        }
+    }
+};
+
+/**
+ * Delivers, after the commit's layout effects, the notifications that its child attaches and detaches caused and
+ * that no later write in the commit superseded.
+ */
+const scheduleQueuedNotifies = (): void => {
+    if (isFlushScheduled) {
+        return;
+    }
+
+    if (queuedNotifies.size === 0) {
+        valuesBeforePlacement.clear();
+
+        return;
+    }
+
+    isFlushScheduled = true;
+    queueMicrotask(flushQueuedNotifies);
+};
+
+const handleNotify = (
+    record: HandlerRecord,
+    notify: NotifyBinding,
+    args: unknown[],
+    deliver: () => unknown,
+): unknown => {
+    const notified = notifiedProperty(notify, args);
+
+    if (notified === null) {
+        return undefined;
+    }
+
+    if (pendingWrites.includes(notified)) {
+        dropQueuedNotify(record, notified);
+
+        return undefined;
+    }
+
+    if (pendingWrites.includes(null)) {
+        return undefined;
+    }
+
+    if (pendingWrites.includes(CHILD_PLACEMENT)) {
+        queuePlacementNotify(record, notified, deliver);
+
+        return undefined;
+    }
+
+    return deliver();
+};
+
+/**
+ * Holds the notification of `record`, whose element React has not committed, until {@link releaseNotifies}, unless
+ * the renderer is writing the notified property.
+ */
+const holdNotify = (
+    record: HandlerRecord,
+    notify: NotifyBinding,
+    args: unknown[],
+    deliver: () => unknown,
+): undefined => {
+    const notified = notifiedProperty(notify, args);
+
+    if (notified !== null && !pendingWrites.includes(notified) && !pendingWrites.includes(null)) {
+        heldNotifies
+            .getOrInsertComputed(record.owner, () => new Map())
+            .getOrInsertComputed(record, () => new Map())
+            .set(notified, deliver);
+    }
+
+    return undefined;
+};
+
+/**
+ * Queues the notifications held for `owner`, an element React now commits, to be delivered after the commit like
+ * those that placing children causes.
+ */
+const releaseNotifies = (owner: SignalTarget): void => {
+    for (const [record, byProperty] of heldNotifies.get(owner) ?? []) {
+        for (const [property, deliver] of byProperty) {
+            queuePlacementNotify(record, property, deliver);
+        }
+    }
+
+    heldNotifies.delete(owner);
+};
+
+const wrapHandler =
+    (reference: WeakRef<HandlerRecord>, dispatch: Dispatch, notify: NotifyBinding | null): SignalHandler =>
     (...args: unknown[]): unknown => {
-        if (isSuppressed(record, notify, args)) {
+        const record = reference.deref();
+
+        if (record === undefined) {
             return undefined;
         }
 
-        return target.dispatch(() => invokeHandler(target, record, notify, args));
+        const deliver = (): unknown => dispatch(() => invokeHandler(record, notify, args));
+
+        if (isUncommitted(record.owner) && notify !== null) {
+            return holdNotify(record, notify, args, deliver);
+        }
+
+        if (isUncommitted(record.owner) && (renderingDepth === 0 || !isFromCurrentRender(record.owner))) {
+            return undefined;
+        }
+
+        if (!record.isBlockable || !isApplyingWrite()) {
+            return deliver();
+        }
+
+        return notify === null ? undefined : handleNotify(record, notify, args, deliver);
     };
 
-const connectHandler = (target: SignalTarget, prop: string, signal: string, handler: SignalHandler): void => {
+/**
+ * Connects `handler` to `signal` under the key `prop`, reusing the native connection while the signal and object stay
+ * the same. A blockable handler, the default for configured user-event signals, stays quiet while the renderer writes.
+ * The handler of an element React has not committed is not called for property notifications, which are held and
+ * delivered after the commit that inserts the element, like those that placing children causes, nor for other signals,
+ * except those that the render creating the element makes its objects emit within {@link whileRendering}, so a render
+ * React abandons reports nothing once it ends.
+ * With `isAfter`, the handler runs after the signal's default handler and every handler connected without it.
+ */
+const connectHandler = (
+    target: SignalTarget,
+    prop: string,
+    signal: string,
+    handler: SignalHandler,
+    isBlockable: boolean = isBlockableSignal(typeInfoFor(target.typeName), signal),
+    isAfter = false,
+): void => {
     const existing = target.handlers.get(prop);
 
-    if (existing?.signal === signal) {
+    if (existing?.signal === signal && existing.object === target.object) {
         existing.handler = handler;
 
         return;
     }
 
     if (existing !== undefined) {
-        target.object.off(existing.signal, existing.wrapped);
+        offSignal(existing.object, existing.signal, existing.wrapped);
+        queuedNotifies.delete(existing);
     }
 
-    const isBlockable = isBlockableSignal(typeInfoFor(target.typeName), signal);
-    const record: HandlerRecord = { signal, handler, wrapped: (): undefined => undefined, isBlockable };
-    record.wrapped = wrapHandler(target, record, notifyBindingFor(signal));
-    target.object.on(signal, record.wrapped);
+    const record: HandlerRecord = {
+        signal,
+        handler,
+        wrapped: (): undefined => undefined,
+        isBlockable,
+        object: target.object,
+        owner: target,
+    };
+
+    record.wrapped = wrapHandler(new WeakRef(record), target.dispatch, notifyBindingFor(signal));
+    onSignal(target.object, signal, record.wrapped, isAfter);
     target.handlers.set(prop, record);
 };
 
@@ -115,13 +313,37 @@ const disconnectHandler = (target: SignalTarget, prop: string): void => {
         return;
     }
 
-    target.object.off(record.signal, record.wrapped);
+    offSignal(record.object, record.signal, record.wrapped);
+    queuedNotifies.delete(record);
     target.handlers.delete(prop);
 };
 
-const disconnectAllHandlers = (target: SignalTarget): void => {
+const retainUntilShutdown = (record: HandlerRecord): void => {
+    const release = (): undefined => {
+        offSignal(record.object, record.signal, record.wrapped);
+        offSignal(record.object, SHUTDOWN_SIGNAL, release);
+        retainedShutdownHandlers.delete(record);
+
+        return undefined;
+    };
+
+    retainedShutdownHandlers.add(record);
+    onSignal(record.object, SHUTDOWN_SIGNAL, release);
+};
+
+/**
+ * Disconnects every handler `target` holds. With `isShuttingDown`, a `shutdown` handler stays connected until the
+ * object emits `shutdown` once, so an application unmounted by `quit()` still runs it when GLib shuts it down.
+ */
+const disconnectAllHandlers = (target: SignalTarget, isShuttingDown = false): void => {
     for (const record of target.handlers.values()) {
-        target.object.off(record.signal, record.wrapped);
+        queuedNotifies.delete(record);
+
+        if (isShuttingDown && getSignalBaseName(record.signal) === SHUTDOWN_SIGNAL) {
+            retainUntilShutdown(record);
+        } else {
+            offSignal(record.object, record.signal, record.wrapped);
+        }
     }
 
     target.handlers.clear();
@@ -129,8 +351,14 @@ const disconnectAllHandlers = (target: SignalTarget): void => {
 
 export {
     applyMutation,
+    applyPlacement,
     applyWrite,
     connectHandler,
     disconnectHandler,
     disconnectAllHandlers,
+    isApplyingWrite,
+    releaseNotifies,
+    scheduleQueuedNotifies,
+    whileRendering,
+    settleQueuedNotifies,
 };

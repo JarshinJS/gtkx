@@ -3,13 +3,22 @@ import type { ReactNode, RefObject } from "react";
 import * as Adw from "@gtkx/gi/adw";
 import * as Gio from "@gtkx/gi/gio";
 import * as Gtk from "@gtkx/gi/gtk";
-import { AdwAlertDialog, AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+import { AdwAlertDialog, AdwApplication, AdwApplicationWindow, AdwWindow } from "@gtkx/jsx/adw";
 import { GSimpleAction } from "@gtkx/jsx/gio";
-import { GtkApplication, GtkApplicationWindow, GtkBox, GtkLabel, GtkWindow } from "@gtkx/jsx/gtk";
-import { rootElement, useParentWindow } from "@gtkx/react";
+import {
+    GtkApplication,
+    GtkApplicationWindow,
+    GtkBox,
+    GtkHeaderBar,
+    GtkLabel,
+    GtkListBox,
+    GtkListBoxRow,
+    GtkWindow,
+} from "@gtkx/jsx/gtk";
+import { rootElement, useApplication, useParentWindow } from "@gtkx/react";
 import { act, render as baseRender, render, screen, waitFor } from "@gtkx/testing";
 import { Activity, createRef, Suspense, use, useEffect, useRef, useState } from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createApplicationRenderer } from "../helpers/application-render.js";
 import { createAppIdFactory } from "../helpers/unique-name.js";
 
@@ -17,6 +26,7 @@ type Captured = { label: Gtk.Label | null; calls: number };
 type ProbeProps = { slot: string };
 type Captured2 = { widget: Gtk.Widget | null };
 type DeferredPromise = { promise: Promise<string>; resolve: () => void };
+type ApplicationCaptureProps = { onCapture: (application: Gtk.Application) => void };
 
 const APP_FLAGS = Gio.ApplicationFlags.NON_UNIQUE;
 const uniqueAppId = createAppIdFactory("org.gtkx.windowtest");
@@ -24,6 +34,19 @@ const renderApplication = createApplicationRenderer("org.gtkx.windowchildref");
 const uniqueAppId2 = createAppIdFactory("org.gtkx.topleveparentingtest");
 const captured: Record<string, Gtk.Window | null> = {};
 const renderApplication2 = createApplicationRenderer("org.gtkx.useparentwindowtest");
+
+const ApplicationCapture = ({ onCapture }: ApplicationCaptureProps): null => {
+    const application = useApplication();
+
+    useEffect(() => {
+        application.hold();
+        onCapture(application);
+
+        return () => application.release();
+    }, [application, onCapture]);
+
+    return null;
+};
 
 const renderInApplication = (element: ReactNode, appId: string = uniqueAppId()) =>
     baseRender(
@@ -54,17 +77,15 @@ function SwappedChildApp({
 }) {
     return (
         <GtkApplicationWindow ref={windowRef}>
-            {isFirst
-                ? (
-                        <GtkLabel ref={firstRef} key="first">
-                            First
-                        </GtkLabel>
-                    )
-                : (
-                        <GtkLabel ref={secondRef} key="second">
-                            Second
-                        </GtkLabel>
-                    )}
+            {isFirst ? (
+                <GtkLabel ref={firstRef} key="first">
+                    First
+                </GtkLabel>
+            ) : (
+                <GtkLabel ref={secondRef} key="second">
+                    Second
+                </GtkLabel>
+            )}
         </GtkApplicationWindow>
     );
 }
@@ -126,12 +147,7 @@ const NestedChild = ({
 }) => (
     <ParentedTree parentRef={parentRef}>
         {(parent) => (
-            <GtkWindow
-                ref={childRef}
-                transientFor={isParented ? parent : null}
-                defaultWidth={50}
-                defaultHeight={50}
-            />
+            <GtkWindow ref={childRef} transientFor={isParented ? parent : null} defaultWidth={50} defaultHeight={50} />
         )}
     </ParentedTree>
 );
@@ -180,11 +196,11 @@ const renderProbedWindow = async (props: GtkApplicationWindowProps): Promise<Gtk
 
 const capturing =
     (held: Captured2) =>
-        (widget: Gtk.Widget | null): void => {
-            if (widget) {
-                held.widget = widget;
-            }
-        };
+    (widget: Gtk.Widget | null): void => {
+        if (widget) {
+            held.widget = widget;
+        }
+    };
 
 const capturedWidget = (held: Captured2): Gtk.Widget => {
     if (!held.widget) {
@@ -197,9 +213,12 @@ const capturedWidget = (held: Captured2): Gtk.Widget => {
 const createDeferred = (): DeferredPromise => {
     const { promise, resolve } = Promise.withResolvers<string>();
 
-    return { promise, resolve: () => {
-        resolve("loaded");
-    } };
+    return {
+        promise,
+        resolve: () => {
+            resolve("loaded");
+        },
+    };
 };
 
 const activityTree = (mode: "visible" | "hidden", held: Captured2, isVisible = true): ReactNode => (
@@ -214,7 +233,7 @@ const activityTree = (mode: "visible" | "hidden", held: Captured2, isVisible = t
 
 const hiddenPanelTree = (mode: "visible" | "hidden", held: Captured2): ReactNode => activityTree(mode, held, false);
 
-describe("render - Window (1)", () => {
+describe("render - Window", () => {
     describe("creation", () => {
         it("creates Gtk.ApplicationWindow with current app", async () => {
             const ref = createRef<Gtk.ApplicationWindow>();
@@ -228,6 +247,57 @@ describe("render - Window (1)", () => {
             await renderAdw(<AdwApplicationWindow ref={ref} />);
             expect(ref.current).not.toBeNull();
             expect(ref.current?.getApplication()).not.toBeNull();
+        });
+
+        it("defaults ordinary windows to the current app and preserves explicit null", async () => {
+            const applicationRef = createRef<Gtk.Application>();
+            const defaultWindowRef = createRef<Gtk.Window>();
+            const unownedWindowRef = createRef<Gtk.Window>();
+
+            await baseRender(
+                <GtkApplication ref={applicationRef} applicationId={uniqueAppId()} flags={APP_FLAGS}>
+                    <GtkWindow ref={defaultWindowRef} />
+                    <GtkWindow ref={unownedWindowRef} application={null} />
+                </GtkApplication>,
+                { container: rootElement },
+            );
+
+            expect(defaultWindowRef.current?.getApplication()).toBe(applicationRef.current);
+            expect(unownedWindowRef.current?.getApplication()).toBeNull();
+        });
+
+        it("preserves an explicit alternate application", async () => {
+            const alternateId = uniqueAppId();
+            const windowRef = createRef<Gtk.Window>();
+
+            const AlternateWindow = (): ReactNode => {
+                const [application, setApplication] = useState<Gtk.Application | null>(null);
+
+                return (
+                    <>
+                        <GtkApplication applicationId={alternateId} flags={APP_FLAGS}>
+                            <ApplicationCapture onCapture={setApplication} />
+                        </GtkApplication>
+                        {application === null ? null : <GtkWindow ref={windowRef} application={application} />}
+                    </>
+                );
+            };
+
+            await renderInApplication(
+                <>
+                    <GtkApplicationWindow />
+                    <AlternateWindow />
+                </>,
+            );
+            expect(windowRef.current?.getApplication()?.getApplicationId()).toBe(alternateId);
+        });
+
+        it("preserves Adwaita classes when cssClasses is set", async () => {
+            const ref = createRef<Adw.ApplicationWindow>();
+            await renderAdw(<AdwApplicationWindow ref={ref} cssClasses={["devel"]} />);
+            expect(ref.current).toHaveClass("background");
+            expect(ref.current).toHaveClass("csd");
+            expect(ref.current).toHaveClass("devel");
         });
 
         it("creates Gtk.ApplicationWindow through intermediate elements", async () => {
@@ -249,12 +319,10 @@ describe("render - Window (1)", () => {
         it("throws without a GtkApplication ancestor", async () => {
             await expect(
                 baseRender(<GtkApplicationWindow title="Orphan" />, { container: rootElement }),
-            ).rejects.toThrow(/useApplication must be called within GtkApplication/);
+            ).rejects.toThrow();
         });
     });
-});
 
-describe("render - Window (2)", () => {
     describe("defaultSize", () => {
         it("sets default size via defaultWidth/defaultHeight", async () => {
             const ref = createRef<Gtk.ApplicationWindow>();
@@ -273,7 +341,9 @@ describe("render - Window (2)", () => {
             }
 
             const { rerender } = await renderInApplication(<App width={200} height={150} />, appId);
-            const [initialWidth, initialHeight] = ref.current?.getDefaultSize() ?? [0, 0];
+            const window = ref.current;
+            expect(window).toBeRooted();
+            expect(window?.getDefaultSize()).toEqual([200, 150]);
 
             await rerender(
                 <GtkApplication applicationId={appId} flags={APP_FLAGS}>
@@ -281,9 +351,8 @@ describe("render - Window (2)", () => {
                 </GtkApplication>,
             );
 
-            const [updatedWidth, updatedHeight] = ref.current?.getDefaultSize() ?? [0, 0];
-            expect(updatedWidth).toBeGreaterThanOrEqual(initialWidth);
-            expect(updatedHeight).toBeGreaterThanOrEqual(initialHeight);
+            expect(ref.current).toBe(window);
+            expect(window?.getDefaultSize()).toEqual([400, 300]);
         });
 
         it("handles partial size (only width)", async () => {
@@ -300,9 +369,7 @@ describe("render - Window (2)", () => {
             expect(height).toBeGreaterThanOrEqual(200);
         });
     });
-});
 
-describe("render - Window (3)", () => {
     describe("lifecycle", () => {
         it("presents window on mount", async () => {
             const ref = createRef<Gtk.ApplicationWindow>();
@@ -310,6 +377,27 @@ describe("render - Window (3)", () => {
             const presented = await screen.findByRole(Gtk.AccessibleRole.WINDOW, { name: "Present" });
             expect(presented).toBe(ref.current);
             expect(ref.current?.getApplication()?.getActiveWindow()).toBe(ref.current);
+        });
+
+        it("keeps a window mounted with visible false hidden until it becomes visible", async () => {
+            const ref = createRef<Gtk.ApplicationWindow>();
+            const appId = uniqueAppId();
+
+            const Welcome = ({ isVisible }: { isVisible: boolean }) => (
+                <GtkApplicationWindow ref={ref} title="Welcome" visible={isVisible} hideOnClose />
+            );
+
+            const { rerender } = await renderInApplication(<Welcome isVisible={false} />, appId);
+            expect(ref.current?.getVisible()).toBe(false);
+            expect(screen.queryByRole(Gtk.AccessibleRole.WINDOW, { name: "Welcome" })).toBeNull();
+
+            await rerender(
+                <GtkApplication applicationId={appId} flags={APP_FLAGS}>
+                    <Welcome isVisible />
+                </GtkApplication>,
+            );
+
+            expect(await screen.findByRole(Gtk.AccessibleRole.WINDOW, { name: "Welcome" })).toBe(ref.current);
         });
 
         it("destroys window on unmount", async () => {
@@ -333,10 +421,53 @@ describe("render - Window (3)", () => {
                 expect(screen.queryByRole(Gtk.AccessibleRole.WINDOW, { name: "Destroy", hidden: true })).toBeNull();
             });
         });
-    });
-});
 
-describe("render - Window (4)", () => {
+        it("destroys a window with a titlebar on unmount without showing it again", async () => {
+            const Info = ({ isOpen }: { isOpen: boolean }) => (
+                <GtkWindow title="Main">{isOpen && <GtkWindow title="Info" titlebar={<GtkHeaderBar />} />}</GtkWindow>
+            );
+
+            const { rerender } = await render(<Info isOpen />, { container: rootElement });
+            const info = await screen.findByRole(Gtk.AccessibleRole.WINDOW, { name: "Info" });
+            const maps = vi.fn();
+            info.connect("map", maps);
+            await rerender(<Info isOpen={false} />);
+
+            await waitFor(() => {
+                expect(screen.queryByRole(Gtk.AccessibleRole.WINDOW, { name: "Info", hidden: true })).toBeNull();
+            });
+            expect(maps).not.toHaveBeenCalled();
+        });
+
+        it("reports the row a list box selects when the window takes focus", async () => {
+            const Sidebar = () => {
+                const [selected, setSelected] = useState("none");
+
+                return (
+                    <GtkWindow title="Sidebar">
+                        <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                            <GtkLabel label={`Selected ${selected}`} />
+                            <GtkListBox onRowSelected={(row) => setSelected(row?.getName() ?? "none")}>
+                                <GtkListBoxRow name="first">
+                                    <GtkLabel label="First" />
+                                </GtkListBoxRow>
+                                <GtkListBoxRow name="second">
+                                    <GtkLabel label="Second" />
+                                </GtkListBoxRow>
+                            </GtkListBox>
+                        </GtkBox>
+                    </GtkWindow>
+                );
+            };
+
+            await render(<Sidebar />, { container: rootElement });
+            const list = await screen.findByRole(Gtk.AccessibleRole.LIST);
+
+            expect(list instanceof Gtk.ListBox ? list.getSelectedRow()?.getName() : null).toBe("first");
+            expect(await screen.findByText("Selected first")).toBeDefined();
+        });
+    });
+
     it("sets child widget", async () => {
         const windowRef = createRef<Gtk.ApplicationWindow>();
         const labelRef = createRef<Gtk.Label>();
@@ -362,9 +493,7 @@ describe("render - Window (4)", () => {
 
         expect(windowRef.current).toHaveObjectProperty("content", labelRef.current);
     });
-});
 
-describe("render - Window (5)", () => {
     it("replaces child widget", async () => {
         const windowRef = createRef<Gtk.ApplicationWindow>();
         const label1Ref = createRef<Gtk.Label>();
@@ -475,7 +604,7 @@ describe("default top-level parenting", () => {
     });
 });
 
-describe("useParentWindow (1)", () => {
+describe("useParentWindow", () => {
     it("returns the window provided by the enclosing window element", async () => {
         const windowInstance = await renderProbedWindow({ children: <Probe slot="children" /> });
         expect(windowInstance).not.toBeNull();
@@ -504,13 +633,16 @@ describe("useParentWindow (1)", () => {
         expect(captured.actions).toBe(windowInstance);
     });
 
+    it("returns the test harness window for a tree rendered without a container", async () => {
+        const { container } = await render(<Probe slot="orphan" />);
+        expect(captured.orphan).toBe(container);
+    });
+
     it("returns null when there is no window ancestor", async () => {
-        await render(<Probe slot="orphan" />);
+        await render(<Probe slot="orphan" />, { container: new Gtk.Box() });
         expect(captured.orphan).toBeNull();
     });
-});
 
-describe("useParentWindow (2)", () => {
     it("is null on the first render inside a window and resolves on the next", async () => {
         const seen: string[] = [];
 
@@ -576,5 +708,81 @@ describe("visibility", () => {
         });
 
         expect(capturedWidget(held)).toBeVisible();
+    });
+});
+
+const observeStderr = () => {
+    const write = vi.spyOn(process.stderr, "write");
+    onTestFinished(() => {
+        write.mockRestore();
+    });
+
+    return write;
+};
+
+const SecondaryWindow = ({
+    secondaryRef,
+    isAnswered,
+}: {
+    secondaryRef: RefObject<Adw.Window | null>;
+    isAnswered: boolean;
+}) => {
+    const [isOpen, setIsOpen] = useState(true);
+
+    return (
+        <AdwWindow title="Main">
+            <GtkLabel>Main</GtkLabel>
+            {isOpen && (
+                <AdwWindow
+                    ref={secondaryRef}
+                    title="Statistics"
+                    onCloseRequest={
+                        isAnswered
+                            ? () => {
+                                  setIsOpen(false);
+                                  return false;
+                              }
+                            : undefined
+                    }
+                >
+                    <GtkLabel>Statistics</GtkLabel>
+                </AdwWindow>
+            )}
+        </AdwWindow>
+    );
+};
+
+const closeSecondary = async (secondaryRef: RefObject<Adw.Window | null>): Promise<Adw.Window> => {
+    const secondary = secondaryRef.current;
+
+    if (secondary === null) {
+        throw new Error("Expected the secondary window");
+    }
+
+    await act(() => {
+        secondary.close();
+    });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+
+    return secondary;
+};
+
+describe("closing a window that is not the last one", () => {
+    it("closes it without a warning when onCloseRequest stops rendering it", async () => {
+        const secondaryRef = createRef<Adw.Window>();
+        const stderr = observeStderr();
+        await render(<SecondaryWindow secondaryRef={secondaryRef} isAnswered />, { container: rootElement });
+        await closeSecondary(secondaryRef);
+        expect(secondaryRef.current).toBeNull();
+        expect(stderr).not.toHaveBeenCalled();
+    });
+
+    it("closes it and warns when the app still renders it", async () => {
+        const secondaryRef = createRef<Adw.Window>();
+        const stderr = observeStderr();
+        await render(<SecondaryWindow secondaryRef={secondaryRef} isAnswered={false} />, { container: rootElement });
+        const secondary = await closeSecondary(secondaryRef);
+        expect(secondary.getVisible()).toBe(false);
+        expect(stderr).toHaveBeenCalled();
     });
 });

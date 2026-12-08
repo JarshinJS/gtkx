@@ -1,0 +1,40 @@
+{
+    "$schema": "../../node_modules/nx/schemas/project-schema.json",
+    "name": "@gtkx/gl",
+    "targets": {
+        "lint": {},
+        "codegen": {
+            "cache": true,
+            "dependsOn": ["@gtkx/codegen:build"],
+            "inputs": [
+                "{projectRoot}/scripts/**/*",
+                "{projectRoot}/src/overrides.ts",
+                "^production",
+                "{workspaceRoot}/packages/codegen/src/khronos/**/*"
+            ],
+            "outputs": ["{projectRoot}/src/generated/**"],
+            "command": "pnpm run codegen",
+            "options": {
+                "cwd": "{projectRoot}"
+            }
+        },
+        "build": {
+            "dependsOn": ["...", "codegen"],
+            "inputs": [
+                "...",
+                {
+                    "dependentTasksOutputFiles": "**/*.ts"
+                }
+            ]
+        },
+        "test": {
+            "dependsOn": ["...", "codegen"],
+            "inputs": [
+                "...",
+                {
+                    "dependentTasksOutputFiles": "**/*.ts"
+                }
+            ]
+        }
+    }
+}

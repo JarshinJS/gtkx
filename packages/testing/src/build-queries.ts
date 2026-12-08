@@ -5,18 +5,22 @@ import { getConfig } from "./config.js";
 import { runWithExpensiveErrorDiagnosticsDisabled, suggestionError } from "./errors.js";
 import { getSuggestedQuery, type Variant } from "./suggestions.js";
 import { waitFor } from "./wait-for.js";
+import { requireWidget } from "./widget-target.js";
 
 /**
  * The `queryAllBy` function a query family is built from, taking the scope to search followed by the
  * family's own matcher arguments. Its name determines the family name, so `queryAllByTestId` builds
  * a `TestId` family.
  */
-type QueryAllBy<Args extends unknown[]> = (container: Container, ...args: Args) => Gtk.Widget[];
+type QueryAllBy<Args extends unknown[], Element extends Gtk.Accessible = Gtk.Accessible> = (
+    container: Container,
+    ...args: Args
+) => Element[];
 
 /** Builds the error thrown when a single-match query finds more than one widget. */
-type MultipleErrorBuilder<Args extends unknown[]> = (
+type MultipleErrorBuilder<Args extends unknown[], Element extends Gtk.Accessible = Gtk.Accessible> = (
     container: Container,
-    matches: Gtk.Widget[],
+    matches: Element[],
     ...args: Args
 ) => Error;
 
@@ -24,16 +28,19 @@ type MultipleErrorBuilder<Args extends unknown[]> = (
 type MissingErrorBuilder<Args extends unknown[]> = (container: Container, ...args: Args) => Error;
 
 /** The variants derived from one `queryAllBy` function, in the order DOM Testing Library returns them. */
-type BuiltQueries<Args extends unknown[]> = [
-    queryBy: (container: Container, ...args: Args) => Gtk.Widget | null,
-    getAllBy: QueryAllBy<Args>,
-    getBy: (container: Container, ...args: Args) => Gtk.Widget,
-    findAllBy: (container: Container, ...args: Args) => Promise<Gtk.Widget[]>,
-    findBy: (container: Container, ...args: Args) => Promise<Gtk.Widget>,
+type BuiltQueries<Args extends unknown[], Element extends Gtk.Accessible = Gtk.Accessible> = [
+    queryBy: (container: Container, ...args: Args) => Element | null,
+    getAllBy: QueryAllBy<Args, Element>,
+    getBy: (container: Container, ...args: Args) => Element,
+    findAllBy: (container: Container, ...args: Args) => Promise<Element[]>,
+    findBy: (container: Container, ...args: Args) => Promise<Element>,
 ];
 
 type FindQuery<Args extends unknown[]> = (container: Container, ...args: Args) => unknown;
-type SingleQuery<Args extends unknown[]> = (container: Container, ...args: Args) => Gtk.Widget | null;
+type SingleQuery<Args extends unknown[], Element extends Gtk.Accessible> = (
+    container: Container,
+    ...args: Args
+) => Element | null;
 
 const getTrailingOptions = (args: unknown[]): MatcherOptions | undefined => {
     const last = args.at(-1);
@@ -50,21 +57,27 @@ const getQueryFamily = (queryAllBy: { name: string }): string => queryAllBy.name
 
 const maybeThrowSuggestion = (options: {
     container: Container;
-    match: Gtk.Widget;
+    matches: readonly object[];
     queryName: string;
     variant: Variant;
     shouldSuggest: boolean | undefined;
 }): void => {
-    const { container, match, queryName, variant, shouldSuggest } = options;
+    const { container, matches, queryName, variant, shouldSuggest } = options;
 
     if (!(shouldSuggest ?? getConfig().throwSuggestions)) {
         return;
     }
 
-    const suggestion = getSuggestedQuery(match, variant);
+    const suggestions = matches.map((match) => getSuggestedQuery(requireWidget(match), variant));
+    const [suggestion] = suggestions;
 
-    if (suggestion && suggestion.queryName !== queryName) {
-        throw suggestionError(suggestion.toString(), container);
+    if (!suggestion || suggestion.queryName === queryName) {
+        return;
+    }
+    const suggestedQuery = suggestion.toString();
+
+    if (suggestions.every((candidate) => candidate?.toString() === suggestedQuery)) {
+        throw suggestionError(suggestedQuery, container);
     }
 };
 
@@ -101,99 +114,105 @@ const findOptions = <Args extends unknown[]>(
 };
 
 const singleFrom =
-    <Args extends unknown[]>(
-        allQuery: QueryAllBy<Args>,
-        getMultipleError: MultipleErrorBuilder<Args>,
-    ): SingleQuery<Args> =>
-        (container, ...args) => {
-            const matches = allQuery(container, ...args);
+    <Args extends unknown[], Element extends Gtk.Accessible>(
+        allQuery: QueryAllBy<Args, Element>,
+        getMultipleError: MultipleErrorBuilder<Args, Element>,
+    ): SingleQuery<Args, Element> =>
+    (container, ...args) => {
+        const matches = allQuery(container, ...args);
 
-            if (matches.length > 1) {
-                throw getMultipleError(container, matches, ...args);
-            }
+        if (matches.length > 1) {
+            throw getMultipleError(container, matches, ...args);
+        }
 
-            return matches[0] ?? null;
-        };
+        return matches[0] ?? null;
+    };
 
 const allOrThrow =
-    <Args extends unknown[]>(
-        allQuery: QueryAllBy<Args>,
+    <Args extends unknown[], Element extends Gtk.Accessible>(
+        allQuery: QueryAllBy<Args, Element>,
         getMissingError: MissingErrorBuilder<Args>,
-    ): QueryAllBy<Args> =>
-        (container, ...args) => {
-            const matches = allQuery(container, ...args);
+    ): QueryAllBy<Args, Element> =>
+    (container, ...args) => {
+        const matches = allQuery(container, ...args);
 
-            if (matches.length === 0) {
-                throw getMissingError(container, ...args);
-            }
+        if (matches.length === 0) {
+            throw getMissingError(container, ...args);
+        }
 
-            return matches;
-        };
+        return matches;
+    };
 
 const wrapSingleWithSuggestion =
-    <Args extends unknown[]>(query: SingleQuery<Args>, queryName: string, variant: Variant): SingleQuery<Args> =>
-        (container, ...args) => {
-            const match = query(container, ...args);
+    <Args extends unknown[], Element extends Gtk.Accessible>(
+        query: SingleQuery<Args, Element>,
+        queryName: string,
+        variant: Variant,
+    ): SingleQuery<Args, Element> =>
+    (container, ...args) => {
+        const match = query(container, ...args);
 
-            if (match) {
-                maybeThrowSuggestion({
-                    container,
-                    match,
-                    queryName,
-                    variant,
-                    shouldSuggest: extractShouldSuggest(args),
-                });
-            }
+        if (match) {
+            maybeThrowSuggestion({
+                container,
+                matches: [match],
+                queryName,
+                variant,
+                shouldSuggest: extractShouldSuggest(args),
+            });
+        }
 
-            return match;
-        };
+        return match;
+    };
 
 const wrapAllWithSuggestion =
-    <Args extends unknown[]>(query: QueryAllBy<Args>, queryName: string, variant: Variant): QueryAllBy<Args> =>
-        (container, ...args) => {
-            const matches = query(container, ...args);
-            const [first] = matches;
+    <Args extends unknown[], Element extends Gtk.Accessible>(
+        query: QueryAllBy<Args, Element>,
+        queryName: string,
+        variant: Variant,
+    ): QueryAllBy<Args, Element> =>
+    (container, ...args) => {
+        const matches = query(container, ...args);
+        maybeThrowSuggestion({
+            container,
+            matches,
+            queryName,
+            variant,
+            shouldSuggest: extractShouldSuggest(args),
+        });
 
-            if (first !== undefined) {
-                maybeThrowSuggestion({
-                    container,
-                    match: first,
-                    queryName,
-                    variant,
-                    shouldSuggest: extractShouldSuggest(args),
-                });
-            }
-
-            return matches;
-        };
+        return matches;
+    };
 
 const requireSingle =
-    <Args extends unknown[]>(query: SingleQuery<Args>, getMissingError: MissingErrorBuilder<Args>) =>
-        (container: Container, ...args: Args): Gtk.Widget => {
-            const match = query(container, ...args);
+    <Args extends unknown[], Element extends Gtk.Accessible>(
+        query: SingleQuery<Args, Element>,
+        getMissingError: MissingErrorBuilder<Args>,
+    ) =>
+    (container: Container, ...args: Args): Element => {
+        const match = query(container, ...args);
 
-            if (match === null) {
-                throw getMissingError(container, ...args);
-            }
+        if (match === null) {
+            throw getMissingError(container, ...args);
+        }
 
-            return match;
-        };
+        return match;
+    };
 
 /**
- * Derives the `queryBy`, `getAllBy`, `getBy`, `findAllBy`, and `findBy` variants of a query family
- * from the family's `queryAllBy` function, mirroring DOM Testing Library's `buildQueries`. The family
- * name used when suggesting a better query comes from `queryAllBy.name`.
+ * Builds a query family from `queryAllBy`, following DOM Testing Library's `buildQueries`.
+ * Query suggestions use `queryAllBy.name` as the family name.
  *
- * @param queryAllBy Finds every widget the family matches.
- * @param getMultipleError Builds the error thrown when a single-match variant finds more than one widget.
- * @param getMissingError Builds the error thrown when a required match is missing.
- * @returns The variants, in the order `[queryBy, getAllBy, getBy, findAllBy, findBy]`.
+ * @param queryAllBy Finds all matching widgets.
+ * @param getMultipleError Builds errors for single-match queries finding multiple widgets.
+ * @param getMissingError Builds errors for required queries finding no widgets.
+ * @returns `[queryBy, getAllBy, getBy, findAllBy, findBy]`.
  */
-const buildQueries = <Args extends unknown[]>(
-    queryAllBy: QueryAllBy<Args>,
-    getMultipleError: MultipleErrorBuilder<Args>,
+const buildQueries = <Args extends unknown[], Element extends Gtk.Accessible = Gtk.Accessible>(
+    queryAllBy: QueryAllBy<Args, Element>,
+    getMultipleError: MultipleErrorBuilder<Args, Element>,
     getMissingError: MissingErrorBuilder<Args>,
-): BuiltQueries<Args> => {
+): BuiltQueries<Args, Element> => {
     const queryName = getQueryFamily(queryAllBy);
     const getAllBy = allOrThrow(queryAllBy, getMissingError);
     const getBy = requireSingle(singleFrom(getAllBy, getMultipleError), getMissingError);
@@ -206,12 +225,12 @@ const buildQueries = <Args extends unknown[]>(
 
     const getAllByWithSuggestion = wrapAllWithSuggestion(getAllBy, queryName, "getAll");
 
-    const getByWithSuggestion: (container: Container, ...args: Args) => Gtk.Widget = (container, ...args) => {
+    const getByWithSuggestion: (container: Container, ...args: Args) => Element = (container, ...args) => {
         const match = getBy(container, ...args);
 
         maybeThrowSuggestion({
             container,
-            match,
+            matches: [match],
             queryName,
             variant: "get",
             shouldSuggest: extractShouldSuggest(args),
@@ -220,13 +239,13 @@ const buildQueries = <Args extends unknown[]>(
         return match;
     };
 
-    const findAllBy = (container: Container, ...args: Args): Promise<Gtk.Widget[]> =>
+    const findAllBy = (container: Container, ...args: Args): Promise<Element[]> =>
         waitFor(
             () => runWithExpensiveErrorDiagnosticsDisabled(() => getAllByWithSuggestion(container, ...args)),
             findOptions(getAllByWithSuggestion, container, args),
         );
 
-    const findBy = (container: Container, ...args: Args): Promise<Gtk.Widget> =>
+    const findBy = (container: Container, ...args: Args): Promise<Element> =>
         waitFor(
             () => runWithExpensiveErrorDiagnosticsDisabled(() => getByWithSuggestion(container, ...args)),
             findOptions(getByWithSuggestion, container, args),
@@ -235,10 +254,4 @@ const buildQueries = <Args extends unknown[]>(
     return [queryByWithSuggestion, getAllByWithSuggestion, getByWithSuggestion, findAllBy, findBy];
 };
 
-export {
-    buildQueries,
-    type BuiltQueries,
-    type MissingErrorBuilder,
-    type MultipleErrorBuilder,
-    type QueryAllBy,
-};
+export { buildQueries, type BuiltQueries, type MissingErrorBuilder, type MultipleErrorBuilder, type QueryAllBy };

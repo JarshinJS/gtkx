@@ -1,9 +1,9 @@
 import type { NavigationState } from "@react-navigation/core";
 import type { ReactNode } from "react";
 import * as Gtk from "@gtkx/gi/gtk";
-import { GtkBox, GtkImage, GtkLabel, GtkListBox } from "@gtkx/jsx/gtk";
+import { GtkBox, GtkImage, GtkLabel, GtkListBox, GtkListBoxRow } from "@gtkx/jsx/gtk";
 import { CommonActions, DrawerActions } from "@react-navigation/core";
-import { useCallback, useContext } from "react";
+import { useCallback, useContext, useState } from "react";
 import type { DrawerContentProps, DrawerDescriptor, DrawerNavigationHelpers } from "./types.js";
 import { requireDescriptor } from "../shared/routes.js";
 import { DrawerCollapsedContext } from "./drawer-collapsed-context.js";
@@ -29,26 +29,33 @@ const didNavigateToRow = (navigation: DrawerNavigationHelpers, state: Navigation
 };
 
 const useDrawerItemPress = (navigation: DrawerNavigationHelpers, isCollapsed: boolean): RowActivated =>
-    useCallback((row: Gtk.ListBoxRow) => {
-        const state = navigation.getState();
+    useCallback(
+        (row: Gtk.ListBoxRow) => {
+            const state = navigation.getState();
 
-        if (!didNavigateToRow(navigation, state, row.getIndex())) {
-            return;
-        }
+            if (!didNavigateToRow(navigation, state, row.getIndex())) {
+                return;
+            }
 
-        if (isCollapsed) {
-            navigation.dispatch({ ...DrawerActions.closeDrawer(), target: state.key });
-        }
-    }, [navigation, isCollapsed]);
+            if (isCollapsed) {
+                navigation.dispatch({ ...DrawerActions.closeDrawer(), target: state.key });
+            }
+        },
+        [navigation, isCollapsed],
+    );
 
 const DrawerItem = ({ descriptor }: { descriptor: DrawerDescriptor }): ReactNode => {
     const { route, options } = descriptor;
+    const label = options.drawerLabel ?? options.title ?? route.name;
+    const [labelWidget, setLabelWidget] = useState<Gtk.Label | null>(null);
 
     return (
-        <GtkBox spacing={12}>
-            {options.drawerIcon === undefined ? null : <GtkImage iconName={options.drawerIcon} />}
-            <GtkLabel label={options.drawerLabel ?? options.title ?? route.name} xalign={0} />
-        </GtkBox>
+        <GtkListBoxRow accessibleLabelledBy={labelWidget === null ? undefined : [labelWidget]}>
+            <GtkBox spacing={12}>
+                {options.drawerIcon === undefined ? null : <GtkImage iconName={options.drawerIcon} />}
+                <GtkLabel ref={setLabelWidget} label={label} useUnderline={options.useUnderline ?? false} xalign={0} />
+            </GtkBox>
+        </GtkListBoxRow>
     );
 };
 

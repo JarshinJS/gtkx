@@ -1,28 +1,27 @@
-import { BUNDLE_FILENAME, REFRESH_EXPORT } from "./resource-shared.js";
+type InitModuleOptions = { isBuild: true; bundleReferenceId: string } | { isBuild: false; devBundlePath: string };
 
-const buildInitModuleSource = (): string =>
+const buildInitModuleSource = (bundleReferenceId: string): string =>
     [
-        "import { dirname, join } from \"node:path\";",
-        "import { fileURLToPath } from \"node:url\";",
-        "import { Resource, resourcesRegister } from \"@gtkx/gi/gio\";",
+        'import { fileURLToPath } from "node:url";',
+        'import { Resource, resourcesRegister } from "@gtkx/gi/gio";',
         "",
-        "const bundleDir = dirname(fileURLToPath(import.meta.url));",
-        `const resource = Resource.load(join(bundleDir, ${JSON.stringify(BUNDLE_FILENAME)}));`,
+        `const bundleLocation = import.meta.ROLLUP_FILE_URL_${bundleReferenceId};`,
+        'const bundlePath = bundleLocation.startsWith("file:") ? fileURLToPath(bundleLocation) : bundleLocation;',
+        "const resource = Resource.load(bundlePath);",
         "resourcesRegister(resource);",
         "",
         "export function ensureRegistered() {}",
-        `export function ${REFRESH_EXPORT}() {}`,
     ].join("\n");
 
 const devInitModuleSource = (bundlePath: string): string => {
     const bundlePathLiteral = JSON.stringify(bundlePath);
 
     return [
-        "import { existsSync, statSync } from \"node:fs\";",
-        "import { Resource, resourcesRegister, resourcesUnregister } from \"@gtkx/gi/gio\";",
+        'import { existsSync, statSync } from "node:fs";',
+        'import { Resource, resourcesRegister, resourcesUnregister } from "@gtkx/gi/gio";',
         "",
         "let current = null;",
-        "let lastSig = \"\";",
+        'let lastSig = "";',
         "",
         "function register() {",
         `    const next = Resource.load(${bundlePathLiteral});`,
@@ -31,27 +30,31 @@ const devInitModuleSource = (bundlePath: string): string => {
         "    current = next;",
         "}",
         "",
+        "function unregister() {",
+        "    if (!current) return;",
+        "    resourcesUnregister(current);",
+        "    current = null;",
+        '    lastSig = "";',
+        "}",
+        "",
         "export function ensureRegistered() {",
-        `    if (!existsSync(${bundlePathLiteral})) return;`,
+        `    if (!existsSync(${bundlePathLiteral})) {`,
+        "        unregister();",
+        "        return;",
+        "    }",
         `    const { size, mtimeMs } = statSync(${bundlePathLiteral});`,
-        "    const sig = size + \":\" + mtimeMs;",
-        "    if (sig === lastSig) return;",
-        "    register();",
-        "    lastSig = sig;",
+        '    const sig = size + ":" + mtimeMs;',
+        "    if (sig !== lastSig) {",
+        "        register();",
+        "        lastSig = sig;",
+        "    }",
         "}",
         "",
         "ensureRegistered();",
-        "",
-        `export function ${REFRESH_EXPORT}() {`,
-        `    if (!existsSync(${bundlePathLiteral})) return;`,
-        "    register();",
-        `    const { size, mtimeMs } = statSync(${bundlePathLiteral});`,
-        "    lastSig = size + \":\" + mtimeMs;",
-        "}",
     ].join("\n");
 };
 
-const renderInitModule = (options: { isBuild: boolean; devBundlePath: string }): string =>
-    options.isBuild ? buildInitModuleSource() : devInitModuleSource(options.devBundlePath);
+const renderInitModule = (options: InitModuleOptions): string =>
+    options.isBuild ? buildInitModuleSource(options.bundleReferenceId) : devInitModuleSource(options.devBundlePath);
 
 export { renderInitModule };

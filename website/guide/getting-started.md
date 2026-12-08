@@ -1,86 +1,143 @@
 ---
 title: "Getting Started"
-description: "Scaffold a GTKX app with npm create gtkx: what you need installed, what the scaffolder writes, the dev loop, and where the entry point mounts your tree."
+description: "Install the prerequisites, create a GTKX app, and run the development loop."
 ---
 
 # Getting Started
 
-The GTKX CLI scaffolds a new app, installs its dependencies, and gives you a dev command that patches a running GTK4 window through Fast Refresh as you edit TypeScript.
+Create a Linux desktop app with React and TypeScript, then edit it while its window stays open.
 
 ## What you need
 
-GTKX is Linux-only. You need:
+GTKX requires Linux, Node.js 26.7 or later, GTK 4.20 or later, libadwaita 1.8 or later, and GLib development files. Type-checking a TypeScript app needs TypeScript 6 or later. Prebuilt GTKX binaries support x64 and arm64 Linux with glibc.
 
-- Node.js 24 or later
-- The GTK4 (4.20 or later) and GLib development packages
-- The Adwaita (1.8 or later) development package, once you add `Adw-1` to your `libraries`
+Install [Node.js](https://nodejs.org/en/download) with your preferred version manager, then check the version in the terminal you will use for development:
 
-Prebuilt binaries cover x64 and arm64 glibc Linux. On any other target, build GTKX from its repository with a Rust toolchain.
+```bash
+node --version
+```
+
+### Native libraries
+
+Install the development packages, which supply both native libraries and the GIR files used to generate bindings:
+
+::: code-group
+
+```bash [Fedora 44]
+sudo dnf install gtk4-devel libadwaita-devel glib2-devel \
+    gobject-introspection-devel pkgconf-pkg-config
+```
+
+```bash [Ubuntu 26.04]
+sudo apt install libgtk-4-dev libadwaita-1-dev libglib2.0-dev \
+    libgirepository1.0-dev pkgconf
+```
+
+```bash [Arch Linux]
+sudo pacman -S --needed gtk4 libadwaita glib2 gobject-introspection pkgconf
+```
+
+:::
+
+Check the installed versions:
+
+```bash
+pkg-config --modversion gtk4 libadwaita-1 glib-2.0
+```
+
+Other distributions need equivalent development packages; [GTK's Linux installation guide](https://www.gtk.org/docs/installations/linux) lists their names. A runtime-only package is insufficient for code generation.
+
+::: tip Older distributions
+Debian 13 and Ubuntu 24.04 ship GTK and libadwaita releases older than the minimums. Run the Fedora command inside a [Toolbx](https://containertoolbx.org/) or [Distrobox](https://distrobox.it/) container, which shares your desktop session with the app.
+:::
+
+Run the app from a graphical desktop session. In a development container, the container also needs access to the session's display and D-Bus; installing libraries alone does not provide that connection.
 
 ## Scaffolding a new app
 
 ::: code-group
 
-```bash [npm]
-npm create gtkx
+```bash [pnpm]
+pnpm create gtkx@latest
 ```
 
-```bash [pnpm]
-pnpm create gtkx
+```bash [npm]
+npm create gtkx@latest
 ```
 
 ```bash [yarn]
-yarn create gtkx
+yarn create gtkx@latest
 ```
 
 :::
 
-It prompts for the project directory, an application ID in reverse-DNS form, your package manager, and whether to include TypeScript and a Vitest testing setup. Answer them, then start the app:
+The scaffolder asks for a project directory, a display name, an application ID such as `com.example.MyApp`, and a package manager, then whether to use TypeScript and include the Vitest setup. Keep TypeScript and Vitest for typed components and native widget tests.
+
+The `yarn` command needs Yarn 2 or later. With Yarn 1, start the project with npm or pnpm and choose Yarn as the package manager. Yarn projects get `nodeLinker: node-modules` in `.yarnrc.yml`, because GTKX generates its bindings into `node_modules` and does not support Plug'n'Play.
+
+Start the app:
 
 ```bash
 cd my-app
 npm run dev
 ```
 
-The starter is a counter: a window with a label and a button wired to React state. `npm create gtkx -- my-app --yes --application-id com.example.myapp` skips the prompts instead.
+The starter uses an Adwaita application window with a counter. Click the button to increase the count. Change its label in `src/app.tsx` and save; the open window should update.
 
-### If the install stops on a fresh release
+<figure class="result">
+    <img class="result-light" src="/figures/guide-getting-started-app-light.png" width="400" height="300" loading="lazy" alt="A window titled My App showing Welcome to GTKX!, Count: 0, and a blue Increment button." />
+    <img class="result-dark" src="/figures/guide-getting-started-app-dark.png" width="400" height="300" loading="lazy" alt="A window titled My App showing Welcome to GTKX!, Count: 0, and a blue Increment button." />
+    <figcaption>The starter window, captured from the <code>src/app.tsx</code> below with the display name My App.</figcaption>
+</figure>
 
-pnpm holds back packages published in the last 24 hours, so scaffolding on the day a GTKX version ships can stop with `ERR_PNPM_NO_MATURE_MATCHING_VERSION` or `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION`. The scaffolder prints the exact versions pnpm rejected and the `pnpm add` commands that finish the install. Run those once the versions clear the window, or allow them up front in `pnpm-workspace.yaml`:
+::: details The starter `src/app.tsx`
 
-```yaml
-minimumReleaseAgeExclude:
-  - '@gtkx/react@1.0.0'
-  - '@gtkx/runtime@1.0.0'
-```
+<<< @/figures/guide/getting-started-app.tsx [src/app.tsx]
 
-The key belongs at the top level of the file, alongside `packages:` and `allowBuilds:`, never nested inside either. pnpm names only the versions the command it stopped on had to resolve, so a later run can name more; add each one to the same list.
+:::
+
+For noninteractive creation and existing directories, see [`gtkx create`](/guide/cli#gtkx-create).
+
+<span id="troubleshooting"></span><span id="updating-gtkx"></span>If the first run fails, [Troubleshooting](/guide/troubleshooting) covers missing GIR files, display connections, release-age gates, and edits that restart the app.
 
 ## The dev loop
 
-`npm run dev` runs `gtkx dev`. Leave it running while you work: saving a component patches it into the window that is already open, and a change Fast Refresh cannot patch restarts the app.
+`npm run dev` runs `gtkx dev`, which opens the app and watches your source files. Fast Refresh applies most edits to the open window and keeps its state; some edits [restart the app](/guide/troubleshooting#the-app-restarts-instead-of-refreshing) instead.
 
-`npm run build` bundles the app to `dist/bundle.mjs`, and `npm start` runs that bundle with `node` on any machine carrying the GTK4 runtime libraries, plus Adwaita once you bind it. `npm run deploy` goes further and packages the app as a Flatpak, a `.deb`, an `.rpm`, or an AppImage, with the desktop entry and AppStream metadata generated for you: see [Deploying](/guide/deploying).
+| Command          | Result                                                           |
+| ---------------- | ---------------------------------------------------------------- |
+| `npm run dev`    | Run the app and watch source files                               |
+| `npm run build`  | Bundle the app into `dist/bundle.mjs`                            |
+| `npm start`      | Run that production bundle with Node.js                          |
+| `npm run deploy` | Build a distributable package; see [Deploying](/guide/deploying) |
+
+With pnpm, run the last one as `pnpm run deploy`, because `pnpm deploy` is pnpm's built-in command.
+
+The production bundle still needs the native runtime libraries.
 
 ## Project structure
 
 ```text
 my-app/
-├─ gtkx.config.ts        # application ID + which native libraries to bind
+├─ gtkx.config.ts
 ├─ package.json
 ├─ tsconfig.json
 ├─ vitest.config.ts
+├─ data/
+│  └─ icons/
 ├─ src/
-│  ├─ index.tsx          # entry point: createRoot().render(<App/>)
-│  ├─ app.tsx            # GtkApplication window with a GtkLabel + GtkButton counter
-│  └─ gtkx-env.d.ts      # ambient type references
+│  ├─ index.tsx
+│  ├─ app.tsx
+│  └─ gtkx-env.d.ts
 └─ tests/
    └─ app.test.tsx
 ```
 
+`gtkx.config.ts` holds the application ID, the icon directory and packaging metadata; [Configuration and Codegen](/guide/configuration-and-codegen) covers its other options. `data/icons/` holds the app icon. The component lives in `src/app.tsx`; `src/index.tsx` renders it. Without TypeScript, the source files end in `.jsx` and `.js` and there is no `tsconfig.json` or `src/gtkx-env.d.ts`; without Vitest, there is no `vitest.config.ts` or `tests/`.
+
 ## The entry point: `src/index.tsx`
 
-Mounting a GTKX tree looks exactly like React DOM:
+Create a React root and render your application. GTKX supplies the native root container, so `createRoot()` takes no DOM element:
 
 ```tsx
 import { createRoot } from "@gtkx/react";
@@ -89,11 +146,11 @@ import { App } from "./app.js";
 createRoot().render(<App />);
 ```
 
-The application element picks up its `applicationId` from `gtkx.config.ts` automatically. An Adwaita app adds `Adw-1` to its `libraries` and uses `<AdwApplication>`, imported from `@gtkx/jsx/adw`, in place of `<GtkApplication>` (see [Your First Window](/tutorial/your-first-window)).
-
-Shutting down is the mirror image. `quit()` from `@gtkx/react` unmounts every root, and unmounting the application element quits the application it started. It returns `true` when it unmounted a root, which is what a close-request handler returns to stop GTK4 from closing the window itself, so the starter hands it to its main window as `onCloseRequest={quit}`.
+The starter's `<AdwApplication>` gets its application ID from `gtkx.config.ts`. [The application element](/guide/application-lifecycle#the-application-element) explains the application, its windows and when the app ends.
 
 ## Next
 
-- [Configuration and Codegen](/guide/configuration-and-codegen): how codegen works, and what [every config option](/guide/configuration-and-codegen#every-option) does.
-- [Tutorial](/tutorial/): build Tasks, a complete GNOME task manager, end to end.
+- [Tutorial](/tutorial/): build Notes, a Markdown notes app with file watching, search, tests, and packaging.
+- [JSX Elements](/guide/jsx-elements): how elements map props, signals and child slots to the native API.
+- [Examples](https://github.com/gtkx-org/gtkx/tree/v2.1.0/examples): complete apps, from Hello World to the GTK and Adwaita demos, run from the GTKX repository.
+- [Discussions](https://github.com/gtkx-org/gtkx/discussions): ask questions and share what you build.

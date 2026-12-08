@@ -1,9 +1,9 @@
 import type * as Gtk from "@gtkx/gi/gtk";
-import type { ComponentType, ReactNode, RefObject } from "react";
+import type { ComponentType, ReactNode } from "react";
 
 type DemoProps = {
     onClose?: () => void;
-    window: RefObject<Gtk.Window | null>;
+    window: Gtk.Window | null;
 };
 
 type DemoProviderProps = DemoProps & {
@@ -29,7 +29,7 @@ type Demo = {
 };
 
 type TreeItem =
-    | { type: "category"; title: string; children: TreeItem[] } |
-    { type: "demo"; demo: Demo; displayTitle: string };
+    | { type: "category"; title: string; children: TreeItem[] }
+    | { type: "demo"; demo: Demo; displayTitle: string };
 
 export { type Demo, type DemoProps, type DemoProviderProps, type TreeItem };

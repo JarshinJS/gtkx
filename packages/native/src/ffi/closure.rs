@@ -1,26 +1,42 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
+use std::ops::Deref;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use ::libffi::{low as libffi_low, middle as libffi};
+use glib::gobject_ffi;
 use glib::prelude::StaticType as _;
-use glib::translate::IntoGlib as _;
 use napi::bindgen_prelude::{
-    BigInt, FromNapiValue as _, Function, JsObjectValue, JsValue, JsValuesTupleIntoVec, Object,
-    Unknown,
+    Either, External, Function, JsObjectValue, JsValue, JsValuesTupleIntoVec, Null, Object,
+    ToNapiValue as _, Unknown,
 };
-use napi::{Env, ValueType};
+use napi::{Env, Property, PropertyAttributes, Status, ValueType};
+use napi_derive::napi;
+use smallvec::SmallVec;
 
 use crate::ffi::Stash;
 use crate::ffi::codec::{
-    CallbackCodec, Codec, Decoder as _, Encoder as _, Ownership, PtrWriter as _, ReadCtx, SlotInit,
-    str_to_glib_full,
+    CallbackCodec, CallbackScope, Codec, Decoder as _, DestroyNotifyKind, Encoder as _,
+    PtrWriter as _, ReadCtx, SlotInit, bytes_to_glib_full, keep_lent_originals,
+    lends_javascript_memory, read_bytes,
 };
 use crate::handle::{BorrowScope, Handle};
-use crate::host::error_reporter::{self, ReportErr};
+use crate::host::callback_error::CallbackErrorScope;
+use crate::host::error_reporter::ReportErr;
 use crate::host::node_env;
 use crate::host::panic_handler::guard_ffi_boundary;
+use crate::host::release_queue::{self, Owner};
 use crate::value::{self, ClosureHandle};
+
+#[napi(object, object_from_js = false)]
+pub struct DecodedCallback {
+    pub function: External<Handle>,
+    pub user_data: Either<External<Handle>, Null>,
+}
 
 struct CallbackArgs(Vec<napi::sys::napi_value>);
 
@@ -28,12 +44,6 @@ impl JsValuesTupleIntoVec for CallbackArgs {
     fn into_vec(self, _env: napi::sys::napi_env) -> napi::Result<Vec<napi::sys::napi_value>> {
         Ok(self.0)
     }
-}
-
-fn wrap_ref<'e>(env: &'e Env, value: Unknown<'e>) -> anyhow::Result<Unknown<'e>> {
-    let mut ref_obj: Object<'e> = Object::new(env)?;
-    ref_obj.set_named_property("value", value)?;
-    Ok(ref_obj.to_unknown())
 }
 
 /// The memory a C caller lends for the length of one invocation, as the handles the arguments were
@@ -54,11 +64,17 @@ enum CallbackError {
     Infrastructure(anyhow::Error),
 }
 
+/// How many times native code has called a JavaScript callback on this thread.
+pub(crate) fn javascript_calls() -> u64 {
+    JAVASCRIPT_CALLS.get()
+}
+
 fn call_js_function<'e>(
     env: &'e Env,
     callback: &ClosureHandle,
     js_args: &[Unknown<'e>],
 ) -> Result<Unknown<'e>, CallbackError> {
+    JAVASCRIPT_CALLS.set(JAVASCRIPT_CALLS.get().wrapping_add(1));
     let raw_args: Vec<_> = js_args.iter().map(JsValue::raw).collect();
     let function: Function<'_, CallbackArgs, Unknown<'_>> = callback.get(env).map_err(|e| {
         CallbackError::Infrastructure(anyhow::anyhow!("retrieving callback function: {e}"))
@@ -68,58 +84,102 @@ fn call_js_function<'e>(
         .map_err(CallbackError::Thrown)
 }
 
+/// What a callback stands in for on the C side, which decides how a call it cannot run is named.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum CallbackRole {
+    #[default]
+    Callback,
+    /// The marshal of a `GClosure`, called with the parameter `GValue`s and the invocation hint.
+    ClosureMarshal,
+    /// The C callback of a `GClosure` with a generic marshal, called with the emitting instance first.
+    ClosureCallback,
+    /// A virtual function implementation installed over the one stored in its class.
+    Vfunc,
+}
+
+/// Positions of the `GClosureMarshal` arguments that name the emission a skipped call belonged to.
+const MARSHAL_N_PARAM_VALUES: usize = 2;
+const MARSHAL_PARAM_VALUES: usize = 3;
+const MARSHAL_INVOCATION_HINT: usize = 4;
+
 pub struct ClosureData {
-    pub js_fn: ClosureHandle,
-    pub arg_codecs: Vec<Codec>,
-    pub return_codec: Codec,
-    pub user_data_index: Option<usize>,
-    can_throw: bool,
+    js_fn: RefCell<Option<ClosureHandle>>,
+    owner: Arc<Owner>,
+    native_parent: Cell<*mut c_void>,
+    role: Cell<CallbackRole>,
+    warned_foreign_thread: AtomicBool,
+    pub signature: crate::api::bind::FunctionSignature,
     is_oneshot: bool,
     pub state_ptr: Cell<*mut ClosureState>,
     oneshot_fired: Cell<bool>,
     in_flight: Cell<u32>,
     pending_destroy: Cell<bool>,
-    retained_strings: RefCell<HashMap<CString, *mut c_char>>,
+    retained_bytes: RefCell<HashMap<CString, *mut c_char>>,
     retained_containers: RefCell<Vec<Stash>>,
     retained_transfers: RefCell<Vec<crate::ffi::PendingTransfer>>,
+}
+
+impl Deref for ClosureData {
+    type Target = crate::api::bind::FunctionPlan;
+
+    fn deref(&self) -> &Self::Target {
+        &self.signature
+    }
 }
 
 impl ClosureData {
     #[must_use]
     pub fn new(
         js_fn: ClosureHandle,
-        arg_codecs: Vec<Codec>,
-        return_codec: Codec,
-        user_data_index: Option<usize>,
-        can_throw: bool,
+        signature: crate::api::bind::FunctionSignature,
         is_oneshot: bool,
     ) -> Self {
         Self {
-            js_fn,
-            arg_codecs,
-            return_codec,
-            user_data_index,
-            can_throw,
+            js_fn: RefCell::new(Some(js_fn)),
+            owner: release_queue::owner(),
+            native_parent: Cell::new(std::ptr::null_mut()),
+            role: Cell::new(CallbackRole::Callback),
+            warned_foreign_thread: AtomicBool::new(false),
+            signature,
             is_oneshot,
             state_ptr: Cell::new(std::ptr::null_mut()),
             oneshot_fired: Cell::new(false),
             in_flight: Cell::new(0),
             pending_destroy: Cell::new(false),
-            retained_strings: RefCell::new(HashMap::new()),
+            retained_bytes: RefCell::new(HashMap::new()),
             retained_containers: RefCell::new(Vec::new()),
             retained_transfers: RefCell::new(Vec::new()),
         }
     }
 }
 
-impl Drop for ClosureData {
-    fn drop(&mut self) {
-        for (_, ptr) in self.retained_strings.get_mut().drain() {
+impl ClosureData {
+    pub(crate) fn set_vfunc_parent(&self, parent: *mut c_void) {
+        self.role.set(CallbackRole::Vfunc);
+        self.native_parent.set(parent);
+    }
+
+    pub(crate) fn set_role(&self, role: CallbackRole) {
+        self.role.set(role);
+    }
+
+    fn release_retained(&self) {
+        for (_, ptr) in self.retained_bytes.borrow_mut().drain() {
             unsafe { glib::ffi::g_free(ptr.cast()) };
         }
-        for transfer in self.retained_transfers.get_mut().drain(..) {
-            transfer.release_now();
-        }
+        self.retained_containers.borrow_mut().clear();
+        self.retained_transfers.borrow_mut().clear();
+    }
+}
+
+impl Drop for ClosureData {
+    fn drop(&mut self) {
+        let _ = LIVE_CALLBACKS.try_with(|callbacks| {
+            callbacks
+                .borrow_mut()
+                .remove(&(std::ptr::from_ref(self) as usize));
+        });
+        self.release_retained();
     }
 }
 
@@ -137,7 +197,7 @@ impl std::fmt::Debug for ClosureData {
 pub struct ClosureState {
     closure: std::mem::ManuallyDrop<libffi::Closure<'static>>,
     pub code_ptr: *mut c_void,
-    data: *mut ClosureData,
+    data: Rc<ClosureData>,
     holds: Cell<u32>,
 }
 
@@ -152,33 +212,41 @@ impl std::fmt::Debug for ClosureState {
 impl Drop for ClosureState {
     fn drop(&mut self) {
         unsafe { std::mem::ManuallyDrop::drop(&mut self.closure) };
-        drop(unsafe { Box::from_raw(self.data) });
     }
+}
+
+thread_local! {
+    static LIVE_CALLBACKS: RefCell<HashMap<usize, Weak<ClosureData>>> = RefCell::new(HashMap::new());
+    static IMMORTAL_CLOSURES: RefCell<Vec<*mut ClosureState>> = const { RefCell::new(Vec::new()) };
+    static JAVASCRIPT_CALLS: Cell<u64> = const { Cell::new(0) };
 }
 
 impl ClosureState {
     #[must_use]
     pub fn data_ref(&self) -> &ClosureData {
-        unsafe { &*self.data }
+        &self.data
+    }
+
+    /// Records a closure the caller has no way to release, so that it stays reachable for the
+    /// life of the process instead of being orphaned. A callback whose C side keeps the function
+    /// pointer without handing back anything that identifies the closure — a `forever` scope, or
+    /// a `notified` scope whose destroy notify receives no user data — can never be freed.
+    pub(crate) fn retain_forever(state: *mut Self) {
+        if state.is_null() {
+            return;
+        }
+        IMMORTAL_CLOSURES.with_borrow_mut(|closures| closures.push(state));
     }
 
     pub fn new(data: ClosureData) -> Self {
-        let data = Box::into_raw(Box::new(data));
-        let data_ref: &'static ClosureData = unsafe { &*data };
+        let data = Rc::new(data);
+        let data_ptr = Rc::as_ptr(&data);
+        LIVE_CALLBACKS.with_borrow_mut(|callbacks| {
+            callbacks.insert(data_ptr as usize, Rc::downgrade(&data));
+        });
+        let data_ref: &'static ClosureData = unsafe { &*data_ptr };
 
-        let mut cif_arg_types: Vec<libffi::Type> = Vec::with_capacity(data_ref.arg_codecs.len());
-        for codec in &data_ref.arg_codecs {
-            codec.append_ffi_arg_types(&mut cif_arg_types);
-        }
-
-        if data_ref.can_throw {
-            cif_arg_types.push(libffi::Type::pointer());
-        }
-
-        let cif_return_type: libffi::Type = data_ref.return_codec.libffi_type();
-        let cif = libffi::Cif::new(cif_arg_types, cif_return_type);
-
-        let closure = libffi::Closure::new(cif, closure_entry, data_ref);
+        let closure = libffi::Closure::new(data_ref.cif.clone(), closure_entry, data_ref);
         let code_ptr = *closure.code_ptr() as *mut c_void;
 
         Self {
@@ -198,6 +266,9 @@ impl ClosureState {
             return;
         }
         let holds = unsafe { (*state).holds.get() }.saturating_sub(1);
+        if holds == 0 && unsafe { (*state).data_ref() }.defer_destroy() {
+            return;
+        }
         unsafe { (*state).holds.set(holds) };
         if holds == 0 {
             drop(unsafe { Box::from_raw(state) });
@@ -207,20 +278,10 @@ impl ClosureState {
     #[must_use]
     pub fn boxed(
         js_fn: ClosureHandle,
-        arg_codecs: Vec<Codec>,
-        return_codec: Codec,
-        user_data_index: Option<usize>,
-        can_throw: bool,
+        signature: crate::api::bind::FunctionSignature,
         is_oneshot: bool,
     ) -> Box<Self> {
-        let data = ClosureData::new(
-            js_fn,
-            arg_codecs,
-            return_codec,
-            user_data_index,
-            can_throw,
-            is_oneshot,
-        );
+        let data = ClosureData::new(js_fn, signature, is_oneshot);
         Box::new(Self::new(data))
     }
 }
@@ -240,18 +301,22 @@ impl ClosureState {
     pub unsafe extern "C" fn destroy(user_data: *mut c_void) {
         guard_ffi_boundary("callback destroy notify", || {
             let state_ptr = user_data.cast::<Self>();
-            if !state_ptr.is_null() && unsafe { (*state_ptr).data_ref() }.defer_destroy() {
+            if state_ptr.is_null() {
                 return;
             }
-
-            if node_env::is_installed_on_current_thread() {
-                unsafe { Self::release(state_ptr) };
+            let owner = Arc::clone(&unsafe { (*state_ptr).data_ref() }.owner);
+            if owner.is_current_thread() {
+                if !unsafe { (*state_ptr).data_ref() }.defer_destroy() {
+                    unsafe { Self::release(state_ptr) };
+                }
                 return;
             }
-
-            let state_address = user_data as usize;
-            node_env::invoke_on_install_thread("callback destroy notify", move || {
-                unsafe { Self::release(state_address as *mut Self) };
+            let state_address = state_ptr as usize;
+            owner.invoke("callback destroy notify", move || {
+                let state_ptr = state_address as *mut Self;
+                if !unsafe { (*state_ptr).data_ref() }.defer_destroy() {
+                    unsafe { Self::release(state_ptr) };
+                }
             });
         });
     }
@@ -283,6 +348,15 @@ struct RefSlot<'e> {
     inner_ptr: *mut c_void,
     inner_codec: &'e Codec,
     init: SlotInit,
+    array_extent: Option<usize>,
+}
+
+/// The arguments beside the one being read, as the sizing path consumes them: the stash each libffi
+/// slot holds together with the codec that describes it, so a length-bounded array can find the
+/// element count the C caller passed alongside it.
+struct SiblingArgs<'a> {
+    stashes: &'a [Stash],
+    codecs: &'a [Codec],
 }
 
 struct InFlightGuard<'a>(&'a ClosureData);
@@ -348,6 +422,18 @@ impl ClosureData {
                     Codec::Integer(kind) => {
                         kind.to_stash(unsafe { kind.read_ptr(arg_ptr.cast::<u8>()) })
                     }
+                    Codec::BigInt(kind) => unsafe { kind.read_stash(arg_ptr.cast::<u8>()) },
+                    // A C caller hands an out or inout element count as a pointer to the count.
+                    // The address is the sibling a length-bounded array reads its extent from, the
+                    // same shape `Stash::Ptr` carries in the outgoing direction.
+                    Codec::Ref(ref_codec)
+                        if matches!(
+                            ref_codec.inner_codec(),
+                            Codec::Integer(_) | Codec::BigInt(_)
+                        ) =>
+                    {
+                        Stash::Ptr(unsafe { arg_ptr.cast::<*mut c_void>().read_unaligned() })
+                    }
                     _ => Stash::Void,
                 }
             })
@@ -355,11 +441,10 @@ impl ClosureData {
     }
 
     unsafe fn read_arg<'e>(
-        &'e self,
         env: &'e Env,
         codec: &'e Codec,
         arg_ptr: *const c_void,
-        siblings: &[Stash],
+        siblings: &SiblingArgs<'_>,
     ) -> anyhow::Result<Unknown<'e>> {
         if !matches!(codec, Codec::Array(_)) {
             return unsafe {
@@ -373,26 +458,56 @@ impl ClosureData {
         }
         let value_ptr = unsafe { arg_ptr.cast::<*mut c_void>().read_unaligned() };
 
-        codec.decode_with_context(env, &Stash::Ptr(value_ptr), siblings, &self.arg_codecs)
+        codec.decode_with_context(
+            env,
+            &Stash::Ptr(value_ptr),
+            siblings.stashes,
+            siblings.codecs,
+        )
     }
 
     unsafe fn read_ref_arg<'e>(
         env: &'e Env,
         ref_codec: &'e crate::ffi::codec::RefCodec,
         arg_ptr: *const c_void,
+        siblings: &SiblingArgs<'_>,
     ) -> anyhow::Result<RefSlot<'e>> {
         let inner_ptr = unsafe { arg_ptr.cast::<*mut c_void>().read_unaligned() };
         let is_seeded = ref_codec.is_inout();
+        let array_extent = if is_seeded
+            && !inner_ptr.is_null()
+            && let Codec::Array(array) = ref_codec.inner_codec()
+            && !unsafe { inner_ptr.cast::<*mut c_void>().read_unaligned() }.is_null()
+        {
+            array.replacement_extent(siblings.stashes, siblings.codecs)?
+        } else {
+            None
+        };
         let seed = if is_seeded {
-            seed_ref(env, inner_ptr, ref_codec.inner_codec())?
+            seed_ref(env, inner_ptr, ref_codec.inner_codec(), siblings)?
         } else {
             value::js_null(env)?
         };
 
+        let obj = if inner_ptr.is_null() {
+            value::js_null(env)?
+        } else {
+            let mut cell = Object::new(env)?;
+            cell.define_properties(&[Property::new()
+                .with_utf8_name("value")?
+                .with_value(&seed)
+                .with_property_attributes(
+                    PropertyAttributes::Writable
+                        | PropertyAttributes::Enumerable
+                        | PropertyAttributes::Configurable,
+                )])?;
+            (&cell).into_unknown(env)?
+        };
         Ok(RefSlot {
-            obj: wrap_ref(env, seed)?,
+            obj,
             inner_ptr,
             inner_codec: ref_codec.inner_codec(),
+            array_extent,
             init: if ref_codec.is_inout() {
                 SlotInit::Initialized
             } else {
@@ -408,7 +523,11 @@ impl ClosureData {
     ) -> anyhow::Result<ClosureArgs<'e>> {
         let mut js_args = Vec::with_capacity(self.arg_codecs.len());
         let mut ref_slots: Vec<RefSlot<'e>> = Vec::new();
-        let siblings = unsafe { self.sibling_stashes(args) };
+        let stashes = unsafe { self.sibling_stashes(args) };
+        let siblings = SiblingArgs {
+            stashes: &stashes,
+            codecs: &self.arg_codecs,
+        };
         let mut slot_index = 0usize;
 
         for (i, codec) in self.arg_codecs.iter().enumerate() {
@@ -420,33 +539,41 @@ impl ClosureData {
             }
 
             if let Codec::Callback(callback_codec) = codec {
-                let val = match unsafe { read_callback_arg(env, callback_codec, args, arg_slot) } {
-                    Ok(val) => val,
-                    Err(e) => {
-                        error_reporter::report(
-                            &e.context(format!("callback: failed to read arg {i}")),
-                        );
-                        value::js_null(env)?
-                    }
-                };
+                let val = unsafe { read_callback_arg(env, callback_codec, args, arg_slot) }
+                    .map_err(|e| e.context(format!("callback: failed to read arg {i}")))?;
                 js_args.push(val);
                 continue;
             }
 
             let arg_ptr = unsafe { *args.add(arg_slot) };
             if let Codec::Ref(ref_codec) = codec {
-                let slot = unsafe { Self::read_ref_arg(env, ref_codec, arg_ptr) }?;
+                if ref_codec.inner_codec().is_scalar() {
+                    let ptr = unsafe { arg_ptr.cast::<*mut c_void>().read_unaligned() };
+                    let value = if ptr.is_null() {
+                        value::js_null(env)?
+                    } else {
+                        let size = ref_codec.inner_codec().field_size().ok_or_else(|| {
+                            anyhow::anyhow!("The reference has no declared storage size")
+                        })?;
+                        if !ref_codec.is_inout() {
+                            unsafe { ptr.cast::<u8>().write_bytes(0, size) };
+                        }
+                        value::handle_to_unknown(
+                            env,
+                            Handle::from_glib_borrow(ptr).with_allocated_bytes(size),
+                        )?
+                    };
+                    js_args.push(value);
+                    continue;
+                }
+                let slot = unsafe { Self::read_ref_arg(env, ref_codec, arg_ptr, &siblings) }
+                    .map_err(|e| e.context(format!("callback: failed to read arg {i}")))?;
                 js_args.push(slot.obj);
                 ref_slots.push(slot);
                 continue;
             }
-            let val = match unsafe { self.read_arg(env, codec, arg_ptr, &siblings) } {
-                Ok(val) => val,
-                Err(e) => {
-                    error_reporter::report(&e.context(format!("callback: failed to read arg {i}")));
-                    value::js_null(env)?
-                }
-            };
+            let val = unsafe { Self::read_arg(env, codec, arg_ptr, &siblings) }
+                .map_err(|e| e.context(format!("callback: failed to read arg {i}")))?;
             js_args.push(val);
         }
 
@@ -471,6 +598,7 @@ impl ClosureData {
         args: *const *const c_void,
         result: *mut c_void,
     ) -> Option<*mut ClosureState> {
+        let _leases = crate::handle::LeaseScope::open();
         let env = node_env::env();
 
         let capture_result = !matches!(self.return_codec, Codec::Void(_));
@@ -481,10 +609,19 @@ impl ClosureData {
         let read = unsafe { self.read_args(&env, args) };
         let _lent = LentMemory(scope.close());
 
+        if CallbackErrorScope::has_error() {
+            self.write_return(&env, result, &Err(()));
+            return state_ptr;
+        }
+
         let outcome: Result<(), CallbackError> = (|| {
             let ClosureArgs { js_args, ref_slots } = read.map_err(CallbackError::Infrastructure)?;
-            let return_value = call_js_function(&env, &self.js_fn, &js_args)?;
-            self.flush_refs(&env, &ref_slots);
+            let js_fn = self.js_fn.borrow();
+            let js_fn = js_fn.as_ref().ok_or_else(|| {
+                CallbackError::Infrastructure(anyhow::anyhow!("callback environment has ended"))
+            })?;
+            let return_value = call_js_function(&env, js_fn, &js_args)?;
+            self.flush_refs(&env, &ref_slots)?;
             let ret = if capture_result {
                 Ok(return_value)
             } else {
@@ -502,11 +639,12 @@ impl ClosureData {
                 unsafe { self.deliver_thrown(&env, error, args) };
             }
             Err(CallbackError::Infrastructure(e)) => {
-                error_reporter::report(&anyhow::anyhow!(
-                    "callback: JS callback error (return type: {}): {e:#}",
-                    self.return_codec
-                ));
                 self.write_return(&env, result, &Err(()));
+                let error = napi::Error::new(
+                    Status::GenericFailure,
+                    format!("callback: {e:#} (return type: {})", self.return_codec),
+                );
+                CallbackErrorScope::deliver(env, error);
             }
         }
 
@@ -515,10 +653,34 @@ impl ClosureData {
 
     unsafe fn deliver_thrown(&self, env: &Env, error: napi::Error, args: *const *const c_void) {
         if !self.can_throw {
-            unsafe { napi::JsError::from(error).throw_into(env.raw()) };
+            CallbackErrorScope::deliver(*env, error);
             return;
         }
 
+        let thrown = match error.into_unknown(env) {
+            Ok(thrown) => thrown,
+            Err(error) => {
+                CallbackErrorScope::deliver(*env, error);
+                return;
+            }
+        };
+        let (native_error, original) = match callback_failure(env, thrown) {
+            Ok(Some(failure)) => failure,
+            Ok(None) => {
+                CallbackErrorScope::deliver(
+                    *env,
+                    napi::Error::from_unknown_without_coercion(thrown),
+                );
+                return;
+            }
+            Err(error) => {
+                CallbackErrorScope::deliver(
+                    *env,
+                    napi::Error::new(Status::InvalidArg, error.to_string()),
+                );
+                return;
+            }
+        };
         let error_arg = unsafe { *args.add(self.total_ffi_slots()) };
         let error_out = unsafe {
             error_arg
@@ -527,18 +689,18 @@ impl ClosureData {
         };
 
         if error_out.is_null() || !unsafe { *error_out }.is_null() {
-            unsafe { napi::JsError::from(error).throw_into(env.raw()) };
+            CallbackErrorScope::deliver(*env, napi::Error::from_unknown_without_coercion(original));
             return;
         }
 
-        unsafe { *error_out = gerror_from_thrown(env, error) };
+        unsafe { *error_out = glib::ffi::g_error_copy(native_error) };
     }
 
     fn write_return(&self, env: &Env, result: *mut c_void, value: &Result<Unknown<'_>, ()>) {
-        if let Codec::String(string_codec) = &self.return_codec
-            && string_codec.ownership.is_borrowed()
+        if let Codec::Bytes(bytes_codec) = &self.return_codec
+            && bytes_codec.ownership.is_borrowed()
         {
-            self.write_retained_string_return(result, value);
+            self.write_retained_bytes_return(result, value);
             return;
         }
         if self.return_type_is_borrowed_container() {
@@ -565,40 +727,38 @@ impl ClosureData {
         self.retained_transfers.borrow_mut().push(transfer);
     }
 
-    fn flush_refs(&self, env: &Env, ref_slots: &[RefSlot<'_>]) {
+    fn flush_refs(&self, env: &Env, ref_slots: &[RefSlot<'_>]) -> Result<(), CallbackError> {
         for slot in ref_slots {
             if slot.inner_ptr.is_null() {
                 continue;
             }
-            let Some(new_value) = read_ref_value(env, slot.obj) else {
-                continue;
-            };
-            let written = slot
-                .inner_codec
-                .write_value_to_ptr(
-                    env,
-                    unsafe { crate::ffi::Slot::new(slot.inner_ptr) },
+            let cell = Object::from_raw(env.raw(), slot.obj.raw());
+            let new_value = cell
+                .get_named_property::<Unknown<'_>>("value")
+                .map_err(|error| CallbackError::Infrastructure(error.into()))?;
+            let target = unsafe { crate::ffi::Slot::new(slot.inner_ptr) };
+            let written = match slot.inner_codec {
+                Codec::Array(array) => array.write_value_with_extent(
+                    *env,
+                    target,
                     new_value,
                     slot.init,
-                )
-                .report_err("callback: failed to write out-parameter");
-            if let Some(Some(transfer)) = written {
-                self.retain_transfer(transfer);
+                    slot.array_extent,
+                ),
+                codec => codec.write_value_to_ptr(env, target, new_value, slot.init),
+            };
+            match written {
+                Ok(Some(transfer)) => self.retain_transfer(transfer),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(CallbackError::Infrastructure(
+                        error.context("callback: failed to write out-parameter"),
+                    ));
+                }
             }
         }
-    }
 
-    #[must_use]
-    pub fn retained_string(&self, text: &str) -> *mut c_char {
-        let Ok(key) = CString::new(text.as_bytes()) else {
-            return std::ptr::null_mut();
-        };
-
-        self.retained_strings
-            .borrow()
-            .get(&key)
-            .copied()
-            .unwrap_or(std::ptr::null_mut())
+        Ok(())
     }
 
     fn write_retained_container_return(
@@ -608,7 +768,7 @@ impl ClosureData {
         value: &Result<Unknown<'_>, ()>,
     ) {
         let built = match value {
-            Ok(value) => self.return_codec.encode(env, *value).ok(),
+            Ok(value) => self.return_codec.encode_owned(env, *value).ok(),
             Err(()) => None,
         };
         let ptr = built
@@ -621,21 +781,21 @@ impl ClosureData {
         unsafe { crate::ffi::Slot::new(result).store(ptr) };
     }
 
-    fn intern_string_return(&self, value: &Result<Unknown<'_>, ()>) -> *mut c_char {
+    fn intern_bytes_return(&self, value: &Result<Unknown<'_>, ()>) -> *mut c_char {
         let Ok(unknown) = value else {
             return std::ptr::null_mut();
         };
-        let Some(text) = string_from_unknown(*unknown) else {
+        let Ok(Some(bytes)) = read_bytes(*unknown) else {
             return std::ptr::null_mut();
         };
-        let Ok(key) = CString::new(text.as_bytes()) else {
+        let Ok(key) = CString::new(bytes) else {
             return std::ptr::null_mut();
         };
-        let mut retained = self.retained_strings.borrow_mut();
+        let mut retained = self.retained_bytes.borrow_mut();
         if let Some(&existing) = retained.get(&key) {
             return existing;
         }
-        let Ok(ptr) = str_to_glib_full(&text) else {
+        let Ok(ptr) = bytes_to_glib_full(key.as_bytes()) else {
             return std::ptr::null_mut();
         };
         retained.insert(key, ptr);
@@ -643,76 +803,34 @@ impl ClosureData {
         ptr
     }
 
-    fn write_retained_string_return(&self, result: *mut c_void, value: &Result<Unknown<'_>, ()>) {
-        let ptr = self.intern_string_return(value);
+    fn write_retained_bytes_return(&self, result: *mut c_void, value: &Result<Unknown<'_>, ()>) {
+        let ptr = self.intern_bytes_return(value);
         unsafe { crate::ffi::Slot::new(result).store(ptr.cast()) };
     }
 }
 
-fn string_from_unknown(value: Unknown<'_>) -> Option<String> {
-    match value.get_type().ok()? {
-        ValueType::String => value::read_napi::<String>(value).ok(),
-        _ => None,
+fn callback_failure<'e>(
+    env: &'e Env,
+    thrown: Unknown<'e>,
+) -> anyhow::Result<Option<(*mut glib::ffi::GError, Unknown<'e>)>> {
+    if thrown.get_type()? != ValueType::Object {
+        return Ok(None);
     }
-}
-
-fn js_error_quark() -> u32 {
-    glib::Quark::from_str("gtkx-js-error-quark").into_glib()
-}
-
-fn new_gerror(domain: u32, code: i32, message: &str) -> *mut glib::ffi::GError {
-    let c_message = CString::new(message.as_bytes()).unwrap_or_default();
-    unsafe { glib::ffi::g_error_new_literal(domain, code, c_message.as_ptr()) }
-}
-
-fn wrapped_gerror_parts(env: &Env, thrown: Unknown<'_>) -> Option<(u32, i32, String)> {
-    if thrown.get_type().ok()? != ValueType::Object {
-        return None;
+    let object = Object::from_raw(env.raw(), thrown.raw());
+    let handle: Unknown<'e> = object.get_named_property("nativeError")?;
+    if handle.get_type()? != ValueType::External {
+        return Ok(None);
     }
-    let obj = Object::from_raw(env.raw(), thrown.raw());
-    let type_tag: Unknown<'_> = obj.get_named_property("__type__").ok()?;
-    if type_tag.get_type().ok()? != ValueType::BigInt {
-        return None;
-    }
-    let (gtype, lossless) = value::read_napi::<BigInt>(type_tag).ok()?.get_i128();
-    let gerror_gtype = i128::try_from(glib::Error::static_type().into_glib()).ok()?;
-    if !lossless || gtype != gerror_gtype {
-        return None;
-    }
-    let domain: u32 = obj.get_named_property("domain").ok()?;
-    let code: i32 = obj.get_named_property("code").ok()?;
-    let message: String = obj.get_named_property("message").ok()?;
-
-    Some((domain, code, message))
-}
-
-fn thrown_message(env: &Env, thrown: Unknown<'_>) -> String {
-    let value_type = thrown.get_type().unwrap_or(ValueType::Unknown);
-    match value_type {
-        ValueType::Object => Object::from_raw(env.raw(), thrown.raw())
-            .get_named_property::<String>("message")
-            .ok()
-            .filter(|message| !message.is_empty())
-            .unwrap_or_else(|| String::from("JavaScript exception with no message")),
-        ValueType::String => value::read_napi::<String>(thrown)
-            .unwrap_or_else(|_| String::from("JavaScript string exception")),
-        _ => format!("JavaScript {value_type:?} value thrown"),
-    }
-}
-
-fn gerror_from_thrown(env: &Env, error: napi::Error) -> *mut glib::ffi::GError {
-    let raw = unsafe { napi::JsError::from(error).into_value(env.raw()) };
-    match unsafe { Unknown::from_napi_value(env.raw(), raw) } {
-        Ok(thrown) => match wrapped_gerror_parts(env, thrown) {
-            Some((domain, code, message)) => new_gerror(domain, code, &message),
-            None => new_gerror(js_error_quark(), 0, &thrown_message(env, thrown)),
-        },
-        Err(_) => new_gerror(
-            js_error_quark(),
-            0,
-            "JavaScript exception could not be read",
-        ),
-    }
+    let pointer = value::handle_ptr_checked(handle, "GError", |handle| {
+        anyhow::ensure!(
+            handle.boxed_type() == Some(glib::Error::static_type()),
+            "Expected a boxed GError handle"
+        );
+        Ok(())
+    })?;
+    anyhow::ensure!(!pointer.is_null(), "Expected a non-null GError handle");
+    let original = object.get_named_property("thrown")?;
+    Ok(Some((pointer.cast(), original)))
 }
 
 fn ffi_slot_count(codec: &Codec) -> usize {
@@ -734,34 +852,77 @@ unsafe fn read_callback_arg<'e>(
         return Ok(value::js_null(env)?);
     }
 
-    let mut target: Object<'e> = Object::new(env)?;
-    target.set_named_property("fnPtr", BigInt::from(fn_ptr as u64))?;
-
-    if codec.has_user_data {
-        let user_data = unsafe { (*args.add(slot + 1)).cast::<*mut c_void>().read_unaligned() };
-        target.set_named_property("userData", BigInt::from(user_data as u64))?;
+    let user_data = if codec.has_user_data {
+        unsafe { (*args.add(slot + 1)).cast::<*mut c_void>().read_unaligned() }
+    } else {
+        std::ptr::null_mut()
+    };
+    let owner = if codec.scope == CallbackScope::Notified && codec.has_destroy {
+        anyhow::ensure!(
+            codec.destroy_kind == DestroyNotifyKind::DestroyNotify,
+            "A decoded callback requires a data-only destroy notify"
+        );
+        let destroy_slot = slot + 1 + usize::from(codec.has_user_data);
+        let destroy = unsafe {
+            (*args.add(destroy_slot))
+                .cast::<*mut c_void>()
+                .read_unaligned()
+        };
+        if destroy.is_null() {
+            None
+        } else {
+            Some(Handle::callback_data(user_data, unsafe {
+                std::mem::transmute::<*mut c_void, crate::handle::BoxedFreeFn>(destroy)
+            }))
+        }
+    } else {
+        None
+    };
+    let lent = codec.scope == CallbackScope::Call
+        || (codec.scope == CallbackScope::Notified && owner.is_none());
+    let function = Handle::function(fn_ptr, owner, codec.scope == CallbackScope::Async, lent);
+    let user_data = if user_data.is_null() {
+        Either::B(Null)
+    } else {
+        Either::A(External::new(Handle::pointer(user_data, &function)))
+    };
+    Ok(DecodedCallback {
+        function: External::new(function),
+        user_data,
     }
-
-    Ok(target.to_unknown())
+    .into_unknown(env)?)
 }
 
+/// Reads the value an inout slot holds when the callback starts. An object, boxed or fundamental
+/// instance arrives as a reference of its own, so the slot keeps the one its caller handed over
+/// until the write-back replaces it, and a callback that throws leaves the slot as it was.
 fn seed_ref<'e>(
     env: &'e Env,
     inner_ptr: *mut c_void,
     inner_codec: &Codec,
+    siblings: &SiblingArgs<'_>,
 ) -> anyhow::Result<Unknown<'e>> {
     if inner_ptr.is_null() {
         return Ok(value::js_null(env)?);
     }
     let seeded = match inner_codec {
-        codec if codec.is_scalar() => {
-            unsafe { codec.read(env, ReadCtx::slot(inner_ptr.cast_const(), "ref seed")) }
+        Codec::Object(_) | Codec::Boxed(_) | Codec::Fundamental(_) => {
+            // SAFETY: the C caller lends `inner_ptr` for the length of the call, and the slot
+            // holds null or an instance of the type the inner codec describes.
+            return unsafe { inner_codec.read(env, ReadCtx::slot(inner_ptr, "ref seed")) };
+        }
+        Codec::Bytes(bytes_codec) if bytes_codec.length.is_none() => {
+            unsafe { bytes_codec.read(env, ReadCtx::slot(inner_ptr, "ref seed")) }
                 .report_err("callback: failed to seed ref")
         }
-        Codec::Array(array_codec) if !array_codec.is_length_bounded() => {
+        Codec::Array(array_codec) => {
             let value_ptr = unsafe { inner_ptr.cast::<*mut c_void>().read_unaligned() };
-            unsafe { array_codec.read_value(env, value_ptr, "ref seed", Ownership::Borrowed) }
-                .report_err("callback: failed to seed ref")
+            return array_codec.decode_borrowed_with_context(
+                env,
+                &Stash::Ptr(value_ptr),
+                siblings.stashes,
+                siblings.codecs,
+            );
         }
         _ => None,
     };
@@ -772,27 +933,373 @@ fn seed_ref<'e>(
     }
 }
 
-fn read_ref_value<'e>(env: &'e Env, ref_obj: Unknown<'e>) -> Option<Unknown<'e>> {
-    let obj = Object::from_raw(env.raw(), ref_obj.raw());
-    obj.get_named_property::<Unknown<'_>>("value").ok()
+unsafe fn read_pointer_arg(args: &[*const c_void], index: usize) -> *mut c_void {
+    args.get(index)
+        .filter(|slot| !slot.is_null())
+        .map_or(std::ptr::null_mut(), |slot| unsafe {
+            *slot.cast::<*mut c_void>()
+        })
 }
 
-unsafe extern "C" fn closure_entry(
-    _cif: &libffi_low::ffi_cif,
+unsafe fn c_str_lossy(value: *const c_char) -> Option<String> {
+    (!value.is_null()).then(|| {
+        unsafe { std::ffi::CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+/// Names the signal emission `hint` describes on `instance`, through type and signal queries that
+/// are safe on any thread.
+unsafe fn describe_emission(
+    hint: *const gobject_ffi::GSignalInvocationHint,
+    instance: *mut c_void,
+) -> Option<String> {
+    if hint.is_null() || instance.is_null() {
+        return None;
+    }
+    let (signal_id, detail) = unsafe { ((*hint).signal_id, (*hint).detail) };
+    let mut query = std::mem::MaybeUninit::<gobject_ffi::GSignalQuery>::zeroed();
+    unsafe { gobject_ffi::g_signal_query(signal_id, query.as_mut_ptr()) };
+    let query = unsafe { query.assume_init() };
+    let name = unsafe { c_str_lossy(query.signal_name) }?;
+    let detail = if detail == 0 {
+        String::new()
+    } else {
+        unsafe { c_str_lossy(glib::ffi::g_quark_to_string(detail)) }
+            .map_or_else(String::new, |detail| format!("::{detail}"))
+    };
+    let instance_type =
+        unsafe { (*(*instance.cast::<gobject_ffi::GTypeInstance>()).g_class).g_type };
+    let type_name = unsafe { c_str_lossy(gobject_ffi::g_type_name(instance_type)) }?;
+    Some(format!(
+        "The JavaScript handler for signal '{name}{detail}' on {type_name}"
+    ))
+}
+
+impl ClosureData {
+    /// Names this callback for a call that arrived on a thread other than its owner's. It reads only
+    /// what the owning thread fixed before handing the callback to C, and queries the emission
+    /// through the thread-safe signal API.
+    unsafe fn describe_foreign_call(&self, args: &[*const c_void]) -> String {
+        match self.role.get() {
+            CallbackRole::ClosureMarshal => {
+                let hint = unsafe { read_pointer_arg(args, MARSHAL_INVOCATION_HINT) };
+                let params = unsafe { read_pointer_arg(args, MARSHAL_PARAM_VALUES) };
+                let has_params = args
+                    .get(MARSHAL_N_PARAM_VALUES)
+                    .filter(|slot| !slot.is_null())
+                    .is_some_and(|slot| unsafe { *slot.cast::<u32>() } > 0);
+                let instance = if !hint.is_null() && has_params && !params.is_null() {
+                    unsafe { gobject_ffi::g_value_peek_pointer(params.cast()) }
+                } else {
+                    std::ptr::null_mut()
+                };
+                unsafe { describe_emission(hint.cast(), instance) }
+                    .unwrap_or_else(|| "A JavaScript closure".to_owned())
+            }
+            CallbackRole::ClosureCallback => {
+                let instance = unsafe { read_pointer_arg(args, 0) };
+                let hint = if instance.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    unsafe { gobject_ffi::g_signal_get_invocation_hint(instance.cast()) }
+                };
+                unsafe { describe_emission(hint, instance) }
+                    .unwrap_or_else(|| "A JavaScript signal handler".to_owned())
+            }
+            CallbackRole::Vfunc => format!("The JavaScript implementation of {}", self.label),
+            CallbackRole::Callback => "A JavaScript callback".to_owned(),
+        }
+    }
+
+    /// Whether this is a virtual function implementation called on an instance whose JavaScript
+    /// wrapper was collected. The implementation could no longer reach the instance's JavaScript
+    /// state, so the implementation it overrides runs instead.
+    unsafe fn overrides_collected_instance(&self, args: &[*const c_void]) -> bool {
+        if !matches!(self.role.get(), CallbackRole::Vfunc)
+            || !matches!(self.arg_codecs.first(), Some(Codec::Object(_)))
+        {
+            return false;
+        }
+        let instance = unsafe { *args[0].cast::<*mut gobject_ffi::GObject>() };
+
+        !instance.is_null() && unsafe { value::wrapper::is_collected(instance) }
+    }
+
+    /// Reports, once per callback, a call from a thread other than the one that owns the JavaScript
+    /// environment that was skipped because the owning thread could not run it.
+    unsafe fn warn_foreign_thread(&self, args: &[*const c_void]) {
+        if self.warned_foreign_thread.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let subject = unsafe { self.describe_foreign_call(args) };
+        let fallback = if self.native_parent.get().is_null() {
+            ""
+        } else {
+            "; the implementation it overrides ran instead"
+        };
+        glib::g_warning!(
+            "Gtkx",
+            "{subject} was called on another thread and was skipped{fallback}. GTKX runs such \
+             a call on the main thread while the calling thread waits, but the main thread had \
+             shut down or stayed inside one native call for {} ms, which may be waiting for the \
+             calling thread. See https://gtkx.dev/v2/guide/workers#callbacks-from-other-threads",
+            OWNER_STALL_LIMIT.as_millis()
+        );
+    }
+
+    /// Releases a one-shot callback that was skipped on another thread, on the thread that owns it.
+    /// The owner may free this data as soon as the release is posted, so the caller must not touch
+    /// it afterwards.
+    fn release_skipped_oneshot(&self) {
+        if !self.is_oneshot {
+            return;
+        }
+        let data_address = std::ptr::from_ref(self) as usize;
+        self.owner
+            .invoke("skipped one-shot callback cleanup", move || {
+                let data = unsafe { &*(data_address as *const Self) };
+                if let Some(state_ptr) = data.take_oneshot_state() {
+                    unsafe { ClosureState::release(state_ptr) };
+                }
+            });
+    }
+}
+
+unsafe fn call_native_parent(
+    cif: &libffi_low::ffi_cif,
     result: &mut u64,
     args: *const *const c_void,
     data: &ClosureData,
 ) {
-    *result = 0;
-    let state_ptr = guard_ffi_boundary("callback entry", || unsafe {
-        data.handle_call(args, (&raw mut *result).cast::<c_void>())
-    })
-    .flatten();
+    let parent = data.native_parent.get();
+    if parent.is_null() {
+        return;
+    }
+    unsafe {
+        libffi_low::call_return_into(
+            std::ptr::from_ref(cif).cast_mut(),
+            libffi_low::CodePtr(parent),
+            args.cast_mut().cast(),
+            std::ptr::from_mut(result).cast(),
+        );
+    }
+}
+
+/// How long the owning thread may stay inside one native call before a call waiting for it on
+/// another thread is skipped. That native call may itself wait for the calling thread, as a
+/// pipeline's state change waits for the streaming thread whose callback is waiting here.
+const OWNER_STALL_LIMIT: Duration = Duration::from_millis(100);
+
+/// How often a waiting thread checks whether the owning thread has stalled.
+const OWNER_STALL_POLL: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandoffStage {
+    Waiting,
+    Running,
+    Finished,
+    Skipped,
+}
+
+/// A callback invocation from another thread, handed to the owning thread. The pointers belong to
+/// the calling thread's frame, which stays alive while the stage is `Waiting` or `Running`.
+#[derive(Clone, Copy)]
+struct ForeignCall {
+    cif: *const libffi_low::ffi_cif,
+    result: *mut u64,
+    args: *const *const c_void,
+    logical_args: *const *const c_void,
+    data: *const ClosureData,
+}
+
+// SAFETY: only the owning thread dereferences the pointers, and only while the calling thread waits
+// for it with the stage `Running`, so the frame they point into is alive and not used concurrently.
+unsafe impl Send for ForeignCall {}
+// SAFETY: as for `Send`; the calling thread never reads the pointers after handing them over.
+unsafe impl Sync for ForeignCall {}
+
+struct Handoff {
+    call: ForeignCall,
+    stage: Mutex<HandoffStage>,
+    changed: Condvar,
+}
+
+impl Handoff {
+    fn lock(&self) -> MutexGuard<'_, HandoffStage> {
+        self.stage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs the call on the owning thread unless the calling thread already gave up on it.
+    fn run(&self) {
+        {
+            let mut stage = self.lock();
+            if *stage != HandoffStage::Waiting {
+                return;
+            }
+            *stage = HandoffStage::Running;
+        }
+        let _finished = HandoffFinish(self);
+        let ForeignCall {
+            cif,
+            result,
+            args,
+            logical_args,
+            data,
+        } = self.call;
+        // SAFETY: the stage is `Running`, so the calling thread is waiting with its frame, and the
+        // callback data it was invoked with, alive until `_finished` moves the stage on.
+        unsafe {
+            let data = &*data;
+            let logical_args = std::slice::from_raw_parts(logical_args, data.native_arg_count);
+            call_on_owner(&*cif, &mut *result, args, logical_args, data);
+        }
+    }
+
+    /// Waits until the owning thread has run the call, or gives up on it while the owner has not
+    /// started it and has stayed inside one native call for [`OWNER_STALL_LIMIT`]. Returns whether
+    /// the call ran.
+    fn wait(&self, owner: &Owner) -> bool {
+        let mut stage = self.lock();
+        loop {
+            stage = match *stage {
+                HandoffStage::Finished => return true,
+                HandoffStage::Skipped => return false,
+                HandoffStage::Running => self
+                    .changed
+                    .wait(stage)
+                    .unwrap_or_else(PoisonError::into_inner),
+                HandoffStage::Waiting if owner.has_stalled(OWNER_STALL_LIMIT) => {
+                    *stage = HandoffStage::Skipped;
+                    return false;
+                }
+                HandoffStage::Waiting => {
+                    self.changed
+                        .wait_timeout(stage, OWNER_STALL_POLL)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+    }
+}
+
+/// Releases the calling thread once the owning thread is done with its call, on unwinding too.
+struct HandoffFinish<'a>(&'a Handoff);
+
+impl Drop for HandoffFinish<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = HandoffStage::Finished;
+        self.0.changed.notify_all();
+    }
+}
+
+/// Runs a callback that was called on the thread that owns the JavaScript environment.
+unsafe fn call_on_owner(
+    cif: &libffi_low::ffi_cif,
+    result: &mut u64,
+    args: *const *const c_void,
+    logical_args: &[*const c_void],
+    data: &ClosureData,
+) {
+    if release_queue::is_retiring()
+        || data.js_fn.borrow().is_none()
+        || unsafe { data.overrides_collected_instance(logical_args) }
+    {
+        unsafe { call_native_parent(cif, result, args, data) };
+        return;
+    }
+    if lends_javascript_memory() {
+        // SAFETY: `logical_args` are the arguments this callback was invoked with, in order.
+        let subject = unsafe { data.describe_foreign_call(logical_args) };
+        CallbackErrorScope::deliver(
+            node_env::env(),
+            napi::Error::new(
+                Status::GenericFailure,
+                format!(
+                    "{subject} was skipped: native code called it while a call read or wrote the \
+                     memory of a typed array directly"
+                ),
+            ),
+        );
+        // SAFETY: `cif`, `result` and `args` are the trampoline's own, as for any skipped call.
+        unsafe { call_native_parent(cif, result, args, data) };
+        data.release_skipped_oneshot();
+        return;
+    }
+    keep_lent_originals();
+    let state_ptr = {
+        let _javascript = release_queue::mark_activity(false);
+        unsafe { data.handle_call(logical_args.as_ptr(), (&raw mut *result).cast::<c_void>()) }
+    };
     if let Some(ptr) = state_ptr {
-        glib::idle_add_local_once(move || {
+        release_queue::defer(move || {
             guard_ffi_boundary("callback one-shot cleanup", || {
                 unsafe { ClosureState::release(ptr) };
             });
         });
+    }
+}
+
+/// Hands a callback called on another thread to the owning thread and waits for it there, as
+/// [`Handoff::wait`] describes. Returns whether it ran.
+unsafe fn call_from_other_thread(
+    cif: &libffi_low::ffi_cif,
+    result: &mut u64,
+    args: *const *const c_void,
+    logical_args: &[*const c_void],
+    data: &ClosureData,
+) -> bool {
+    let handoff = Arc::new(Handoff {
+        call: ForeignCall {
+            cif,
+            result,
+            args,
+            logical_args: logical_args.as_ptr(),
+            data,
+        },
+        stage: Mutex::new(HandoffStage::Waiting),
+        changed: Condvar::new(),
+    });
+    let owner = Arc::clone(&data.owner);
+    let queued = Arc::clone(&handoff);
+    owner.invoke("callback from another thread", move || queued.run()) && handoff.wait(&owner)
+}
+
+unsafe extern "C" fn closure_entry(
+    cif: &libffi_low::ffi_cif,
+    result: &mut u64,
+    args: *const *const c_void,
+    data: &ClosureData,
+) {
+    *result = data.fallback_return;
+    guard_ffi_boundary("callback entry", || {
+        let mut logical_args: SmallVec<[*const c_void; 8]> =
+            SmallVec::from_elem(std::ptr::null(), data.native_arg_count);
+        for (native_index, &logical_index) in data.arg_order.iter().enumerate() {
+            logical_args[logical_index] = unsafe { *args.add(native_index) };
+        }
+        if data.owner.is_current_thread() {
+            unsafe { call_on_owner(cif, result, args, &logical_args, data) };
+        } else if !unsafe { call_from_other_thread(cif, result, args, &logical_args, data) } {
+            unsafe { data.warn_foreign_thread(&logical_args) };
+            unsafe { call_native_parent(cif, result, args, data) };
+            data.release_skipped_oneshot();
+        }
+    });
+}
+
+pub(crate) fn retire_callbacks() {
+    let callbacks: Vec<_> = LIVE_CALLBACKS
+        .with_borrow_mut(std::mem::take)
+        .into_values()
+        .filter_map(|callback| callback.upgrade())
+        .collect();
+    for callback in &callbacks {
+        callback.js_fn.borrow_mut().take();
+    }
+    for callback in callbacks {
+        callback.release_retained();
     }
 }

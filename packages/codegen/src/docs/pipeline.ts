@@ -1,6 +1,7 @@
+import type { FutureOptions } from "@gtkx/config";
 import { sortStringsBy } from "@gtkx/utils";
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
     computeDocsFingerprint,
     type DocsFingerprintInput,
@@ -8,14 +9,20 @@ import {
     type GiInputs,
     isDocsOutputFresh,
 } from "../fingerprint.js";
-import { Library } from "../gir/library.js";
+import { Library, resolveBindingFlags } from "../gir/library.js";
 import { namespaceDirectory } from "../gir/namespace.js";
 import { arrayGuard, hasFields, isString } from "../guards.js";
 import { readJsonFile } from "../json.js";
+import { setAcceptedChildTypes } from "../store/jsx/accepted-child-types.js";
 import { type ElementProps, setElementProps } from "../store/jsx/element-prop-imports.js";
+import { lazyOmittedProps } from "../store/jsx/element-prop-types.js";
+import { isMountableElement } from "../store/jsx/generated-elements.js";
+import { buildGirIndex } from "../store/jsx/gir-index.js";
 import { collectIntrinsicElementClasses, type GlibNamedClass } from "../store/jsx/intrinsic-elements.js";
 import { type OmittedProps, setOmittedProps } from "../store/jsx/omitted-props.js";
 import { type ElementPageContext, renderElementPage } from "./element-page.js";
+import { createPropsCatalog, type PropsCatalog } from "./handwritten-props.js";
+import { freshDeclarationDir } from "./props-program.js";
 import { elementSlug, firstSentence, namespaceOrder } from "./render.js";
 
 type DocsElementLink = {
@@ -30,18 +37,22 @@ type DocsNamespace = {
     elements: DocsElementLink[];
 };
 
+type DocsLinkStyle = "url" | "file";
+
 type DocsOptions = {
     libraries: string[];
     girPath: string[];
     outDir: string;
+    resolveFrom?: string;
+    declarationDir?: string;
     basePath?: string;
+    linkStyle?: DocsLinkStyle;
     props?: ElementProps;
     omittedProps?: OmittedProps;
+    acceptedChildTypes?: Record<string, string[]>;
+    lazyElements?: string[];
+    future?: FutureOptions | undefined;
     isForced?: boolean;
-    isByteArrayTyped?: boolean;
-    isValueUnwrapped?: boolean;
-    isFinishTrimmed?: boolean;
-    isInoutInPlace?: boolean;
 };
 
 type DocsManifest = {
@@ -67,17 +78,21 @@ const MANIFEST_GENERATOR = "gtkx-docs";
 const ROOT_INDEX_FILENAME = "index.md";
 const DEFAULT_BASE_PATH = "/reference";
 
-const namespaceIndexPage = (namespace: DocsNamespace, elements: GlibNamedClass[]): string => {
-    const rows = elements.map((entry, index) => {
-        const link = namespace.elements[index]?.link ?? "";
-        const description = firstSentence(entry.klass.doc).replaceAll("|", String.raw`\|`);
+const namespaceIndexPage = (
+    namespace: DocsNamespace,
+    entries: GlibNamedClass[],
+    linkByGlibName: ReadonlyMap<string, string>,
+): string => {
+    const rows = (elements: GlibNamedClass[]): string[] =>
+        elements.map((entry) => {
+            const link = linkByGlibName.get(entry.glibName) ?? "";
+            const description = firstSentence(entry.klass.doc).replaceAll("|", String.raw`\|`);
 
-        return `| [${entry.glibName}](${link}) | ${description} |`;
-    });
-
-    const description =
-        `Reference pages for the ${String(namespace.elements.length)} JSX elements in ` +
-        `the ${namespace.name} namespace.`;
+            return `| [${entry.glibName}](${link}) | ${description} |`;
+        });
+    const elements = entries.filter(isMountableElement);
+    const bases = entries.filter((entry) => !isMountableElement(entry));
+    const description = `Reference pages for JSX elements and inherited base props in the ${namespace.name} namespace.`;
 
     return [
         "---",
@@ -87,16 +102,66 @@ const namespaceIndexPage = (namespace: DocsNamespace, elements: GlibNamedClass[]
         `# ${namespace.name} elements`,
         "",
         `Elements in this namespace are imported from \`@gtkx/jsx/${namespace.directory}\`; the matching ` +
-        `classes, enums, and functions are imported from \`@gtkx/gi/${namespace.directory}\`.`,
+            `classes, enums, and functions are imported from \`@gtkx/gi/${namespace.directory}\`.`,
         "",
         "| Element | Description |",
         "| --- | --- |",
+        ...rows(elements),
+        ...(bases.length === 0
+            ? []
+            : [
+                  "",
+                  "## Abstract bases",
+                  "",
+                  "These types supply inherited props and metadata, without exporting JSX components.",
+                  "",
+                  "| Base | Description |",
+                  "| --- | --- |",
+                  ...rows(bases),
+              ]),
+        "",
+    ].join("\n");
+};
+
+const fileIndexPage = (namespaces: DocsNamespace[], libraries: string[]): string => {
+    const rows = namespaces.map(
+        (ns) => `| ${ns.name} | \`@gtkx/jsx/${ns.directory}\` | ${String(ns.elements.length)} | ${ns.link} |`,
+    );
+
+    const librariesList = libraries.map((library) => `\`${library}\``).join(", ");
+
+    return [
+        "# Element reference",
+        "",
+        `Every JSX element generated from ${librariesList} by \`gtkx codegen\` has a page here, regenerated ` +
+            "whenever the GIR libraries or the project's element configuration change. These pages describe " +
+            "this project's bindings exactly, so they are the authority on props, signals, and method signatures.",
+        "",
+        "Abstract base pages document the props inherited by concrete elements; these base types cannot " +
+            "be rendered themselves.",
+        "",
+        "Every path here is from the project root, ready to read as-is.",
+        "",
+        "One page per element, at `<namespace>/<element>.md`, where the element file name is its class name in " +
+            "kebab-case without the namespace prefix: `AdwHeaderBar` is `adw/header-bar.md`, `GtkButton` is " +
+            "`gtk/button.md`. Read a page directly by that path rather than searching for it.",
+        "",
+        "Each page lists the element's props (GObject properties plus what GTKX adds, with types and defaults), " +
+            "its signals as `on<Signal>` handler props with exact signatures, static methods on the matching GI class, " +
+            "and the instance methods reachable through `ref`.",
+        "",
+        "| Namespace | Import | Elements | Index |",
+        "| --- | --- | --- | --- |",
         ...rows,
         "",
     ].join("\n");
 };
 
-const rootIndexPage = (namespaces: DocsNamespace[], libraries: string[]): string => {
+const rootIndexPage = (namespaces: DocsNamespace[], libraries: string[], linkStyle: DocsLinkStyle): string => {
+    if (linkStyle === "file") {
+        return fileIndexPage(namespaces, libraries);
+    }
+
     const rows = namespaces.map(
         (ns) => `| [${ns.name}](${ns.link}) | \`@gtkx/jsx/${ns.directory}\` | ${String(ns.elements.length)} |`,
     );
@@ -105,21 +170,24 @@ const rootIndexPage = (namespaces: DocsNamespace[], libraries: string[]): string
 
     return [
         "---",
-        "description: \"Generated reference documentation for every JSX element in this project's GIR libraries.\"",
+        'description: "Generated reference documentation for every JSX element in this project\'s GIR libraries."',
         "---",
         "",
         "# Element Reference",
         "",
         "This reference documents every JSX element generated from the GObject-Introspection data for " +
-        `${librariesList}, together with the namespaces they pull in. It is produced by \`gtkx docs\` ` +
-        "using the same pipeline that generates the `@gtkx/jsx` and `@gtkx/gi` bindings, so every page " +
-        "matches the types your editor sees.",
+            `${librariesList}, together with the namespaces they pull in. It is produced by \`gtkx docs\` ` +
+            "using the same pipeline that generates the `@gtkx/jsx` and `@gtkx/gi` bindings, so every page " +
+            "matches the types your editor sees.",
+        "",
+        "Abstract base pages document inherited props without offering a renderable JSX component.",
         "",
         "Each element page lists:",
         "",
         "- **Props** derived from GObject properties, plus the element props GTKX adds (such as `children` " +
-        "and named slots), with types, defaults, and upstream documentation.",
+            "and named slots), with types, defaults, and upstream documentation.",
         "- **Signals** as `on<Signal>` handler props with their exact handler signatures.",
+        "- **Constructors** and **static methods** available on the matching class from `@gtkx/gi/<namespace>`.",
         "- **Methods** available on the underlying instance through the `ref` prop.",
         "",
         "## Namespaces",
@@ -143,12 +211,17 @@ const groupElementsByNamespace = (elements: GlibNamedClass[]): Map<string, GlibN
     return byNamespace;
 };
 
-const buildElementLinks = (elements: GlibNamedClass[], basePath: string): Map<string, string> => {
+const buildElementLinks = (
+    elements: GlibNamedClass[],
+    basePath: string,
+    linkStyle: DocsLinkStyle,
+): Map<string, string> => {
     const linkByGlibName: Map<string, string> = new Map();
+    const suffix = linkStyle === "file" ? ".md" : "";
 
     for (const entry of elements) {
         const directory = namespaceDirectory(entry.namespace);
-        const link = `${basePath}/${directory}/${elementSlug(entry.klass.name)}`;
+        const link = `${basePath}/${directory}/${elementSlug(entry.klass.name)}${suffix}`;
 
         if (linkByGlibName.values().some((existing) => existing === link)) {
             throw new Error(`Docs page slug collision for ${entry.glibName} at ${link}`);
@@ -172,7 +245,7 @@ const ownedEntry = (entry: string, source: string): string => {
 
     throw new Error(
         `Refusing to generate documentation outside the output directory: ${source} maps to \`${entry}\`, ` +
-        "which is not an entry inside it. The GIR that declares it is malformed.",
+            "which is not an entry inside it. The GIR that declares it is malformed.",
     );
 };
 
@@ -186,17 +259,21 @@ const namespacePages = (input: {
     name: string;
     elements: GlibNamedClass[];
     basePath: string;
+    linkStyle: DocsLinkStyle;
     linkByGlibName: Map<string, string>;
     pageContext: ElementPageContext;
 }): NamespacePages => {
-    const { name, elements, basePath, linkByGlibName, pageContext } = input;
+    const { name, elements, basePath, linkStyle, linkByGlibName, pageContext } = input;
     const directory = ownedEntry(namespaceDirectory({ name }), `the GIR namespace ${name}`);
 
     const docs: DocsNamespace = {
         name,
         directory,
-        link: `${basePath}/${directory}/`,
-        elements: elements.map((entry) => ({ text: entry.glibName, link: linkByGlibName.get(entry.glibName) ?? "" })),
+        link: linkStyle === "file" ? `${basePath}/${directory}/index.md` : `${basePath}/${directory}/`,
+        elements: elements.filter(isMountableElement).map((entry) => ({
+            text: entry.glibName,
+            link: linkByGlibName.get(entry.glibName) ?? "",
+        })),
     };
 
     const pages: Page[] = elements.map((entry) => ({
@@ -204,28 +281,41 @@ const namespacePages = (input: {
         content: renderElementPage(entry, pageContext),
     }));
 
-    pages.push({ path: `${directory}/index.md`, content: namespaceIndexPage(docs, elements) });
+    pages.push({ path: `${directory}/index.md`, content: namespaceIndexPage(docs, elements, linkByGlibName) });
 
     return { docs, pages };
 };
 
-const generatePages = (options: DocsOptions, basePath: string, library: Library): GeneratedDocs => {
+const generatePages = (input: {
+    options: DocsOptions;
+    basePath: string;
+    linkStyle: DocsLinkStyle;
+    library: Library;
+    props: PropsCatalog;
+    lazyElements: string[];
+}): GeneratedDocs => {
+    const { options, basePath, linkStyle, library, props, lazyElements } = input;
     const intrinsicElements = collectIntrinsicElementClasses(library);
     const byNamespace = groupElementsByNamespace(intrinsicElements);
-    const linkByGlibName = buildElementLinks(intrinsicElements, basePath);
-    const pageContext: ElementPageContext = { library, linkFor: (glibName) => linkByGlibName.get(glibName) };
+    const linkByGlibName = buildElementLinks(intrinsicElements, basePath, linkStyle);
+    const pageContext: ElementPageContext = {
+        library,
+        linkFor: (glibName) => linkByGlibName.get(glibName),
+        handwrittenProps: props.byType,
+        lazyOmittedProps: lazyOmittedProps(buildGirIndex(library), lazyElements),
+    };
     const pages: Page[] = [];
     const namespaces: DocsNamespace[] = [];
     const orderedNames = sortStringsBy(byNamespace.keys(), namespaceOrder);
 
     for (const name of orderedNames) {
         const elements = sortStringsBy(byNamespace.get(name) ?? [], (entry) => entry.glibName);
-        const result = namespacePages({ name, elements, basePath, linkByGlibName, pageContext });
+        const result = namespacePages({ name, elements, basePath, linkStyle, linkByGlibName, pageContext });
         pages.push(...result.pages);
         namespaces.push(result.docs);
     }
 
-    pages.push({ path: ROOT_INDEX_FILENAME, content: rootIndexPage(namespaces, options.libraries) });
+    pages.push({ path: ROOT_INDEX_FILENAME, content: rootIndexPage(namespaces, options.libraries, linkStyle) });
 
     return { pages, namespaces };
 };
@@ -255,18 +345,16 @@ const readDocsManifest = (manifestPath: string): DocsManifest | undefined => {
 const outDirRefusal = (outDir: string, reason: string): Error =>
     new Error(
         `Refusing to generate documentation into ${outDir}: ${reason}. Point the output directory at an ` +
-        "empty directory or at one gtkx generated, or remove it yourself first.",
+            "empty directory or at one gtkx generated, or remove it yourself first.",
     );
 
-const giInputs = (options: DocsOptions, girFiles: string[]): GiInputs => ({
+const giInputs = (options: DocsOptions, girFiles: string[], typelibFiles: string[]): GiInputs => ({
     girFiles,
+    typelibFiles,
     libraries: options.libraries,
     girPath: options.girPath,
     storeVersion: undefined,
-    isByteArrayTyped: options.isByteArrayTyped === true,
-    isValueUnwrapped: options.isValueUnwrapped === true,
-    isFinishTrimmed: options.isFinishTrimmed === true,
-    isInoutInPlace: options.isInoutInPlace === true,
+    future: resolveBindingFlags(options.future),
 });
 
 const assertOwnedOutDir = (options: DocsOptions, manifest: DocsManifest | undefined): void => {
@@ -287,11 +375,11 @@ const assertOwnedOutDir = (options: DocsOptions, manifest: DocsManifest | undefi
     throw outDirRefusal(
         options.outDir,
         `it is not empty and holds no ${MANIFEST_FILENAME} written by \`gtkx docs\`, ` +
-        "so its contents are not gtkx's to replace",
+            "so its contents are not gtkx's to replace",
     );
 };
 
-const clearOutDir = (options: DocsOptions, manifest: DocsManifest | undefined): void => {
+const clearOutDir = (outDir: string, manifest: DocsManifest | undefined): void => {
     if (manifest === undefined) {
         return;
     }
@@ -304,7 +392,7 @@ const clearOutDir = (options: DocsOptions, manifest: DocsManifest | undefined): 
     ];
 
     for (const entry of entries) {
-        rmSync(join(options.outDir, entry), { recursive: true, force: true });
+        rmSync(join(outDir, entry), { recursive: true, force: true });
     }
 };
 
@@ -317,7 +405,7 @@ const cachedDocsResult = (
         return undefined;
     }
 
-    if (!isDocsOutputFresh(options.outDir, giInputs(options, []), input)) {
+    if (!isDocsOutputFresh(options.outDir, giInputs(options, [], []), input)) {
         return undefined;
     }
 
@@ -333,15 +421,21 @@ const writePages = (outDir: string, pages: Page[]): void => {
 };
 
 const docsFingerprintInput = (options: DocsOptions): DocsFingerprintInput => ({
-    basePath: options.basePath ?? DEFAULT_BASE_PATH,
+    resolveFrom: resolve(options.resolveFrom ?? process.cwd()),
+    basePath: (options.basePath ?? DEFAULT_BASE_PATH).replace(/(?<!\/)\/+$/, ""),
+    linkStyle: options.linkStyle ?? "url",
     props: options.props ?? {},
     omittedProps: options.omittedProps ?? {},
+    acceptedChildTypes: options.acceptedChildTypes ?? {},
+    lazyElements: options.lazyElements ?? [],
 });
 
 const writeDocs = (options: DocsOptions): DocsResult => {
+    const linkStyle = options.linkStyle ?? "url";
     const input = docsFingerprintInput(options);
     setElementProps(input.props);
     setOmittedProps(input.omittedProps);
+    setAcceptedChildTypes(input.acceptedChildTypes);
     const manifestPath = join(options.outDir, MANIFEST_FILENAME);
     const previous = readDocsManifest(manifestPath);
     const cached = cachedDocsResult(options, previous, input);
@@ -351,24 +445,51 @@ const writeDocs = (options: DocsOptions): DocsResult => {
     }
 
     assertOwnedOutDir(options, previous);
-
-    const library = Library.load(options.libraries, options.girPath, {
-        isByteArrayTyped: options.isByteArrayTyped === true,
-        isValueUnwrapped: options.isValueUnwrapped === true,
-        isFinishTrimmed: options.isFinishTrimmed === true,
-        isInoutInPlace: options.isInoutInPlace === true,
+    const library = Library.load(options.libraries, options.girPath, options.future);
+    const props = createPropsCatalog({
+        library,
+        props: input.props,
+        resolveFrom: input.resolveFrom,
+        declarationDir:
+            options.declarationDir ??
+            freshDeclarationDir(input.resolveFrom, giInputs(options, library.girFiles, library.typelibFiles)),
     });
-
-    const { pages, namespaces } = generatePages(options, input.basePath, library);
-    clearOutDir(options, previous);
+    const { pages, namespaces } = generatePages({
+        options,
+        basePath: input.basePath,
+        linkStyle,
+        library,
+        props,
+        lazyElements: input.lazyElements,
+    });
+    clearOutDir(options.outDir, previous);
     mkdirSync(options.outDir, { recursive: true });
     const manifest: DocsManifest = { generator: MANIFEST_GENERATOR, namespaces };
     writeFileSync(manifestPath, JSON.stringify(manifest));
     writePages(options.outDir, pages);
-    const fingerprint = computeDocsFingerprint(giInputs(options, library.girFiles), input);
+    const fingerprint = computeDocsFingerprint(
+        giInputs(options, library.girFiles, library.typelibFiles),
+        input,
+        props.dependencies,
+    );
     writeFileSync(join(options.outDir, FINGERPRINT_FILENAME), JSON.stringify(fingerprint));
 
     return { isRegenerated: true, namespaces };
 };
 
-export { writeDocs };
+/** Removes the pages `writeDocs` generated into `outDir`, and the directory once nothing else is left in it. */
+const removeDocs = (outDir: string): void => {
+    const manifest = readDocsManifest(join(outDir, MANIFEST_FILENAME));
+
+    if (manifest === undefined) {
+        return;
+    }
+
+    clearOutDir(outDir, manifest);
+
+    if (readdirSync(outDir).length === 0) {
+        rmSync(outDir, { recursive: true, force: true });
+    }
+};
+
+export { removeDocs, writeDocs };

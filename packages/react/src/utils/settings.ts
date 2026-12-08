@@ -1,72 +1,221 @@
-import type * as Gio from "@gtkx/gi/gio";
-import { fromVariant, toVariant, type VariantValue } from "@gtkx/runtime";
+import * as Gio from "@gtkx/gi/gio";
+import { Variant, type VariantInput, VariantType, type VariantValue } from "@gtkx/gi/glib";
+import { createLogger, type Logger } from "@gtkx/utils";
+import { future } from "virtual:gtkx-config";
 
 /** Maps each key of a GSettings schema to its kind: a GVariant type string, or `enum` or `flags`. */
 type SettingsSchemaKeys = Record<string, string>;
 /** Value type a key kind stands for: `number` for `enum` and `flags`, otherwise the unpacked GVariant. */
 type SettingKindValue<S extends string> = S extends "enum" | "flags" ? number : VariantValue<S>;
-/** Value type of key `P`, looked up by its kind in schema `K`, that reads and writes of that key take. */
-type SettingValue<K extends SettingsSchemaKeys, P extends keyof K> = SettingKindValue<K[P] & string>;
+/** Value type a write of a key kind takes: `number` for `enum` and `flags`, otherwise what a GVariant packs from. */
+type SettingKindInput<S extends string> = S extends "enum" | "flags" ? number : VariantInput<S>;
+/** `T`, narrowed to the nicks or choices that `V` declares for key `P` of schema `K`. */
+type DeclaredValue<
+    K extends SettingsSchemaKeys,
+    P extends keyof K,
+    V extends SettingsSchemaValues,
+    T,
+> = P extends keyof V
+    ? K[P] extends "enum"
+        ? V[P][keyof V[P]]
+        : V[P] extends readonly (infer C extends string)[]
+          ? WithChoices<T, C>
+          : T
+    : T;
+/** Value type of key `P`, looked up by its kind in schema `K`, that reads of that key return. */
+type SettingValue<
+    K extends SettingsSchemaKeys,
+    P extends keyof K,
+    V extends SettingsSchemaValues = Record<never, never>,
+> = DeclaredValue<K, P, V, SettingKindValue<K[P] & string>>;
+/** Value type that writes of key `P`, looked up by its kind in schema `K`, take. */
+type SettingInput<
+    K extends SettingsSchemaKeys,
+    P extends keyof K,
+    V extends SettingsSchemaValues = Record<never, never>,
+> = DeclaredValue<K, P, V, SettingKindInput<K[P] & string>>;
 
-/** A GSettings schema, as described by the modules GTKX generates from a project's `.gschema.xml` files. */
-type SettingsSchema<K extends SettingsSchemaKeys = SettingsSchemaKeys> = {
+type SettingsSchemaValues = Record<string, Readonly<Record<string, number>> | readonly string[]>;
+
+type WithChoices<T, C extends string> = T extends string ? C : T extends (infer Item)[] ? WithChoices<Item, C>[] : T;
+
+/**
+ * A GSettings schema object that `useSetting` and `useBindSetting` read keys through.
+ * The modules GTKX generates for a project's `.gschema.xml` imports and for `gsettings:<id>` imports of the installed
+ * schemas `settingsSchemas` lists match it, and an `as const` object written by hand can describe another schema
+ * installed on the system.
+ */
+type SettingsSchema<
+    K extends SettingsSchemaKeys = SettingsSchemaKeys,
+    V extends SettingsSchemaValues = SettingsSchemaValues,
+> = {
     /** Schema id it is looked up by, such as `org.gtkx.Example`. */
     id: string;
     /** Path a relocatable schema is instantiated at, or `null` to use the schema's own path. */
     path: string | null;
     /** Kind of every key the schema declares, which types reads and writes of that key. */
     keys: K;
+    /**
+     * For an `enum` or `flags` key, which reads as a number, the number of each nick; for a key with `<choices>`, the
+     * allowed strings as a readonly tuple. For a `color-scheme` key with choices,
+     * `(typeof schema.values)["color-scheme"][number]` names their type and `schema.values["color-scheme"]` lists
+     * them at runtime.
+     */
+    values?: V;
+    /**
+     * Schema source the id is looked up in, or the default source when omitted; see {@link lookupSettingsSchema}. In a
+     * production build, a project schema import carries the source of the compiled schemas beside the bundle, whose
+     * parent is the default source, unless a package installed them system-wide.
+     */
+    source?: Gio.SettingsSchemaSource | undefined;
+};
+
+/** Key kinds whose values read as `V`, for the value types `tsc` can tell apart; any kind for other types. */
+type SettingKind<V> = [V] extends [boolean]
+    ? "b"
+    : [V] extends [bigint]
+      ? "x" | "t"
+      : [V] extends [number]
+        ? "y" | "n" | "q" | "i" | "u" | "h" | "d" | "enum" | "flags"
+        : [V] extends [string]
+          ? "s" | "o" | "g"
+          : [V] extends [readonly string[]]
+            ? "as" | "ao" | "ag"
+            : string;
+
+/**
+ * A schema whose every key `P` of `T` holds a value of type `T[P]`, for a component that is given the key, such as
+ * `SettingsSchemaOf<Record<P, boolean>>` for a row that renders any boolean key `P`. `useSetting` inside the component
+ * reads and writes `T[P]`. A schema import and a hand-written object both match. `tsc` rejects a key the schema
+ * declares with another kind, for a boolean, number, bigint, string or string array value.
+ *
+ * @example
+ * ```tsx
+ * type SwitchSettingProps<P extends string> = {
+ *     schema: SettingsSchemaOf<Record<P, boolean>>;
+ *     settingKey: P;
+ *     title: string;
+ * };
+ *
+ * const SwitchSetting = <P extends string>({ schema, settingKey, title }: SwitchSettingProps<P>) => {
+ *     const [active, setActive] = useSetting(schema, settingKey);
+ *
+ *     return <AdwSwitchRow title={title} active={active} onNotifyActive={setActive} />;
+ * };
+ * ```
+ */
+type SettingsSchemaOf<T extends object> = SettingsSchema<
+    NoInfer<{ [P in keyof T & string]: SettingKind<T[P & keyof T]> }>
+> & {
+    /** Value type of each key; declared for types only. */
+    readonly __values__?: T;
 };
 
 type SettingAccessor<T = unknown> = {
     get: (settings: Gio.Settings, key: string) => T;
-    set: (settings: Gio.Settings, key: string, value: T) => void;
+    set: (settings: Gio.Settings, key: string, value: T) => boolean;
 };
 
-type ResolvedSettingAccessor<K extends SettingsSchemaKeys, P extends keyof K> = {
-    get: () => SettingValue<K, P>;
-    set: (value: SettingValue<K, P>) => void;
+type ResolvedSettingAccessor = {
+    get: () => unknown;
+    set: (value: unknown) => void;
 };
+
+const log: Logger = createLogger("react");
 
 const ACCESSORS: Record<string, SettingAccessor<number> | undefined> = {
     enum: {
         get: (settings: Gio.Settings, key: string) => settings.getEnum(key),
-        set: (settings: Gio.Settings, key: string, value: number) => {
-            settings.setEnum(key, value);
-        },
+        set: (settings: Gio.Settings, key: string, value: number) => settings.setEnum(key, value),
     },
     flags: {
         get: (settings: Gio.Settings, key: string) => settings.getFlags(key),
-        set: (settings: Gio.Settings, key: string, value: number) => {
-            settings.setFlags(key, value);
-        },
+        set: (settings: Gio.Settings, key: string, value: number) => settings.setFlags(key, value),
     },
 };
 
-const defaultAccessor = (kind: string): SettingAccessor => ({
-    get: (settings: Gio.Settings, key: string) => fromVariant(kind, settings.getValue(key)),
-    set: (settings: Gio.Settings, key: string, value: unknown) => {
-        settings.setValue(key, toVariant(kind, value));
-    },
-});
+const defaultAccessor = (kind: string): SettingAccessor => {
+    if (!VariantType.stringIsValid(kind)) {
+        throw new TypeError(`Invalid GVariant type string "${kind}"`);
+    }
 
-const resolveSettingAccessor = <K extends SettingsSchemaKeys, P extends keyof K>(
-    settings: Gio.Settings,
-    schema: SettingsSchema<K>,
-    key: P & string,
-): ResolvedSettingAccessor<K, P> => {
+    return {
+        get: (settings: Gio.Settings, key: string) => settings.getValue(key).deepUnpack(),
+        set: (settings: Gio.Settings, key: string, value: unknown) => settings.setValue(key, new Variant(kind, value)),
+    };
+};
+
+const getSettingKind = (schema: Pick<SettingsSchema, "id" | "keys">, key: string): string => {
     const kind = schema.keys[key];
 
     if (kind === undefined) {
         throw new Error(`Key "${key}" is not defined in schema "${schema.id}"`);
     }
 
-    const accessor = (ACCESSORS[kind] ?? defaultAccessor(kind)) as SettingAccessor<SettingValue<K, P>>;
+    return kind;
+};
+
+/**
+ * Looks `schema` up in its `source`, or in the default schema source when it has none, as `SettingsProvider` does.
+ * Code that creates `Gio.Settings` itself passes the result as `settingsSchema`, which finds the schemas a production
+ * build bundles whether or not `future.v3UntouchedEnvironment` is on.
+ *
+ * @example
+ * ```ts
+ * const settings = new Gio.Settings({ settingsSchema: lookupSettingsSchema(schema) });
+ * ```
+ * @throws When no schema source declares the schema's id.
+ */
+const lookupSettingsSchema = (schema: Pick<SettingsSchema, "id" | "source">): Gio.SettingsSchema => {
+    const found = (schema.source ?? Gio.SettingsSchemaSource.getDefault())?.lookup(schema.id, true) ?? null;
+
+    if (found === null) {
+        throw new Error(`GSettings schema ${schema.id} not found`);
+    }
+
+    return found;
+};
+
+const reportRefusedWrite = (schemaId: string, key: string): void => {
+    const message =
+        `GSettings refused the value written to key "${key}" of schema "${schemaId}": it is outside the ` +
+        "key's range, of another type than the installed key, or the key is not writable";
+
+    if (future.v3SettingWriteErrors) {
+        throw new Error(message);
+    }
+
+    if (process.env.NODE_ENV !== "production") {
+        log.warn(`${message}. GTKX 3 will throw here; set future.v3SettingWriteErrors to throw now.`);
+    }
+};
+
+const resolveSettingAccessor = (
+    settings: Gio.Settings,
+    schemaId: string,
+    key: string,
+    kind: string,
+): ResolvedSettingAccessor => {
+    const accessor = (ACCESSORS[kind] ?? defaultAccessor(kind)) as SettingAccessor;
 
     return {
         get: accessor.get.bind(null, settings, key),
-        set: accessor.set.bind(null, settings, key),
+        set: (value) => {
+            if (!accessor.set(settings, key, value)) {
+                reportRefusedWrite(schemaId, key);
+            }
+        },
     };
 };
 
-export { resolveSettingAccessor, type SettingsSchemaKeys, type SettingValue, type SettingsSchema };
+export {
+    getSettingKind,
+    lookupSettingsSchema,
+    resolveSettingAccessor,
+    type SettingsSchemaKeys,
+    type SettingsSchemaOf,
+    type SettingsSchemaValues,
+    type SettingInput,
+    type SettingValue,
+    type SettingsSchema,
+};

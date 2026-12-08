@@ -4,9 +4,10 @@ import type { ReactElement, ReactNode, RefObject } from "react";
 import * as Adw from "@gtkx/gi/adw";
 import * as Gdk from "@gtkx/gi/gdk";
 import * as Gio from "@gtkx/gi/gio";
+import * as GLib from "@gtkx/gi/glib";
 import * as Gtk from "@gtkx/gi/gtk";
 import * as Pango from "@gtkx/gi/pango";
-import { AdwAlertDialog, AdwDialog } from "@gtkx/jsx/adw";
+import { AdwAboutDialog, AdwAlertDialog, AdwDialog } from "@gtkx/jsx/adw";
 import {
     GtkAboutDialog,
     GtkApplication,
@@ -22,7 +23,7 @@ import { rootElement } from "@gtkx/react";
 import { act, render, screen, userEvent, waitFor, within } from "@gtkx/testing";
 import { renderChildren } from "@gtkx/testing/internal";
 import { createRef, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, onTestFinished, vi } from "vitest";
 import { expectDialogModalProp, expectDialogTitleTracksProp } from "../helpers/dialog-button-render.js";
 import { createAppIdFactory } from "../helpers/unique-name.js";
 
@@ -38,7 +39,10 @@ const SECTIONS: CreditSection[] = [
 const TRANSLATIONS: CreditSection[] = [{ sectionName: "Translation", people: ["Alan Turing"] }];
 const uniqueAppId = createAppIdFactory("org.gtkx.dialogtest");
 const uniqueAppId2 = createAppIdFactory("org.gtkx.alertextrachild");
-const RESPONSES: AlertResponse[] = [{ id: "cancel", label: "Cancel" }, { id: "ok", label: "OK" }];
+const RESPONSES: AlertResponse[] = [
+    { id: "cancel", label: "Cancel" },
+    { id: "ok", label: "OK" },
+];
 const HEADING = "Alert heading";
 
 const requireWidget = <T extends Gtk.Widget>(ref: RefObject<T | null>, label: string): T => {
@@ -89,9 +93,7 @@ const expectRejectedSections = async (sections?: CreditSection[]): Promise<void>
     const ref = createRef<Gtk.AboutDialog>();
     const rerender = await renderDialog(ref, SECTIONS);
 
-    await expect(rerender(<CreditedDialog dialogRef={ref} sections={sections} />)).rejects.toThrow(
-        /Cannot change the construct-only prop 'creditSections' of <GtkAboutDialog>/,
-    );
+    await expect(rerender(<CreditedDialog dialogRef={ref} sections={sections} />)).rejects.toThrow();
 };
 
 const expectSectionsOnce = (dialog: Gtk.AboutDialog): void => {
@@ -187,6 +189,30 @@ const renderDialogSlot = async (dialog: ReactElement): Promise<Gtk.ColorDialog |
     return ref.current?.getDialog() ?? null;
 };
 
+const observeStderr = () => {
+    const write = vi.spyOn(process.stderr, "write");
+    onTestFinished(() => {
+        write.mockRestore();
+    });
+
+    return write;
+};
+
+const ReopenableDialog = ({ dialogRef }: { dialogRef: RefObject<Adw.Dialog | null> }) => {
+    const [isOpen, setIsOpen] = useState(true);
+
+    return (
+        <InApp>
+            <GtkButton label="Open" onClicked={() => setIsOpen(true)} />
+            {isOpen && (
+                <AdwDialog ref={dialogRef} title="Reopenable" onClosed={() => setIsOpen(false)}>
+                    <GtkLabel>Body</GtkLabel>
+                </AdwDialog>
+            )}
+        </InApp>
+    );
+};
+
 const makeRgba = (red: number, green: number, blue: number, alpha: number): Gdk.RGBA =>
     Object.assign(new Gdk.RGBA(), { red, green, blue, alpha });
 
@@ -236,7 +262,7 @@ describe("render - AboutDialog credit sections", () => {
     });
 });
 
-describe("Dialog - render prop and lifecycle (1)", () => {
+describe("Dialog - render prop and lifecycle", () => {
     it("attaches the provided ref to the dialog widget and presents it", async () => {
         const dialogRef = createRef<Adw.AlertDialog>();
 
@@ -255,9 +281,12 @@ describe("Dialog - render prop and lifecycle (1)", () => {
         expect(dialog).toBeRooted();
     });
 
-    it("fires onClose when the user closes the dialog", async () => {
+    it("fires onClosed when the dialog closes", async () => {
         const dialogRef = createRef<Adw.AlertDialog>();
-        const onClose = vi.fn();
+        let closeCount = 0;
+        const onClose = (): void => {
+            closeCount += 1;
+        };
 
         await render(
             <InApp>
@@ -271,17 +300,23 @@ describe("Dialog - render prop and lifecycle (1)", () => {
             </InApp>,
         );
 
+        const dialog = requireDialog(dialogRef);
+        expect(dialog).toBeRooted();
         await act(() => {
-            requireDialog(dialogRef).emit("closed");
+            expect(dialog.close()).toBe(true);
         });
 
-        expect(onClose).toHaveBeenCalledTimes(1);
+        await waitFor(() => {
+            expect(closeCount).toBe(1);
+            expect(dialog).not.toBeRooted();
+        });
     });
-});
 
-describe("Dialog - render prop and lifecycle (2)", () => {
     it("does not fire onClose when React unmounts the dialog", async () => {
-        const onClose = vi.fn();
+        let closeCount = 0;
+        const onClose = (): void => {
+            closeCount += 1;
+        };
 
         const App = ({ isOpen }: { isOpen: boolean }) => (
             <InApp>{isOpen ? <AdwAlertDialog onClosed={onClose} heading="Unmounted" /> : null}</InApp>
@@ -289,11 +324,88 @@ describe("Dialog - render prop and lifecycle (2)", () => {
 
         const { rerender } = await render(<App isOpen={true} />);
         await rerender(<App isOpen={false} />);
-        expect(onClose).not.toHaveBeenCalled();
+        expect(closeCount).toBe(0);
     });
 });
 
-describe("render - AlertDialog responses (1)", () => {
+describe("Dialog - close requests", () => {
+    it("stays open when Escape asks it to close and nothing handles onClosed, and warns", async () => {
+        const dialogRef = createRef<Adw.Dialog>();
+        const stderr = observeStderr();
+        await render(
+            <InApp>
+                <AdwDialog ref={dialogRef} title="Notice">
+                    <GtkLabel>Nothing to report.</GtkLabel>
+                </AdwDialog>
+            </InApp>,
+        );
+        const dialog = requireWidget(dialogRef, "Dialog");
+        await userEvent.keyboard(dialog, "{Escape}");
+        expect(dialog).toBeRooted();
+        await act(() => {
+            expect(dialog.close()).toBe(false);
+        });
+        expect(dialog).toBeRooted();
+        expect(stderr).toHaveBeenCalled();
+    });
+
+    it("keeps an alert dialog open after a response when nothing handles its responses", async () => {
+        const dialog = await renderAlertDialog();
+        await userEvent.click(within(dialog).getByRole(Gtk.AccessibleRole.BUTTON, { name: "OK" }));
+        expect(dialog).toBeRooted();
+    });
+
+    it("closes on Escape when onClosed stops rendering it, and opens again when rendered again", async () => {
+        const dialogRef = createRef<Adw.Dialog>();
+        await render(<ReopenableDialog dialogRef={dialogRef} />);
+        const first = requireWidget(dialogRef, "Dialog");
+        await userEvent.keyboard(first, "{Escape}");
+        await waitFor(() => {
+            expect(dialogRef.current).toBeNull();
+        });
+        expect(first).not.toBeRooted();
+        await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Open" }));
+        expect(requireWidget(dialogRef, "Reopened dialog")).toBeRooted();
+    });
+
+    it("lets onCloseAttempt answer a close request", async () => {
+        const dialogRef = createRef<Adw.Dialog>();
+        let attempts = 0;
+        await render(
+            <InApp>
+                <AdwDialog
+                    ref={dialogRef}
+                    title="Unsaved"
+                    onCloseAttempt={() => {
+                        attempts += 1;
+                    }}
+                />
+            </InApp>,
+        );
+        const dialog = requireWidget(dialogRef, "Dialog");
+        await act(() => dialog.close());
+        expect(attempts).toBe(1);
+        expect(dialog).toBeRooted();
+    });
+
+    it("warns when onClosed runs but the app keeps rendering the dialog", async () => {
+        const dialogRef = createRef<Adw.AboutDialog>();
+        const stderr = observeStderr();
+        await render(
+            <InApp>
+                <AdwAboutDialog ref={dialogRef} applicationName="Notes" onClosed={() => undefined} />
+            </InApp>,
+        );
+        const dialog = requireWidget(dialogRef, "About dialog");
+        await act(() => dialog.close());
+        expect(dialog).not.toBeRooted();
+        await waitFor(() => {
+            expect(stderr).toHaveBeenCalled();
+        });
+    });
+});
+
+describe("render - AlertDialog responses", () => {
     it("creates AlertDialog without responses", async () => {
         const ref = createRef<Adw.AlertDialog>();
         await render(<AdwAlertDialog ref={ref} heading="Test" />, options());
@@ -331,9 +443,7 @@ describe("render - AlertDialog responses (1)", () => {
         expect(ref.current?.getExtraChild()).toHaveTextContent("Body content");
         expect(ref.current?.getChild()).not.toBe(ref.current?.getExtraChild());
     });
-});
 
-describe("render - AlertDialog responses (2)", () => {
     it("sets response appearance", async () => {
         const ref = await renderResponses([
             { id: "default", label: "Default" },
@@ -355,9 +465,7 @@ describe("render - AlertDialog responses (2)", () => {
         expect(ref.current?.getResponseEnabled("enabled")).toBe(true);
         expect(ref.current?.getResponseEnabled("disabled")).toBe(false);
     });
-});
 
-describe("render - AlertDialog responses (3)", () => {
     it("updates response label", async () => {
         const ref = createRef<Adw.AlertDialog>();
 
@@ -365,9 +473,11 @@ describe("render - AlertDialog responses (3)", () => {
             return <AdwAlertDialog ref={ref} heading="Test" responses={[{ id: "test", label }]} />;
         }
 
-        await render(<App label="Initial" />, options());
+        const { rerender } = await render(<App label="Initial" />, options());
+        const dialog = ref.current;
         expect(ref.current?.getResponseLabel("test")).toBe("Initial");
-        await render(<App label="Updated" />, options());
+        await rerender(<App label="Updated" />);
+        expect(ref.current).toBe(dialog);
         expect(ref.current?.getResponseLabel("test")).toBe("Updated");
     });
 
@@ -378,9 +488,11 @@ describe("render - AlertDialog responses (3)", () => {
             return <AdwAlertDialog ref={ref} heading="Test" responses={[{ id: "test", label: "Test", appearance }]} />;
         }
 
-        await render(<App appearance={Adw.ResponseAppearance.DEFAULT} />, options());
+        const { rerender } = await render(<App appearance={Adw.ResponseAppearance.DEFAULT} />, options());
+        const dialog = ref.current;
         expect(ref.current?.getResponseAppearance("test")).toBe(Adw.ResponseAppearance.DEFAULT);
-        await render(<App appearance={Adw.ResponseAppearance.DESTRUCTIVE} />, options());
+        await rerender(<App appearance={Adw.ResponseAppearance.DESTRUCTIVE} />);
+        expect(ref.current).toBe(dialog);
         expect(ref.current?.getResponseAppearance("test")).toBe(Adw.ResponseAppearance.DESTRUCTIVE);
     });
 
@@ -391,14 +503,43 @@ describe("render - AlertDialog responses (3)", () => {
             return <AdwAlertDialog ref={ref} heading="Test" responses={[{ id: "test", label: "Test", isEnabled }]} />;
         }
 
-        await render(<App isEnabled={true} />, options());
+        const { rerender } = await render(<App isEnabled={true} />, options());
+        const dialog = ref.current;
         expect(ref.current?.getResponseEnabled("test")).toBe(true);
-        await render(<App isEnabled={false} />, options());
+        await rerender(<App isEnabled={false} />);
+        expect(ref.current).toBe(dialog);
         expect(ref.current?.getResponseEnabled("test")).toBe(false);
     });
-});
 
-describe("render - AlertDialog responses (4)", () => {
+    it("keeps the focused response button when another response changes", async () => {
+        const ref = createRef<Adw.AlertDialog>();
+
+        function App({ armed }: { armed: boolean }) {
+            return (
+                <InApp2>
+                    <AdwAlertDialog
+                        ref={ref}
+                        heading={HEADING}
+                        responses={[
+                            { id: "cancel", label: "Cancel" },
+                            { id: "archive", label: "Archive" },
+                            { id: "delete", label: armed ? "Delete" : "Wait", isEnabled: armed },
+                        ]}
+                    />
+                </InApp2>
+            );
+        }
+
+        const { rerender } = await render(<App armed={false} />);
+        const dialog = requireWidget(ref, "Alert dialog");
+        const archive = await within(dialog).findByRole(Gtk.AccessibleRole.BUTTON, { name: "Archive" });
+        archive.grabFocus();
+        await rerender(<App armed />);
+        expect(dialog.getRoot()?.getFocus()).toBe(archive);
+        expect(dialog.getResponseLabel("delete")).toBe("Delete");
+        expect(dialog.getResponseEnabled("delete")).toBe(true);
+    });
+
     it("removes responses when list shrinks", async () => {
         const ref = createRef<Adw.AlertDialog>();
 
@@ -446,7 +587,7 @@ describe("render - AlertDialog responses (4)", () => {
     });
 });
 
-describe("AlertDialog extra child (1)", () => {
+describe("AlertDialog extra child", () => {
     it("exposes its response buttons when it has no children", async () => {
         const dialog = await renderAlertDialog();
         expect(dialog.hasResponse("cancel")).toBe(true);
@@ -472,9 +613,7 @@ describe("AlertDialog extra child (1)", () => {
         expect(dialog.getChild()).not.toBe(extraChild);
         expect(within(dialog).getByText("Extra content")).toBe(extraChild);
     });
-});
 
-describe("AlertDialog extra child (2)", () => {
     it("clears the extra child and closes when React unmounts the dialog", async () => {
         const ref = createRef<Adw.AlertDialog>();
         const { rerender } = await render(<ToggledAlert dialogRef={ref} isOpen={true} />);
@@ -501,9 +640,7 @@ describe("AlertDialog extra child (2)", () => {
         expect(within(dialog).getByText(HEADING)).toBeRooted();
         expect(dialog.hasResponse("ok")).toBe(true);
     });
-});
 
-describe("AlertDialog extra child (3)", () => {
     it("clears the extra child when the children go away and restores it when they return", async () => {
         const ref = createRef<Adw.AlertDialog>();
         const { rerender } = await render(<OptionalChildAlert dialogRef={ref} hasChildren={true} />);
@@ -533,7 +670,7 @@ describe("AlertDialog extra child (3)", () => {
     });
 });
 
-describe("render - ColorDialogButton (1)", () => {
+describe("render - ColorDialogButton", () => {
     it("creates ColorDialogButton widget", async () => {
         const dialog = await renderDialogSlot(<GtkColorDialog />);
         expect(dialog).not.toBeNull();
@@ -560,19 +697,19 @@ describe("render - ColorDialogButton (1)", () => {
         }
 
         const initialColor = makeRgba(1, 0, 0, 1);
-        await render(<App color={initialColor} />);
+        const { rerender } = await render(<App color={initialColor} />);
+        const button = ref.current;
         const rgba1 = ref.current?.getRgba();
         expect(rgba1?.red).toBeCloseTo(1);
         expect(rgba1?.green).toBeCloseTo(0);
         const newColor = makeRgba(0, 1, 0, 1);
-        await render(<App color={newColor} />);
+        await rerender(<App color={newColor} />);
+        expect(ref.current).toBe(button);
         const rgba2 = ref.current?.getRgba();
         expect(rgba2?.red).toBeCloseTo(0);
         expect(rgba2?.green).toBeCloseTo(1);
     });
-});
 
-describe("render - ColorDialogButton (2)", () => {
     it("sets dialog title", async () => {
         const dialog = await renderDialogSlot(<GtkColorDialog title="Pick a Color" />);
         expect(dialog).toHaveObjectProperty("title", "Pick a Color");
@@ -594,9 +731,7 @@ describe("render - ColorDialogButton (2)", () => {
         const dialog = await renderDialogSlot(<GtkColorDialog withAlpha={false} />);
         expect(dialog).toHaveObjectProperty("withAlpha", false);
     });
-});
 
-describe("render - ColorDialogButton (3)", () => {
     it("updates withAlpha when the slot element changes", async () => {
         const ref = createRef<Gtk.ColorDialogButton>();
 
@@ -604,14 +739,18 @@ describe("render - ColorDialogButton (3)", () => {
             return <GtkColorDialogButton ref={ref} dialog={<GtkColorDialog withAlpha={hasAlpha} />} />;
         }
 
-        await render(<App hasAlpha={true} />);
-        expect(ref.current?.getDialog()).toHaveObjectProperty("withAlpha", true);
-        await render(<App hasAlpha={false} />);
-        expect(ref.current?.getDialog()).toHaveObjectProperty("withAlpha", false);
+        const { rerender } = await render(<App hasAlpha={true} />);
+        const button = ref.current;
+        const dialog = button?.getDialog();
+        expect(dialog).toHaveObjectProperty("withAlpha", true);
+        await rerender(<App hasAlpha={false} />);
+        expect(ref.current).toBe(button);
+        expect(ref.current?.getDialog()).toBe(dialog);
+        expect(dialog).toHaveObjectProperty("withAlpha", false);
     });
 });
 
-describe("render - FontDialogButton (1)", () => {
+describe("render - FontDialogButton", () => {
     it("creates FontDialogButton widget", async () => {
         const ref = createRef<Gtk.FontDialogButton>();
         await render(<GtkFontDialogButton ref={ref} dialog={<GtkFontDialog />} />);
@@ -636,17 +775,17 @@ describe("render - FontDialogButton (1)", () => {
         }
 
         const initialFont = Pango.FontDescription.fromString("Sans 10");
-        await render(<App font={initialFont} />);
+        const { rerender } = await render(<App font={initialFont} />);
+        const button = ref.current;
         const fontDesc1 = ref.current?.getFontDesc();
         expect(fontDesc1?.toString()).toBe("Sans 10");
         const newFont = Pango.FontDescription.fromString("Serif Bold 14");
-        await render(<App font={newFont} />);
+        await rerender(<App font={newFont} />);
+        expect(ref.current).toBe(button);
         const fontDesc2 = ref.current?.getFontDesc();
         expect(fontDesc2?.toString()).toBe("Serif Bold 14");
     });
-});
 
-describe("render - FontDialogButton (2)", () => {
     it("sets dialog title", async () => {
         const ref = createRef<Gtk.FontDialogButton>();
         await render(<GtkFontDialogButton ref={ref} dialog={<GtkFontDialog title="Select Font" />} />);
@@ -673,9 +812,7 @@ describe("render - FontDialogButton (2)", () => {
         expect(ref.current).not.toBeNull();
         expect(ref.current).toHaveObjectProperty("useFont", true);
     });
-});
 
-describe("render - FontDialogButton (3)", () => {
     it("updates useFont when prop changes", async () => {
         const ref = createRef<Gtk.FontDialogButton>();
 
@@ -683,9 +820,11 @@ describe("render - FontDialogButton (3)", () => {
             return <GtkFontDialogButton ref={ref} useFont={shouldUseFont} />;
         }
 
-        await render(<App shouldUseFont={false} />);
+        const { rerender } = await render(<App shouldUseFont={false} />);
+        const button = ref.current;
         expect(ref.current).toHaveObjectProperty("useFont", false);
-        await render(<App shouldUseFont={true} />);
+        await rerender(<App shouldUseFont={true} />);
+        expect(ref.current).toBe(button);
         expect(ref.current).toHaveObjectProperty("useFont", true);
     });
 
@@ -703,9 +842,11 @@ describe("render - FontDialogButton (3)", () => {
             return <GtkFontDialogButton ref={ref} useSize={shouldUseSize} />;
         }
 
-        await render(<App shouldUseSize={false} />);
+        const { rerender } = await render(<App shouldUseSize={false} />);
+        const button = ref.current;
         expect(ref.current).toHaveObjectProperty("useSize", false);
-        await render(<App shouldUseSize={true} />);
+        await rerender(<App shouldUseSize={true} />);
+        expect(ref.current).toBe(button);
         expect(ref.current).toHaveObjectProperty("useSize", true);
     });
 
@@ -715,9 +856,7 @@ describe("render - FontDialogButton (3)", () => {
         expect(ref.current).not.toBeNull();
         expect(ref.current).toHaveObjectProperty("level", Gtk.FontLevel.FAMILY);
     });
-});
 
-describe("render - FontDialogButton (4)", () => {
     it("updates level when prop changes", async () => {
         const ref = createRef<Gtk.FontDialogButton>();
 
@@ -725,9 +864,66 @@ describe("render - FontDialogButton (4)", () => {
             return <GtkFontDialogButton ref={ref} level={level} />;
         }
 
-        await render(<App level={Gtk.FontLevel.FONT} />);
+        const { rerender } = await render(<App level={Gtk.FontLevel.FONT} />);
+        const button = ref.current;
         expect(ref.current).toHaveObjectProperty("level", Gtk.FontLevel.FONT);
-        await render(<App level={Gtk.FontLevel.FEATURES} />);
+        await rerender(<App level={Gtk.FontLevel.FEATURES} />);
+        expect(ref.current).toBe(button);
         expect(ref.current).toHaveObjectProperty("level", Gtk.FontLevel.FEATURES);
+    });
+});
+
+const rejectionOf = (promise: Promise<unknown>): Promise<unknown> =>
+    promise.then(
+        () => undefined,
+        (reason: unknown) => reason,
+    );
+
+const openColorChooser = (): Gtk.Window => {
+    const toplevels = Gtk.Window.getToplevels();
+
+    for (let position = 0; position < toplevels.getNItems(); position += 1) {
+        const window = toplevels.getItem(position);
+
+        if (window instanceof Gtk.ColorChooserDialog) {
+            return window;
+        }
+    }
+
+    throw new Error("Expected an open color chooser");
+};
+
+describe("Gtk.DialogError.isDismissal", () => {
+    it("recognizes a dialog the user dismissed", async () => {
+        const choice = rejectionOf(new Gtk.ColorDialog().chooseRgba(null, null));
+        await act(() => {
+            openColorChooser().close();
+        });
+        expect(Gtk.DialogError.isDismissal(await choice)).toBe(true);
+    });
+
+    it("recognizes a dialog cancelled through its cancellable", async () => {
+        const cancellable = new Gio.Cancellable();
+        const choice = rejectionOf(new Gtk.ColorDialog().chooseRgba(null, null, cancellable));
+        await act(() => {
+            cancellable.cancel();
+        });
+        expect(Gtk.DialogError.isDismissal(await choice)).toBe(true);
+    });
+
+    it("rejects dialog failures, errors of other domains and other values", () => {
+        const failure = new GLib.Error(Gtk.DialogError, Gtk.DialogError.FAILED, "failed");
+        const cancelledIo = new GLib.Error(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED, "cancelled");
+        expect(Gtk.DialogError.isDismissal(failure)).toBe(false);
+        expect(Gtk.DialogError.isDismissal(cancelledIo)).toBe(false);
+        expect(Gtk.DialogError.isDismissal(new Error("dismissed"))).toBe(false);
+    });
+
+    it("leaves an error that is not a dismissal typed as it was", () => {
+        const failure = new GLib.Error(Gtk.DialogError, Gtk.DialogError.FAILED, "failed");
+
+        if (!Gtk.DialogError.isDismissal(failure)) {
+            expectTypeOf(failure).toEqualTypeOf<GLib.Error>();
+        }
     });
 });

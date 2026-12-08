@@ -1,17 +1,23 @@
-import { type Descriptor, resolveType as nativeResolveType } from "@gtkx/native";
+import type { Descriptor } from "./descriptor-types.js";
 import { bind } from "./bind.js";
 import {
     type ArrayDescriptor,
-    biguint64T,
     booleanT,
     type BoxedDescriptor,
     type FundamentalDescriptor,
+    gtypeT,
+    type HashTableDescriptor,
+    isGtypeDescriptor,
+    type ObjectDescriptor,
     refT,
     sizedArrayT,
     stringT,
     uint32T,
 } from "./descriptors.js";
 import { LIB } from "./library.js";
+import { isScalarStorageDescriptor } from "./output-storage.js";
+import { toAbi } from "./scalar-plan.js";
+import { resolveType } from "./type-lookup.js";
 
 /** Object tagged with its GLib type through a `__type__` GType field. */
 type TypedClass = {
@@ -19,16 +25,36 @@ type TypedClass = {
     __type__: bigint;
 };
 
-type ResolvableKind = "enum" | "flags" | "boxed" | "fundamental" | "array";
+const enumTypeTag: unique symbol = Symbol("gtkx.enumType");
+
+/**
+ * Generated enumeration, flags or error domain object tagged with its GLib type through a `__type__`
+ * GType field, like the generated classes.
+ */
+type TypedEnum = {
+    /** GType the enumeration or flags type is registered under. */
+    readonly __type__: bigint;
+    readonly [enumTypeTag]: true;
+};
+
+type ResolvableKind = "enum" | "flags" | "boxed" | "matchInfo" | "fundamental" | "array";
 type ResolvableDescriptor = Extract<Descriptor, { kind: ResolvableKind }>;
 
-const resolvedTypeCache: Map<string, bigint> = new Map();
-const gTypeFromName = bind(LIB, "g_type_from_name", [stringT("borrowed")], biguint64T);
-const gTypeIsA = bind(LIB, "g_type_is_a", [biguint64T, biguint64T], booleanT);
-const gTypeParent = bind(LIB, "g_type_parent", [biguint64T], biguint64T);
-const gTypeFundamental = bind(LIB, "g_type_fundamental", [biguint64T], biguint64T);
-const gTypeName = bind(LIB, "g_type_name", [biguint64T], stringT("borrowed"));
-const gTypeInterfaces = bind(LIB, "g_type_interfaces", [biguint64T, refT(uint32T)], sizedArrayT(biguint64T, 1, "full"));
+const gTypeFromName = bind(LIB, "g_type_from_name", [stringT("borrowed")], gtypeT);
+const gTypeIsA = bind(LIB, "g_type_is_a", [gtypeT, gtypeT], booleanT);
+const gTypeParent = bind(LIB, "g_type_parent", [gtypeT], gtypeT);
+const gTypeFundamental = bind(LIB, "g_type_fundamental", [gtypeT], gtypeT);
+const gTypeName = bind(LIB, "g_type_name", [gtypeT], stringT("borrowed"));
+const gTypeInterfaces = bind(LIB, "g_type_interfaces", [gtypeT, refT(uint32T)], sizedArrayT(gtypeT, 1, "full"));
+const fundamentals: Map<bigint, bigint> = new Map();
+
+const gTypeInterfacePrerequisites = bind(
+    LIB,
+    "g_type_interface_prerequisites",
+    [gtypeT, refT(uint32T)],
+    sizedArrayT(gtypeT, 1, "full"),
+);
+
 /** GType tag for an invalid or uninitialized type. */
 const TYPE_INVALID = 0n;
 /** GType tag for the absence of a value (`void`). */
@@ -78,9 +104,14 @@ const TYPE_VARIANT: bigint = typeFromName("GVariant");
 /** GType tag for a Unicode character stored as `guint`. */
 const TYPE_UNICHAR: bigint = typeFromName("guint");
 const getErrorType: () => bigint = lazyType("GError");
-const getStrvType: () => bigint = lazyType("GStrv");
+const getMatchInfoType = lazyType("GtkxMatchInfo");
+const getStrvType = (): bigint => resolveType(LIB, "g_strv_get_type");
 
 const PLAIN_DESCRIPTOR_TYPES: Partial<Record<Descriptor["kind"], bigint>> = {
+    buffer: TYPE_POINTER,
+    indirect: TYPE_POINTER,
+    pointerValue: TYPE_POINTER,
+    callback: TYPE_POINTER,
     boolean: TYPE_BOOLEAN,
     string: TYPE_STRING,
     int8: TYPE_INT,
@@ -102,6 +133,7 @@ const RESOLVABLE_DESCRIPTOR_KINDS: Set<Descriptor["kind"]> = new Set<ResolvableK
     "enum",
     "flags",
     "boxed",
+    "matchInfo",
     "fundamental",
     "array",
 ]);
@@ -119,22 +151,39 @@ function lazyType(name: string): () => bigint {
 const isTypedClass = (value: unknown): value is TypedClass =>
     typeof value === "object" && value !== null && "__type__" in value && typeof value.__type__ === "bigint";
 
-/** Returns whether `type` is `ancestorType` or descends from it. */
-/* eslint-disable-next-line unicorn/consistent-boolean-name -- mirrors g_type_is_a from the C API */
+const isTypedEnum = (value: unknown): value is TypedEnum =>
+    typeof value === "object" && value !== null && Object.hasOwn(value, enumTypeTag);
+
+/**
+ * Returns whether `type` is `ancestorType` or descends from it.
+ * @throws When either type is not `TYPE_INVALID` or the id of a registered type.
+ */
 function typeIsA(type: bigint, ancestorType: bigint): boolean {
     return gTypeIsA(type, ancestorType) as boolean;
 }
 
-/** Returns the immediate parent GType of the given type. */
+/**
+ * Returns the immediate parent GType of the given type.
+ * @throws When `type` is not `TYPE_INVALID` or the id of a registered type.
+ */
 function typeParent(type: bigint): bigint {
     return gTypeParent(type) as bigint;
 }
 
-/** Returns the GTypes of the interfaces implemented by the given type. */
+/**
+ * Returns the GTypes of the interfaces implemented by the given type.
+ * @throws When `type` is not `TYPE_INVALID` or the id of a registered type.
+ */
 function typeInterfaces(type: bigint): bigint[] {
     const nInterfacesRef = { value: 0 };
 
     return gTypeInterfaces(type, nInterfacesRef) as bigint[];
+}
+
+function typeInterfacePrerequisites(type: bigint): bigint[] {
+    const nPrerequisitesRef = { value: 0 };
+
+    return gTypeInterfacePrerequisites(type, nPrerequisitesRef) as bigint[];
 }
 
 /** Returns the GType registered under the given name, or `TYPE_INVALID` if none exists. */
@@ -143,39 +192,21 @@ function typeFromName(name: string): bigint {
 }
 
 function typeFundamental(type: bigint): bigint {
-    return gTypeFundamental(type) as bigint;
+    return fundamentals.getOrInsertComputed(type, () => gTypeFundamental(type) as bigint);
 }
 
-/** Returns the registered name of a GType, or null if it has none. */
+/**
+ * Returns the registered name of a GType, or null for `TYPE_INVALID`.
+ * @throws When `type` is not `TYPE_INVALID` or the id of a registered type.
+ */
 function typeName(type: bigint): string | null {
     return (gTypeName(type) ?? null) as string | null;
 }
 
 /** Returns whether `value` is a typed wrapper whose GType is or descends from `gtype`. */
-/* eslint-disable-next-line unicorn/consistent-boolean-name -- mirrors g_type_is_a from the C API */
 function valueIsA(value: unknown, gtype: bigint): boolean {
     return isTypedClass(value) && typeIsA(value.__type__, gtype);
 }
-
-/**
- * Resolves the GType produced by a `get_type` function in a shared library, caching
- * the result per library and function name.
- * @param sharedLibrary Path or name of the shared library exporting the function.
- * @param typeFnName Name of the `*_get_type` function to call.
- */
-const resolveType = (sharedLibrary: string, typeFnName: string): bigint => {
-    const key = `${sharedLibrary}:${typeFnName}`;
-    const cached = resolvedTypeCache.get(key);
-
-    if (cached !== undefined) {
-        return cached;
-    }
-
-    const gtype = nativeResolveType(sharedLibrary, typeFnName);
-    resolvedTypeCache.set(key, gtype);
-
-    return gtype;
-};
 
 const resolveBoxedType = (descriptor: BoxedDescriptor): bigint => {
     if (descriptor.getTypeFnName && descriptor.sharedLibrary) {
@@ -205,7 +236,24 @@ const resolveFundamentalType = (descriptor: FundamentalDescriptor): bigint => {
 
 const getByteArrayType = (): bigint => resolveType(LIB, "g_byte_array_get_type");
 
+const isScalarGArray = (descriptor: ArrayDescriptor): boolean =>
+    descriptor.arrayKind === "garray" && isScalarStorageDescriptor(toAbi(descriptor.itemDescriptor));
+
+const isObjectPtrArray = (
+    descriptor: ArrayDescriptor,
+): descriptor is ArrayDescriptor & {
+    itemDescriptor: ObjectDescriptor;
+} => descriptor.arrayKind === "gptrarray" && descriptor.itemDescriptor.kind === "object";
+
 function resolveArrayType(descriptor: ArrayDescriptor): bigint {
+    if (isObjectPtrArray(descriptor)) {
+        return resolveType(LIB, "g_ptr_array_get_type");
+    }
+
+    if (isScalarGArray(descriptor)) {
+        return resolveType(LIB, "g_array_get_type");
+    }
+
     if (descriptor.itemDescriptor.kind === "string" && descriptor.arrayKind === "array") {
         return getStrvType();
     }
@@ -221,8 +269,25 @@ function isResolvableDescriptor(descriptor: Descriptor): descriptor is Resolvabl
     return RESOLVABLE_DESCRIPTOR_KINDS.has(descriptor.kind);
 }
 
+function resolveEnumOrFlagsType(descriptor: Extract<Descriptor, { kind: "enum" | "flags" }>): bigint {
+    if (descriptor.getTypeFnName === "") {
+        return descriptor.isSigned ? TYPE_INT : TYPE_UINT;
+    }
+
+    return resolveType(descriptor.sharedLibrary, descriptor.getTypeFnName);
+}
+
+const isStringHashTable = (descriptor: Descriptor): descriptor is HashTableDescriptor =>
+    descriptor.kind === "hashtable" &&
+    descriptor.keyDescriptor.kind === "string" &&
+    descriptor.valueDescriptor.kind === "string";
+
 function resolveDescriptorType(descriptor: Descriptor): bigint {
-    if (descriptor.kind === "biguint64" && "type" in descriptor) {
+    if (isStringHashTable(descriptor)) {
+        return resolveType(LIB, "g_hash_table_get_type");
+    }
+
+    if (isGtypeDescriptor(descriptor)) {
         return TYPE_GTYPE;
     }
 
@@ -239,10 +304,13 @@ function resolveDescriptorType(descriptor: Descriptor): bigint {
     switch (descriptor.kind) {
         case "enum":
         case "flags": {
-            return resolveType(descriptor.sharedLibrary, descriptor.getTypeFnName);
+            return resolveEnumOrFlagsType(descriptor);
         }
         case "boxed": {
             return resolveBoxedType(descriptor);
+        }
+        case "matchInfo": {
+            return getMatchInfoType();
         }
         case "fundamental": {
             return resolveFundamentalType(descriptor);
@@ -279,12 +347,18 @@ export {
     TYPE_VARIANT,
     TYPE_UNICHAR,
     getByteArrayType,
+    isScalarGArray,
+    isObjectPtrArray,
+    isStringHashTable,
     getErrorType,
     getStrvType,
+    enumTypeTag,
     isResolvableDescriptor,
     isTypedClass,
+    isTypedEnum,
     typeIsA,
     typeParent,
+    typeInterfacePrerequisites,
     typeInterfaces,
     typeFromName,
     typeFundamental,
@@ -295,4 +369,5 @@ export {
     resolveFundamentalType,
     resolveDescriptorType,
     type TypedClass,
+    type TypedEnum,
 };

@@ -1,19 +1,16 @@
-import {
-    type ElementProps,
-    mergeOmittedProps,
-    type OmittedProps,
-    readBuiltinElements,
-    resolveGirPath,
-    resolveLibraries,
-    resolveStore,
-} from "@gtkx/codegen";
-import { writeDocs } from "@gtkx/codegen/internal";
+import { mergeOmittedProps, resolveGirPath, resolveLibraries } from "@gtkx/codegen";
+import { readBuiltinElementsForDocs, writeDocs } from "@gtkx/codegen/internal";
 import { loadConfig } from "@gtkx/config";
-import { resolveOmittedProps } from "@gtkx/config/internal";
-import { info } from "@gtkx/utils";
+import {
+    LIBRARY_APPLICATION_ID,
+    resolveAcceptedChildTypes,
+    resolveElementProps,
+    resolveLazyElements,
+    resolveOmittedProps,
+} from "@gtkx/config/internal";
+import { info, isPathInside } from "@gtkx/utils";
 import { defineCommand } from "citty";
-import { existsSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import { cwdArg, resolveCwd } from "../internal/entry-arg.js";
 
 const docs = defineCommand({
@@ -46,42 +43,42 @@ const docs = defineCommand({
     },
     async run({ args }) {
         const cwd = resolveCwd(args);
-        const { config } = await loadConfig(cwd);
+        const { config } = await loadConfig(cwd, { defaultApplicationId: LIBRARY_APPLICATION_ID });
 
         if (config.codegen === false) {
             throw new Error(
                 "codegen is disabled for this project, so there are no GIR libraries to document. " +
-                "Remove `codegen: false` from gtkx.config.ts to use `gtkx docs`.",
+                    "Remove `codegen: false` from gtkx.config.ts to use `gtkx docs`.",
             );
         }
 
-        const girPath = resolveGirPath(config.girPath);
+        const girPath = resolveGirPath(config.girPath, cwd);
 
         if (girPath.length === 0) {
             throw new Error(
                 "No GIR search paths available. Install gobject-introspection " +
-                "(Linux: `sudo dnf install gobject-introspection-devel` or " +
-                "`sudo apt install libgirepository1.0-dev`), or set `girPath` in gtkx.config.ts.",
+                    "(Linux: `sudo dnf install gobject-introspection-devel` or " +
+                    "`sudo apt install libgirepository1.0-dev`), or set `girPath` in gtkx.config.ts.",
             );
         }
 
-        const libraries = resolveLibraries(config.libraries, girPath);
+        const libraries = resolveLibraries(config.libraries);
         const startedAt = Date.now();
         const outDir = resolveOutDir(cwd, args.out);
-        const builtin = await resolveDocsElements(cwd);
+        const builtin = await readBuiltinElementsForDocs();
 
         const { isRegenerated, namespaces } = writeDocs({
             libraries,
             girPath,
             outDir,
+            resolveFrom: cwd,
             basePath: args["base-path"],
-            props: builtin.props,
+            props: { ...builtin.props, ...resolveElementProps(config.elements, cwd) },
+            acceptedChildTypes: { ...builtin.acceptedChildTypes, ...resolveAcceptedChildTypes(config.elements) },
             omittedProps: mergeOmittedProps(builtin.omittedProps, resolveOmittedProps(config.elements)),
+            lazyElements: [...builtin.lazyElements, ...resolveLazyElements(config.elements)],
+            future: config.future,
             isForced: args.force,
-            isByteArrayTyped: config.future?.v2ByteArrays === true,
-            isValueUnwrapped: config.future?.v2ValueReturns === true,
-            isFinishTrimmed: config.future?.v2FinishResults === true,
-            isInoutInPlace: config.future?.v2InoutReturns === true,
         });
 
         if (!isRegenerated) {
@@ -94,16 +91,10 @@ const docs = defineCommand({
 
         info(
             `docs: wrote ${String(count)} element pages across ${String(namespaces.length)} namespaces ` +
-            `to ${outDir} in ${String(Date.now() - startedAt)}ms`,
+                `to ${outDir} in ${String(Date.now() - startedAt)}ms`,
         );
     },
 });
-
-const isBelow = (parent: string, child: string): boolean => {
-    const path = relative(parent, child);
-
-    return path !== "" && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
-};
 
 const outDirReason = (cwd: string, out: string, outDir: string): string => {
     if (out.trim() === "") {
@@ -120,26 +111,14 @@ const outDirReason = (cwd: string, out: string, outDir: string): string => {
 const resolveOutDir = (cwd: string, out: string): string => {
     const outDir = out.trim() === "" ? cwd : resolve(cwd, out);
 
-    if (isBelow(cwd, outDir)) {
+    if (isPathInside(cwd, outDir)) {
         return outDir;
     }
 
     throw new Error(
         `--out must name a directory below the project root ${cwd}, and ${outDirReason(cwd, out, outDir)}. ` +
-        "Pass a path such as --out=docs/reference.",
+            "Pass a path such as --out=docs/reference.",
     );
-};
-
-const resolveDocsElements = async (cwd: string): Promise<{ props: ElementProps; omittedProps: OmittedProps }> => {
-    const { gi, reactSubexports } = resolveStore(cwd);
-
-    if (!existsSync(gi.storeDir)) {
-        return { props: {}, omittedProps: {} };
-    }
-
-    const { props, omittedProps } = await readBuiltinElements(reactSubexports, gi.storeDir);
-
-    return { props, omittedProps };
 };
 
 export { docs };

@@ -3,10 +3,10 @@ import { Globals } from "@react-spring/core";
 import { useSyncExternalStore } from "react";
 
 type Listener = () => void;
-type Tracker = { settings: Gtk.Settings | null; isReduced: boolean | null };
+type Tracker = { settings: Gtk.Settings | null; isReduced: boolean | null; areAnimationsEnabled: boolean };
 
 const REDUCED_MOTION_MINOR = 22;
-const tracker: Tracker = { settings: null, isReduced: null };
+const tracker: Tracker = { settings: null, isReduced: null, areAnimationsEnabled: true };
 const listeners: Set<Listener> = new Set();
 
 const hasReducedMotionSetting = (): boolean => Gtk.checkVersion(4, REDUCED_MOTION_MINOR, 0) === null;
@@ -21,8 +21,13 @@ const sync = (): void => {
         return;
     }
 
-    const isReduced = !settings.gtkEnableAnimations || isReduceMotionPreferred(settings);
-    Globals.assign({ skipAnimation: !settings.gtkEnableAnimations });
+    const areAnimationsEnabled = settings.gtkEnableAnimations;
+    const isReduced = !areAnimationsEnabled || isReduceMotionPreferred(settings);
+
+    if (areAnimationsEnabled !== tracker.areAnimationsEnabled) {
+        tracker.areAnimationsEnabled = areAnimationsEnabled;
+        Globals.assign({ skipAnimation: !areAnimationsEnabled });
+    }
 
     if (isReduced === tracker.isReduced) {
         return;
@@ -69,13 +74,16 @@ const subscribe = (listener: Listener): (() => void) => {
 };
 
 /**
- * Reports whether the desktop asks for less motion: `true` while GTK's `gtk-enable-animations`
- * setting is off, which is when every spring already jumps straight to its target, and also while
- * the `gtk-interface-reduced-motion` setting of GTK 4.22 asks to reduce motion, the preference
- * behind the `prefers-reduced-motion` media query, which leaves springs running so that components
- * can trade a slide for a fade themselves. Returns `null` until a display is open.
+ * Tracks GTK's motion preferences and updates when they change.
  *
- * @returns `true` when motion should be reduced, `false` when it should not, `null` when unknown.
+ * @returns `true` when animations are disabled or GTK 4.22+ requests reduced motion,
+ * `false` otherwise, or `null` before a display opens.
+ *
+ * @remarks
+ * `gtk-enable-animations: false` makes springs jump to their targets. GTKX sets React Spring's
+ * `Globals.skipAnimation` only when that setting changes, so an application can set it for its own preference.
+ * `gtk-interface-reduced-motion` leaves springs running for components to adapt;
+ * it also drives GTK's `prefers-reduced-motion` media query.
  */
 const useReducedMotion = (): boolean | null => useSyncExternalStore(subscribe, trackReducedMotion);
 

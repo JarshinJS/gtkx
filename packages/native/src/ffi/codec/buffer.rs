@@ -1,38 +1,52 @@
-use anyhow::bail;
-
-use super::numeric::MAX_SAFE_INTEGER;
 use super::prelude::*;
+use crate::handle::Handle;
 
 #[derive(Debug, Clone, Copy)]
-pub struct BufferCodec;
+pub struct BufferCodec {
+    /// Whether the instance a handle references changes hands with the call: a decoded one
+    /// becomes JavaScript's, and an encoded one must be JavaScript's and passes to the callee.
+    pub ownership: Ownership,
+}
 
 impl BufferCodec {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn ptr_from_number(value: f64) -> anyhow::Result<*mut c_void> {
-        if !value.is_finite() || value.fract() != 0.0 || !(0.0..=MAX_SAFE_INTEGER).contains(&value)
-        {
-            bail!(
-                "Buffer address {value} is not a non-negative integer within [0, {MAX_SAFE_INTEGER}]"
-            );
+    /// Encodes a pointer stored past the call that encodes it, which a view's memory cannot be.
+    fn encode_stored(self, env: Env, value: Unknown<'_>) -> anyhow::Result<ffi::Stash> {
+        anyhow::ensure!(
+            !value.is_typedarray()? && !value.is_dataview()?,
+            "A typed array or DataView can lend its memory only to an argument of a native call"
+        );
+        self.encode(&env, value)
+    }
+
+    /// Passes the callee the instance an owned handle references and ends the handle, so passing
+    /// it again throws instead of handing C an instance it has already taken.
+    fn hand_over(value: Unknown<'_>) -> anyhow::Result<ffi::Stash> {
+        match value.get_type()? {
+            ValueType::External => {
+                let pointer = value::opaque_ptr(value, "buffer")?;
+                value::read_handle(value)?.hand_over()?;
+                Ok(ffi::Stash::Ptr(pointer))
+            }
+            ValueType::Null | ValueType::Undefined => Ok(ffi::Stash::Ptr(std::ptr::null_mut())),
+            other => bail_expected!(format!("a native handle or null, got {other:?}"), "buffer"),
         }
-        Ok(value as usize as *mut c_void)
     }
 }
 
 impl Encoder for BufferCodec {
     fn encode(&self, env: &Env, value: Unknown<'_>) -> anyhow::Result<ffi::Stash> {
+        if self.ownership.is_full() {
+            return Self::hand_over(value);
+        }
         if let Some(view) = value::TypedView::from_unknown(env, value)? {
-            return Ok(ffi::Stash::Ptr(view.ptr()));
+            return super::view_lending::lend(&view);
         }
         match value.get_type()? {
-            ValueType::Number => {
-                let number = value::read_napi::<f64>(value)?;
-                Ok(ffi::Stash::Ptr(Self::ptr_from_number(number)?))
-            }
+            ValueType::External => Ok(ffi::Stash::Ptr(value::opaque_ptr(value, "buffer")?)),
             ValueType::Null | ValueType::Undefined => Ok(ffi::Stash::Ptr(std::ptr::null_mut())),
             other => {
                 bail_expected!(
-                    format!("an ArrayBufferView, number, or null, got {other:?}"),
+                    format!("an ArrayBufferView, native handle, or null, got {other:?}"),
                     "buffer"
                 )
             }
@@ -40,15 +54,88 @@ impl Encoder for BufferCodec {
     }
 
     fn encode_owned(&self, env: &Env, value: Unknown<'_>) -> anyhow::Result<ffi::Stash> {
+        if self.ownership.is_full() {
+            return Self::hand_over(value);
+        }
         match value::TypedView::from_unknown(env, value)? {
             Some(view) => Ok(ffi::Stash::Storage(owned_view_storage(&view))),
+            None if value.get_type()? == ValueType::External => {
+                let pointer = value::opaque_ptr(value, "buffer")?;
+                let handle = value::read_handle(value)?;
+                if handle.is_process_static() {
+                    return Ok(ffi::Stash::Ptr(pointer));
+                }
+                let retained = handle.retain_owned()?;
+                Ok(ffi::Stash::Storage(ffi::StashStorage::new(
+                    pointer,
+                    ffi::StashData::Handle(retained),
+                )))
+            }
             None => self.encode(env, value),
         }
     }
-
-    reject_return_codec!("Buffer");
 }
 
-impl Decoder for BufferCodec {}
+impl Decoder for BufferCodec {
+    fn decode_call<'e>(&self, env: &'e Env, stash: &ffi::Stash) -> anyhow::Result<Unknown<'e>> {
+        unsafe {
+            self.read_value(
+                env,
+                stash.as_ptr("pointer return")?,
+                "pointer return",
+                self.ownership,
+            )
+        }
+    }
 
-impl PtrWriter for BufferCodec {}
+    unsafe fn read_value<'e>(
+        &self,
+        env: &'e Env,
+        ptr: *mut c_void,
+        _context: &str,
+        transfer: Ownership,
+    ) -> anyhow::Result<Unknown<'e>> {
+        if ptr.is_null() {
+            return Ok(value::js_null(env)?);
+        }
+        let handle = if transfer.is_full() {
+            Handle::owned_opaque(ptr)
+        } else {
+            Handle::from_glib_borrow(ptr)
+        };
+        Ok(value::handle_to_unknown(env, handle)?)
+    }
+}
+
+impl PtrWriter for BufferCodec {
+    fn write_value_to_ptr(
+        &self,
+        env: &Env,
+        slot: ffi::Slot,
+        value: Unknown<'_>,
+        _init: SlotInit,
+    ) -> anyhow::Result<Option<ffi::PendingTransfer>> {
+        let encoded = self.encode_stored(*env, value)?;
+        unsafe { slot.store(encoded.as_ptr("pointer value")?) };
+        Ok(None)
+    }
+
+    fn write_return_to_ptr(
+        &self,
+        env: &Env,
+        ret: ffi::Slot,
+        value: &std::result::Result<Unknown<'_>, ()>,
+    ) {
+        let pointer = match value {
+            Ok(value) => self
+                .encode_stored(*env, *value)
+                .and_then(|encoded| encoded.as_ptr("pointer return"))
+                .unwrap_or_else(|error| {
+                    reject_callback_return(*env, &error);
+                    std::ptr::null_mut()
+                }),
+            Err(()) => std::ptr::null_mut(),
+        };
+        unsafe { ret.store(pointer) };
+    }
+}

@@ -1,0 +1,22 @@
+---
+title: "Controlled Props"
+description: "Keep the props users edit at the value the app renders with the v3ControlledRestore future flag."
+---
+
+# Controlled Props
+
+The `v3ControlledRestore` [future flag](/guide/configuration-and-codegen#future-flags) keeps props that hold state the user edits at the value the app renders, as React DOM does for a controlled input. It will become the default in the next major version.
+
+## Restoring the rendered value
+
+<span id="covered-props"></span><span id="text-buffers-and-undo"></span>When the user, or GTK itself, changes the value of [a prop the flag covers](/reference/@gtkx/config/index/type-aliases/FutureOptions#v3controlledrestore), GTKX restores the rendered value before the next frame, unless a handler renders the new value or another one, such as uppercased text. Rendering the element again also resets a widget that holds another value. Leaving the prop out, or passing `undefined`, leaves the value to the widget; removing the prop keeps the value the widget holds.
+
+## Updating from a handler
+
+Render the new value while the handler runs. An update made later, after an `await`, inside `startTransition`, or from a signal GTK delays, comes after the restore, so the widget shows the old value until it commits. On a `GtkSearchEntry`, update `text` from `onChanged`: `onSearchChanged` runs after GTK's search delay, so every keystroke is restored before it arrives.
+
+## Windows, popovers and menus
+
+The flag also covers `visible` on windows and popovers and `active` on `GtkMenuButton`. GTKX refuses every close request of a window given `visible`, including one from `close()`, once `onCloseRequest` has run, so the window stays open until the app renders `visible={false}`. That hides it without destroying it: it stays one of the application's windows and keeps the app running, and `visible={true}` shows it again. GTKX refuses after GTK's default handler, so a handler connected to run after it, as `useSignal` does with `isAfter: true`, never sees the close; handle it in `onCloseRequest` or a handler connected without `isAfter`.
+
+A window that passes `visible` without setting it to `false` from `onCloseRequest` can no longer be closed by the user. [Closing](/guide/modals-and-portals#closing) lists the handler that answers each close.

@@ -12,9 +12,9 @@ import {
     GtkTextView,
 } from "@gtkx/jsx/gtk";
 import { type ReactNode, useState } from "react";
-import { path as decor1Path } from "#data/demos/layout/decor1.png";
-import { path as decor2Path } from "#data/demos/layout/decor2.png";
 import type { Demo } from "../types.js";
+import decor1Path from "../../../data/demos/layout/decor1.png?resource";
+import decor2Path from "../../../data/demos/layout/decor2.png?resource";
 import sourceCode from "./overlay-decorative.tsx?raw";
 
 type DecorPictureOptions = {
@@ -36,7 +36,14 @@ const overlayDecorativeDemo: Demo = {
 
 const decorPicture = ({ name, paintable, align }: DecorPictureOptions): ReactNode => (
     <GtkOverlayLayoutChild key={name}>
-        <GtkPicture name={name} paintable={paintable} halign={align} valign={align} canTarget={false} />
+        <GtkPicture
+            name={name}
+            paintable={paintable}
+            halign={align}
+            valign={align}
+            canTarget={false}
+            accessibleRole={Gtk.AccessibleRole.PRESENTATION}
+        />
     </GtkOverlayLayoutChild>
 );
 
@@ -53,6 +60,7 @@ const marginScale = (margin: number, onMarginChanged: (scale: Gtk.Scale) => void
             marginEnd={20}
             marginBottom={20}
             tooltipText="Margin"
+            accessibleLabel="Text margin"
             adjustment={<GtkAdjustment value={margin} lower={0} upper={100} stepIncrement={1} pageIncrement={1} />}
             onValueChanged={onMarginChanged}
         />
@@ -61,8 +69,8 @@ const marginScale = (margin: number, onMarginChanged: (scale: Gtk.Scale) => void
 
 function OverlayDecorativeDemo() {
     const [margin, setMargin] = useState(100);
-    const decor1 = Gdk.Texture.newFromResource(decor1Path);
-    const decor2 = Gdk.Texture.newFromResource(decor2Path);
+    const [decor1] = useState(() => Gdk.Texture.newFromResource(decor1Path));
+    const [decor2] = useState(() => Gdk.Texture.newFromResource(decor2Path));
 
     const handleMarginChanged = (scale: Gtk.Scale) => {
         setMargin(scale.getValue());
@@ -71,7 +79,7 @@ function OverlayDecorativeDemo() {
     return (
         <GtkOverlay
             name="overlay"
-            overlays={[
+            overlay={[
                 marginScale(margin, handleMarginChanged),
                 decorPicture({ name: "picture-start", paintable: decor1, align: Gtk.Align.START }),
                 decorPicture({ name: "picture-end", paintable: decor2, align: Gtk.Align.END }),
@@ -84,17 +92,18 @@ function OverlayDecorativeDemo() {
             >
                 <GtkTextView
                     name="text-view"
+                    accessibleLabel="Diary"
                     hexpand
                     vexpand
                     leftMargin={Math.round(margin)}
-                    buffer={(
+                    buffer={
                         <GtkTextBuffer>
                             <GtkTextTag name="top-margin" pixelsAboveLines={Math.round(margin)}>
                                 Dear
                             </GtkTextTag>
                             {" diary..."}
                         </GtkTextBuffer>
-                    )}
+                    }
                 />
             </GtkScrolledWindow>
         </GtkOverlay>

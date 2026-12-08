@@ -2,22 +2,25 @@ import { createDefineConfig, type DefineConfig } from "c12";
 import { defu } from "defu";
 import { resolve } from "node:path";
 import { z } from "zod";
-import { configError, isRecord, rawIssue } from "./config-error.ts";
-import { deploySchema } from "./deploy.ts";
-import { isGirLibrary } from "./schema-text.ts";
+import { configError, isRecord } from "./config-error.ts";
+import { type DeployOptions, deploySchema } from "./deploy.ts";
+import { girLibrary, text, textList } from "./schema-text.ts";
 import { resolveUserEventSignals } from "./user-event-signals.ts";
 
-/** Accepted `reactCompiler.compilationMode` values, choosing which functions the compiler processes. */
-type ReactCompilerCompilationMode = (typeof COMPILATION_MODES)[number];
-/** Accepted `reactCompiler.panicThreshold` values, choosing which compiler diagnostics fail the build. */
-type ReactCompilerPanicThreshold = (typeof PANIC_THRESHOLDS)[number];
-
-/** Object form of the `reactCompiler` config key, forwarded as-is to `babel-plugin-react-compiler`. */
+/** Object form of the `reactCompiler` config key, forwarded to `babel-plugin-react-compiler`. */
 type ReactCompilerOptions = {
-    /** Which functions the compiler processes; left to the compiler's own default when omitted. */
-    compilationMode?: ReactCompilerCompilationMode;
-    /** Which compiler diagnostics fail the build; left to the compiler's own default when omitted. */
-    panicThreshold?: ReactCompilerPanicThreshold;
+    /**
+     * Which functions the React Compiler processes.
+     *
+     * @defaultValue `"infer"`, the React Compiler's own default
+     */
+    compilationMode?: "all" | "annotation" | "infer" | "syntax" | undefined;
+    /**
+     * Which React Compiler diagnostics fail the build.
+     *
+     * @defaultValue `"none"`, the React Compiler's own default
+     */
+    panicThreshold?: "all_errors" | "critical_errors" | "none" | undefined;
 };
 
 /**
@@ -30,19 +33,407 @@ type ResolvedReactCompilerOptions = ReactCompilerOptions & {
 };
 
 /**
- * User-facing configuration for a GTKX project, as authored in `gtkx.config.ts`: the GIR libraries
- * to bind and where to find them, the GApplication id, per-element configuration, the React
- * Compiler, codegen, and user event signal settings, and the `future` block opting into behavior
- * that becomes the default in the next major version.
+ * GTKX project configuration authored in `gtkx.config.ts` and validated when loaded.
+ *
+ * [Configuration and Codegen](https://gtkx.dev/v2/guide/configuration-and-codegen) shows how to set up the file
+ * and what codegen generates from it.
  */
-type Config = z.infer<typeof configSchema>;
-type ModuleExport = z.infer<typeof moduleExportSchema>;
-type ElementConfigEntry = z.infer<typeof elementConfigSchema>;
+type Config = {
+    /**
+     * Additional GIR libraries to bind, such as `WebKit-6.0`.
+     * Adwaita and GTK are included implicitly and must not be listed.
+     *
+     * @defaultValue None: GTKX binds `Adw-1`, `Gtk-4.0` and the libraries they depend on
+     */
+    libraries?: string[] | undefined;
+    /**
+     * Additional GIR search directories, searched before the system ones. Relative paths are resolved from the
+     * project root.
+     *
+     * Bindings load a library's functions from the shared library its GIR names in the `shared-library` attribute.
+     * When the GIR has no such attribute, codegen takes the name from the library's typelib, as GJS does. It looks for
+     * the typelib beside the GIR, then in the typelib directory of the prefix the GIR is installed in, such as
+     * `/opt/example/lib/girepository-1.0` for `/opt/example/share/gir-1.0`, then on `GI_TYPELIB_PATH` and in the
+     * system typelib directories. Codegen fails for a library with functions to bind when it finds neither.
+     *
+     * @defaultValue None: GTKX searches `/usr/share/gir-1.0` and the GIR directories pkg-config reports for
+     * `gobject-introspection-1.0`
+     */
+    girPath?: string[] | undefined;
+    /**
+     * Ids of GSettings schemas installed on the system, such as `org.gnome.desktop.interface`, to type for import as
+     * `gsettings:<id>`. Codegen reads each from the first schema directory GLib searches that declares it, and fails for
+     * an id that none declares. The import has the shape of a project schema import; the build bundles only that
+     * description, and the app reads the installed schema at runtime.
+     *
+     * @defaultValue None: only the schemas the project ships are typed
+     * @example
+     * ```ts
+     * settingsSchemas: ["org.gnome.desktop.interface"],
+     * ```
+     */
+    settingsSchemas?: string[] | undefined;
+    /**
+     * GApplication identifier, such as `com.example.Tasks`. Required to run, build or deploy the project as an
+     * application; a package that is not an application, such as a component library, leaves it out.
+     *
+     * @defaultValue None: the project loads as a package, with `isApplication` set to `false`
+     */
+    applicationId?: string | undefined;
+    /**
+     * Whether to enable the React Compiler, or options passed to it. `false` disables it.
+     *
+     * The compiler compiles the app's sources and those of the
+     * [workspace packages](https://gtkx.dev/v2/guide/workspaces#workspace-sources) it uses, but not packages installed
+     * from a registry. The Vitest plugin leaves test files uncompiled. `gtkx dev`, `gtkx build` and the Vitest plugin
+     * warn once about each function the compiler skips, with its file, line and reason.
+     *
+     * @defaultValue `true`
+     * @example
+     * ```ts
+     * reactCompiler: { compilationMode: "annotation" },
+     * ```
+     */
+    reactCompiler?: boolean | ReactCompilerOptions | undefined;
+    /**
+     * Whether GTKX generates project bindings. Set to `false` to reuse an installed binding store. In a project that
+     * sets it to `false`, the MCP server's API reference tools answer with an error, since there are no generated
+     * bindings to document; pass another project's root as `projectRoot`.
+     *
+     * @defaultValue `true`
+     */
+    codegen?: boolean | undefined;
+    /**
+     * Additional signals to suppress during React property updates, keyed by GLib type name.
+     * Entries extend the built-in signal lists.
+     *
+     * @defaultValue `{}`: only the built-in lists
+     */
+    userEventSignals?: Record<string, string[]> | undefined;
+    /**
+     * Custom element behaviors and overrides for generated components, props, and documentation.
+     *
+     * @defaultValue `{}`: no custom behaviors or overrides
+     */
+    elements?: ElementsOptions | undefined;
+    /**
+     * Path to an icon theme directory or a single SVG, PNG or XPM application icon file, relative to the project
+     * root. Deployment requires an icon.
+     *
+     * @defaultValue The one `<applicationId>.svg`, `.png` or `.xpm` file in the project root, if exactly one
+     * exists
+     */
+    applicationIcon?: string | undefined;
+    /**
+     * Application metadata, bundled runtime settings, and packaging options used by `gtkx deploy`.
+     *
+     * @defaultValue `{}`: metadata comes from `package.json` and packaging builds a Flatpak
+     */
+    deploy?: DeployOptions | undefined;
+    /**
+     * Controls the project instructions and reference files generated for coding agents.
+     *
+     * @defaultValue `{}`: an application gets both, a package neither
+     */
+    agents?: AgentsOptions | undefined;
+    /**
+     * Default tool selection and access mode for the project's MCP server. The `gtkx mcp` flags `--tools` and
+     * `--read-only` take precedence.
+     *
+     * @defaultValue `{}`: every tool, app interactions included
+     */
+    mcp?: McpOptions | undefined;
+    /**
+     * Controls warnings for deprecated configuration and behavior.
+     *
+     * @defaultValue `{}`: every deprecation warning is shown
+     */
+    deprecations?: DeprecationsOptions | undefined;
+    /**
+     * Opts into behavior that will become the default in the next major version.
+     *
+     * @defaultValue `{}`: every flag is off
+     */
+    future?: FutureOptions | undefined;
+};
+/** A {@link Config} whose `applicationId` is known, as loaded for an application. */
+type ApplicationConfig = Config & { applicationId: string };
+
+/** A named export of a module, which `elements.config` entries reference for components and props. */
+type ModuleExport = {
+    /** Module specifier containing the named export; relative paths start at the project root. */
+    module: string;
+    /** Name of the export to import from the module. */
+    export: string;
+};
+
+/** The props type an `elements.config` entry adds to a generated element, and how it combines with them. */
+type ElementPropsExport = {
+    /** Module specifier containing the named export; relative paths start at the project root. */
+    module: string;
+    /** Name of the props type to import from the module. */
+    export: string;
+    /**
+     * How the exported props are combined: `intersection` is inherited; `factory` applies only to this type.
+     *
+     * @defaultValue `"intersection"`
+     */
+    composition?: "factory" | "intersection" | undefined;
+    /**
+     * Props that can only be set when the element is created; changing them afterward throws.
+     *
+     * @defaultValue `[]`
+     */
+    constructOnly?: string[] | undefined;
+};
+
+/** Overrides for one GLib type in `elements.config`, keyed by its registered type name. */
+type ElementConfigOptions = {
+    /**
+     * Component export that wraps the generated element.
+     *
+     * @defaultValue None: no wrapper `component`
+     */
+    component?: ModuleExport | undefined;
+    /**
+     * Additional props type to combine with the generated element props.
+     *
+     * @defaultValue None: no extra `props` type
+     */
+    props?: ElementPropsExport | undefined;
+    /**
+     * Whether the parent container creates this element's GObject instead of the element constructing its own.
+     * Subtypes inherit the setting.
+     *
+     * @defaultValue `false`
+     */
+    isLazy?: boolean | undefined;
+    /**
+     * Accepted child GLib type names to show in the generated element documentation.
+     *
+     * @defaultValue `[]`
+     */
+    acceptedChildTypes?: string[] | undefined;
+    /**
+     * GObject properties to leave out of generated props, such as properties managed by an element behavior.
+     *
+     * @defaultValue `[]`: every GObject property becomes a prop
+     */
+    omittedProps?: string[] | undefined;
+};
+
+/** The `elements` options: custom element behaviors and per-type overrides for generated elements. */
+type ElementsOptions = {
+    /**
+     * Path, relative to the project root, of the module whose default export is the element behavior map, written
+     * with `defineElements` from `@gtkx/react/config`. It is the one place an app registers element behaviors; to
+     * include the behaviors a component library exports, combine them with the app's own through
+     * `mergeElementConfigs`. GTKX loads the module before any of the app's own modules run.
+     *
+     * @defaultValue None: only the behaviors built into `@gtkx/react` apply
+     */
+    behaviors?: string | undefined;
+    /**
+     * Element configuration overrides keyed by GLib type name, such as `GtkWidget`.
+     *
+     * @defaultValue `{}`
+     */
+    config?: Record<string, ElementConfigOptions> | undefined;
+};
+
+/** The `agents` options: which files codegen maintains for coding agents. */
+type AgentsOptions = {
+    /**
+     * Whether codegen maintains the GTKX rules in `AGENTS.md` and creates a missing `CLAUDE.md` import.
+     * `false` removes rules written earlier, deleting `AGENTS.md` and the `CLAUDE.md` import when nothing else
+     * remains.
+     *
+     * @defaultValue `true` for an application, `false` for a package without an `applicationId`
+     */
+    rules?: boolean | undefined;
+    /**
+     * Whether codegen writes the generated element reference to `.gtkx/reference` and points the rules at it.
+     * `false` removes a reference generated earlier.
+     *
+     * @defaultValue `true` for an application, `false` for a package without an `applicationId`
+     */
+    reference?: boolean | undefined;
+};
+
+/** The `mcp` options: the tools `gtkx mcp` offers by default and whether it may interact with the app. */
+type McpOptions = {
+    /**
+     * Tool name patterns applied in order: `*` matches any text and a leading `!` excludes matches.
+     * Omitted, empty, or exclusion-only lists start with all tools; other lists start with none.
+     * `gtkx mcp --tools` overrides it.
+     *
+     * @defaultValue `[]`: every tool
+     * @example
+     * ```ts
+     * tools: ["gtkx_*", "!gtkx_take_screenshot"],
+     * ```
+     */
+    tools?: string[] | undefined;
+    /**
+     * Whether the MCP server exposes only inspection and reference tools, excluding app interactions.
+     * `gtkx mcp --read-only` overrides it.
+     *
+     * @defaultValue `false`
+     */
+    readOnly?: boolean | undefined;
+};
+
+/** The `deprecations` options: which deprecation warnings stay silent. */
+type DeprecationsOptions = {
+    /**
+     * Deprecation identifiers whose warnings are suppressed. There are currently no accepted identifiers.
+     *
+     * @defaultValue `[]`
+     */
+    silence?: never[] | undefined;
+};
+
+/** The `future` options: behavior that will become the default in GTKX 3.0. */
+type FutureOptions = {
+    /**
+     * Whether props that hold state the user edits, such as `text` on an entry or `active` on a check button, return
+     * to their rendered value after every change the user makes, unless a handler renders the new value. Leaving such
+     * a prop out, or passing `undefined`, leaves the value to the widget.
+     *
+     * The flag covers `text` on editable widgets, such as `GtkEntry`, `AdwEntryRow` and `GtkSpinButton`, and on text
+     * buffers, such as `GtkTextBuffer` and `GtkSourceBuffer`; `active` on `GtkCheckButton`, `GtkToggleButton`,
+     * `GtkSwitch`, `AdwSwitchRow` and `GtkMenuButton`; `value` on `GtkSpinButton`, `GtkAdjustment` and `AdwSpinRow`;
+     * `selected` on `GtkDropDown`, `AdwComboRow` and `AdwSidebar`; `expanded` on `GtkExpander` and `AdwExpanderRow`;
+     * `enableExpansion` on `AdwExpanderRow`; `page` on `GtkNotebook`; `visiblePageName` on `AdwPreferencesDialog` and
+     * `AdwPreferencesWindow`; `position` on `GtkPaned`; and `visible` on windows and popovers, but not on Adwaita
+     * dialogs, which are widgets. A `value` on the adjustment of a scrolled window therefore fixes its scroll position.
+     * A pane's `position` stays within the range its size allows: a position out of reach settles on the nearest one
+     * the pane accepts, and the pane returns to the rendered position once it has room.
+     *
+     * A text buffer keeps its undo history: the text GTKX writes back after an edit, whether it restores the old text
+     * or shows text the handler transformed, is recorded as an edit. Text the app renders on its own, such as a newly
+     * opened file, replaces the history. A handler that rewrites or rejects text blocks Undo at that edit, as a
+     * controlled input that rewrites its value does in a browser.
+     *
+     * GTKX refuses the close request of a window given `visible`; an `onCloseRequest` handler that returns `true`
+     * still keeps the window as it is, and once `visible` is removed, the window closes. With `hideOnClose`, GTK hides
+     * the window before GTKX can refuse the close, and GTKX shows it again unless the app renders `visible={false}`.
+     *
+     * @defaultValue `false`: these props are written only when their rendered value changes, so a change the handler
+     * ignores stays, and removing one the app rendered resets it to its default where GTKX knows one, and closes a
+     * popover
+     */
+    v3ControlledRestore?: boolean | undefined;
+    /**
+     * Whether the setter `useSetting` returns throws when GSettings refuses the write: a value outside the key's
+     * range, a value of another type than the installed key's, or a key that is not writable.
+     *
+     * @defaultValue `false`: the key keeps its value, and GTKX logs a warning in development
+     */
+    v3SettingWriteErrors?: boolean | undefined;
+    /**
+     * Whether `show` on the controller `useToast` returns throws while no `ToastOverlay` is mounted under its
+     * `ToastProvider`, before the overlay mounts or after it unmounts.
+     *
+     * @defaultValue `false`: `show` returns a toast that is never shown and whose `onButtonClicked` and
+     * `onDismissed` never run, and GTKX logs a warning in development
+     */
+    v3ToastShowErrors?: boolean | undefined;
+    /**
+     * Whether an `AdwStyleManager` element that GTKX constructs throws. Such an element constructs a style manager
+     * beside the one libadwaita keeps for the display: without `display` it changes nothing on screen, and with it,
+     * it overrides the display's color scheme behind the back of that style manager. The `styleManager` prop of
+     * `AdwApplication` takes the element without constructing one.
+     *
+     * @defaultValue `false`: the element constructs its style manager, and GTKX logs a warning in development
+     */
+    v3StyleManagerElementErrors?: boolean | undefined;
+    /**
+     * Whether the garbage collector frees the JavaScript object of a GObject that native code still holds, once
+     * JavaScript no longer references it and no JavaScript state is stored on it, as GJS does. The GObject gets a new
+     * JavaScript object when it reaches JavaScript again, so a `WeakMap`, `WeakSet`, `WeakRef` or
+     * `FinalizationRegistry` that held the old one no longer finds it. A JavaScript object stays while native code
+     * holds its GObject once it carries state: a property assigned to it, a signal handler connected through it, or
+     * the instance of a class passed to `registerClass`. A property added with `Object.defineProperty` does not count.
+     *
+     * @defaultValue `false`: every JavaScript object stays while native code holds its GObject
+     */
+    v3CollectWrappers?: boolean | undefined;
+    /**
+     * Whether a production build leaves the environment alone: the bundle no longer prepends its own directory to
+     * `GSETTINGS_SCHEMA_DIR` and `XDG_DATA_DIRS` as it starts. The app still finds what it bundles. It finds its
+     * settings schemas through the schema source each schema import carries, which `SettingsProvider` and
+     * `lookupSettingsSchema` from `@gtkx/react` look them up in; the icons it bundles from `applicationIcon` through
+     * the search path an application element adds to the icon theme as the application starts up; and the fonts it
+     * imports with `?font` through the files those imports add to Pango's font map.
+     *
+     * Code that relied on the variables must change. Code that creates `Gio.Settings` itself passes
+     * `settingsSchema: lookupSettingsSchema(schema)` instead of `schemaId`, because
+     * `Gio.SettingsSchemaSource.getDefault()` no longer lists the bundled schemas. `GLib.getSystemDataDirs()` no longer
+     * lists the bundle's directory, and neither does the environment of the processes the app starts, so the app must
+     * pass that path to a child process that needs it.
+     *
+     * @defaultValue `false`: the bundle prepends its own directory to `GSETTINGS_SCHEMA_DIR` and `XDG_DATA_DIRS` as
+     * it starts, which reaches GLib on Node and Deno but not on Bun
+     */
+    v3UntouchedEnvironment?: boolean | undefined;
+    /**
+     * Whether a signal handler receives an array without the separate argument that holds its length, as methods and
+     * callbacks do, and what a `GObject.Value` argument holds rather than the value object, as methods return it. An
+     * `open` handler on `Gio.Application` then receives `(files, hint)`, and the `onDrop` handler of a
+     * `GtkDropTarget` receives what was dropped, such as a `Gdk.Texture` or a `Gdk.FileList`, typed `unknown` for
+     * `instanceof` to narrow. The handler may keep that value after it returns. Emitting a signal still takes the
+     * length of each array.
+     *
+     * The flag changes the generated bindings, so projects that share them, such as the apps of a pnpm workspace,
+     * must set it alike.
+     *
+     * @defaultValue `false`: a signal handler receives the length of an array as a separate argument, and the
+     * `GObject.Value` itself, which stays valid only until the handler returns
+     */
+    v3SignalHandlerArguments?: boolean | undefined;
+    /**
+     * Whether a method of an interface that a class implements replaces the method of the same name the class
+     * inherits, as in GJS. `activateAction` on a `Gtk.ApplicationWindow` then calls `Gio.ActionGroup`'s, which
+     * activates an action of the window's own group by its unprefixed name and returns nothing, instead of
+     * `Gtk.Widget`'s, which takes prefixed names such as `win.save` and `app.quit` and returns whether it found the
+     * action. Call the inherited method through its class instead, as in
+     * `Gtk.Widget.prototype.activateAction.call(window, "win.save", null)`. An interface method meant only for
+     * implementers, such as `Gtk.Native`'s `realize`, does not replace the inherited one.
+     *
+     * The flag changes the generated bindings, so projects that share them, such as the apps of a pnpm workspace,
+     * must set it alike.
+     *
+     * @defaultValue `false`: the inherited method keeps the name, so the interface's method cannot be called on such
+     * a class, as with `Gst.ChildProxy.getProperty` on a `Gst.Bin`
+     */
+    v3InterfaceMethodPrecedence?: boolean | undefined;
+    /**
+     * Whether a `GPtrArray`, `GArray` or `GByteArray` that a function returns, directly or through an out argument,
+     * is `null` when C gives NULL, as its `| null` type says and as GJS does. Only results the GIR marks nullable
+     * change: `Gio.TlsCertificate.getDnsNames` then returns `null` when the certificate cannot provide the names,
+     * which differs from an empty array of names.
+     *
+     * The flag changes the generated bindings, so projects that share them, such as the apps of a pnpm workspace,
+     * must set it alike.
+     *
+     * @defaultValue `false`: such a result is an empty array when C gives NULL, or an empty `Uint8Array` for a
+     * `GByteArray`
+     */
+    v3NullArrayReturns?: boolean | undefined;
+};
+
+type McpSettings = {
+    tools: string[];
+    isReadOnly: boolean;
+};
 
 /** Configuration reduced to the values the app runtime and the build need, with paths already resolved. */
 type ResolvedConfig = {
     /** The GApplication identifier the app registers under. */
     applicationId: string;
+    /** The gettext domain: the one the project's `package.json` declares, or the `applicationId` production builds use. */
+    translationDomain: string;
     /** React Compiler options for the build, or `null` when the compiler is disabled. */
     reactCompiler: ResolvedReactCompilerOptions | null;
     /**
@@ -50,98 +441,63 @@ type ResolvedConfig = {
      * `notify` stays suppressed only for the property being written.
      */
     userEventSignals: Record<string, string[]>;
+    /** The `future` flags, each resolved to whether it is on. */
+    future: {
+        v3ControlledRestore: boolean;
+        v3SettingWriteErrors: boolean;
+        v3ToastShowErrors: boolean;
+        v3StyleManagerElementErrors: boolean;
+        v3CollectWrappers: boolean;
+        v3UntouchedEnvironment: boolean;
+        v3SignalHandlerArguments: boolean;
+        v3InterfaceMethodPrecedence: boolean;
+        v3NullArrayReturns: boolean;
+    };
     /** Path of the module exporting per-element configs, or `null` when none is configured. */
     elements: string | null;
     /** GLib type names of the elements marked `isLazy`, whose GObject their parent container creates. */
     lazyElements: string[];
 };
 
-const LIBRARIES_WILDCARD = "*";
 const APPLICATION_ID_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)+$/;
 const APPLICATION_ID_MAX_LENGTH = 255;
+const LIBRARY_APPLICATION_ID = "org.gtkx.Library";
+const IMPLICIT_LIBRARIES: Set<string> = new Set(["Adw-1", "Gtk-4.0"]);
 /** Compilation modes `babel-plugin-react-compiler` accepts. */
 const COMPILATION_MODES = ["infer", "syntax", "annotation", "all"] as const;
 /** Panic thresholds `babel-plugin-react-compiler` accepts. */
 const PANIC_THRESHOLDS = ["none", "critical_errors", "all_errors"] as const;
 const REACT_COMPILER_TARGET = "19";
-const COMPILATION_MODE_SET: Set<string> = new Set(COMPILATION_MODES);
-const PANIC_THRESHOLD_SET: Set<string> = new Set(PANIC_THRESHOLDS);
 
-const librariesSchema = z.custom<typeof LIBRARIES_WILDCARD | string[]>().check((ctx) => {
-    const value = ctx.value;
+const librarySchema = girLibrary('must be of the form "Name-Version", such as "Adw-1"').refine(
+    (library) => !IMPLICIT_LIBRARIES.has(library),
+    { error: "is bound implicitly; remove it" },
+);
 
-    if (value === LIBRARIES_WILDCARD) {
-        return;
-    }
+const librariesSchema = z
+    .array(librarySchema, { error: "must be a non-empty string array or omitted" })
+    .min(1, { error: "must be a non-empty string array or omitted" });
 
-    if (!Array.isArray(value) || value.length === 0) {
-        ctx.issues.push(rawIssue(value, [], `must be "${LIBRARIES_WILDCARD}", a non-empty string array, or omitted`));
+const isValidApplicationId = (applicationId: string): boolean =>
+    applicationId.length <= APPLICATION_ID_MAX_LENGTH && APPLICATION_ID_PATTERN.test(applicationId);
 
-        return;
-    }
+const applicationIdSchema = z
+    .string({
+        error: (issue) =>
+            issue.input === undefined
+                ? 'is required to run, build or deploy an application, such as "org.example.MyApp"'
+                : "must satisfy g_application_id_is_valid",
+    })
+    .refine(isValidApplicationId, {
+        error: 'must satisfy g_application_id_is_valid, such as "org.example.MyApp"',
+    });
 
-    for (const [index, entry] of value.entries()) {
-        ctx.issues.push(...libraryEntryIssues(value, index, entry));
-    }
-});
+const reactCompilerOptionsSchema = z.strictObject({
+    compilationMode: z.enum(COMPILATION_MODES).optional(),
+    panicThreshold: z.enum(PANIC_THRESHOLDS).optional(),
+}) satisfies z.ZodType<ReactCompilerOptions>;
 
-const applicationIdSchema = z.custom<string>().check((ctx) => {
-    const value = ctx.value;
-
-    if (typeof value !== "string" || !isValidApplicationId(value)) {
-        ctx.issues.push(
-            rawIssue(
-                value,
-                [],
-                `invalid \`applicationId\` "${value}", must satisfy g_application_id_is_valid ` +
-                '(e.g. "org.example.MyApp")',
-                true,
-            ),
-        );
-    }
-});
-
-const reactCompilerSchema = z.custom<boolean | ReactCompilerOptions>().check((ctx) => {
-    const value = ctx.value;
-
-    if (typeof value === "boolean") {
-        return;
-    }
-
-    if (!isRecord(value)) {
-        ctx.issues.push(rawIssue(value, [], "must be a boolean or an options object"));
-
-        return;
-    }
-
-    const compilationMode = value.compilationMode;
-
-    if (!isValidReactCompilerOption(compilationMode, COMPILATION_MODE_SET)) {
-        ctx.issues.push(
-            rawIssue(
-                value,
-                [],
-                `invalid \`reactCompiler.compilationMode\` "${String(compilationMode)}", ` +
-                `must be one of ${COMPILATION_MODES.join(", ")}`,
-                true,
-            ),
-        );
-    }
-
-    const panicThreshold = value.panicThreshold;
-
-    if (!isValidReactCompilerOption(panicThreshold, PANIC_THRESHOLD_SET)) {
-        ctx.issues.push(
-            rawIssue(
-                value,
-                [],
-                `invalid \`reactCompiler.panicThreshold\` "${String(panicThreshold)}", ` +
-                `must be one of ${PANIC_THRESHOLDS.join(", ")}`,
-                true,
-            ),
-        );
-    }
-});
+const reactCompilerSchema = z.union([z.boolean(), reactCompilerOptionsSchema]);
 
 const userEventSignalsSchema = z.record(
     z.string(),
@@ -154,18 +510,24 @@ const userEventSignalsSchema = z.record(
     { error: "must be a record of GLib type names to signal name arrays" },
 );
 
-const moduleExportSchema = z.object(
+const moduleExportSchema = z.strictObject(
     {
         module: z.string({ error: "must be a module specifier" }).min(1, { error: "must be a module specifier" }),
         export: z.string({ error: "must be an export name" }).min(1, { error: "must be an export name" }),
     },
     { error: "must be a { module, export } object" },
-);
+) satisfies z.ZodType<ModuleExport>;
 
-const elementConfigSchema = z.object({
+const elementPropsSchema = moduleExportSchema.extend({
+    composition: z.enum(["factory", "intersection"]).optional(),
+    constructOnly: z.array(z.string()).optional(),
+}) satisfies z.ZodType<ElementPropsExport>;
+
+const elementConfigSchema = z.strictObject({
     component: moduleExportSchema.optional(),
-    props: moduleExportSchema.optional(),
+    props: elementPropsSchema.optional(),
     isLazy: z.boolean({ error: "must be a boolean" }).optional(),
+    acceptedChildTypes: z.array(z.string()).optional(),
     omittedProps: z
         .array(
             z.string({ error: "must be a non-empty property name" }).min(1, {
@@ -174,69 +536,87 @@ const elementConfigSchema = z.object({
             { error: "must be an array of property names" },
         )
         .optional(),
-});
+}) satisfies z.ZodType<ElementConfigOptions>;
 
-const elementsSchema = z.object({
+const elementsSchema = z.strictObject({
     behaviors: z
         .string({ error: "must be a path to a module exporting element behaviors" })
         .min(1, { error: "must be a path to a module exporting element behaviors" })
         .optional(),
     config: z.record(z.string(), elementConfigSchema).optional(),
+}) satisfies z.ZodType<ElementsOptions>;
+
+const agentsSchema = z.strictObject({
+    rules: z.boolean({ error: "must be a boolean" }).optional(),
+    reference: z.boolean({ error: "must be a boolean" }).optional(),
+}) satisfies z.ZodType<AgentsOptions>;
+
+const mcpSchema = z.strictObject({
+    tools: z
+        .array(z.string({ error: "must be a tool name pattern" }).min(1, { error: "must be a tool name pattern" }), {
+            error: "must be an array of tool name patterns",
+        })
+        .optional(),
+    readOnly: z.boolean({ error: "must be a boolean" }).optional(),
+}) satisfies z.ZodType<McpOptions>;
+
+const futureSchema = z.strictObject({
+    v3ControlledRestore: z.boolean({ error: "must be a boolean" }).optional(),
+    v3SettingWriteErrors: z.boolean({ error: "must be a boolean" }).optional(),
+    v3ToastShowErrors: z.boolean({ error: "must be a boolean" }).optional(),
+    v3StyleManagerElementErrors: z.boolean({ error: "must be a boolean" }).optional(),
+    v3CollectWrappers: z.boolean({ error: "must be a boolean" }).optional(),
+    v3UntouchedEnvironment: z.boolean({ error: "must be a boolean" }).optional(),
+    v3SignalHandlerArguments: z.boolean({ error: "must be a boolean" }).optional(),
+    v3InterfaceMethodPrecedence: z.boolean({ error: "must be a boolean" }).optional(),
+    v3NullArrayReturns: z.boolean({ error: "must be a boolean" }).optional(),
+}) satisfies z.ZodType<FutureOptions>;
+
+const graduatedFutureSchema = futureSchema.extend({
+    v2ByteArrays: z.literal(true, { error: "can only be true; remove the flag" }).optional(),
+    v2ValueReturns: z.literal(true, { error: "can only be true; remove the flag" }).optional(),
+    v2FinishResults: z.literal(true, { error: "can only be true; remove the flag" }).optional(),
+    v2InoutReturns: z.literal(true, { error: "can only be true; remove the flag" }).optional(),
+    v2ResourceImports: z.literal(true, { error: "can only be true; remove the flag" }).optional(),
+    v2DefaultLibraries: z.literal(true, { error: "can only be true; remove the flag" }).optional(),
+    v2TreeShaking: z.literal(true, { error: "can only be true; remove the flag" }).optional(),
 });
 
-const futureSchema = z.object({
-    v2ByteArrays: z.boolean({ error: "must be a boolean" }).optional(),
-    v2ValueReturns: z.boolean({ error: "must be a boolean" }).optional(),
-    v2FinishResults: z.boolean({ error: "must be a boolean" }).optional(),
-    v2InoutReturns: z.boolean({ error: "must be a boolean" }).optional(),
-});
+const deprecationsSchema = z.strictObject({
+    silence: z
+        .array(z.never({ error: "does not name a current deprecation" }), {
+            error: "must be an array of current deprecation ids",
+        })
+        .optional(),
+}) satisfies z.ZodType<DeprecationsOptions>;
 
-/** Schema every `gtkx.config.ts` is validated against, and the source of the {@link Config} type. */
-const configSchema = z.object({
-    future: futureSchema.optional(),
+/** Schema every `gtkx.config.ts` is validated against. */
+const configSchema = z.strictObject({
     libraries: librariesSchema.optional(),
     girPath: z.array(z.string(), { error: "must be an array of strings if provided" }).optional(),
-    applicationId: applicationIdSchema,
+    settingsSchemas: textList("schema id", "must be an array of schema ids if provided").optional(),
+    applicationId: applicationIdSchema.optional(),
     reactCompiler: reactCompilerSchema.optional(),
     codegen: z.boolean({ error: "must be a boolean" }).optional(),
     userEventSignals: userEventSignalsSchema.optional(),
     elements: elementsSchema.optional(),
+    applicationIcon: text("must be a path to an icon theme directory or a single icon file").optional(),
     deploy: deploySchema.optional(),
-});
+    agents: agentsSchema.optional(),
+    mcp: mcpSchema.optional(),
+    deprecations: deprecationsSchema.optional(),
+    future: futureSchema.optional(),
+}) satisfies z.ZodType<Config>;
 
 /**
  * Returns the given configuration unchanged, typed as {@link Config}, so `gtkx.config.ts` gets
  * autocompletion and type checking.
  */
 const defineConfig: DefineConfig<Config> = createDefineConfig<Config>();
-
-const libraryEntryIssues = (value: unknown[], index: number, entry: unknown): ReturnType<typeof rawIssue>[] => {
-    if (typeof entry === "string" && isGirLibrary(entry)) {
-        return [];
-    }
-
-    if (entry === LIBRARIES_WILDCARD) {
-        const message =
-            `to generate every library, set \`libraries: "${LIBRARIES_WILDCARD}"\` as a bare string, ` +
-            "not an array entry";
-
-        return [rawIssue(value, [index], message, true)];
-    }
-
-    const message =
-        `invalid library identifier "${String(entry)}", must be of the form "Name-Version" ` +
-        '(e.g. "Gtk-4.0")';
-
-    return [rawIssue(value, [index], message, true)];
-};
-
-const isValidApplicationId = (applicationId: string): boolean => {
-    if (applicationId.length === 0 || applicationId.length > APPLICATION_ID_MAX_LENGTH) {
-        return false;
-    }
-
-    return APPLICATION_ID_PATTERN.test(applicationId);
-};
+const validationSchema = configSchema.extend({
+    applicationId: applicationIdSchema,
+    future: graduatedFutureSchema.optional(),
+});
 
 const resolveReactCompilerOptions = (setting: Config["reactCompiler"]): ResolvedReactCompilerOptions | null => {
     if (setting === false) {
@@ -245,22 +625,36 @@ const resolveReactCompilerOptions = (setting: Config["reactCompiler"]): Resolved
 
     const overrides = setting === undefined || setting === true ? {} : setting;
 
-    return { ...overrides, target: REACT_COMPILER_TARGET };
+    return {
+        ...(overrides.compilationMode !== undefined && { compilationMode: overrides.compilationMode }),
+        ...(overrides.panicThreshold !== undefined && { panicThreshold: overrides.panicThreshold }),
+        target: REACT_COMPILER_TARGET,
+    };
 };
 
-const isValidReactCompilerOption = (value: unknown, allowed: Set<string>): boolean =>
-    value === undefined || (typeof value === "string" && allowed.has(value));
-
-const validateConfig = (config: Config): void => {
-    const result = configSchema.safeParse(config);
+const validateConfig: (config: unknown, configFile?: string) => asserts config is ApplicationConfig = (
+    config,
+    configFile,
+) => {
+    const result = validationSchema.safeParse(config);
 
     if (!result.success) {
-        throw configError(result.error);
+        throw configError(result.error, configFile);
     }
 };
 
+const graduatedFutureKeys = (config: unknown): string[] => {
+    if (!isRecord(config) || !isRecord(config.future)) {
+        return [];
+    }
+
+    return Object.keys(config.future)
+        .filter((key) => !Object.hasOwn(futureSchema.shape, key))
+        .toSorted((first, second) => first.localeCompare(second));
+};
+
 /**
- * Deep-merges two configurations. `override` wins over `base` on conflicting scalar and object keys, while
+ * Deep-merges a configuration over a base. `override` wins over `base` on conflicting scalar and object keys, while
  * arrays are concatenated with the `override` entries first.
  */
 const mergeConfig = (base: Config, override: Config): Config => defu(override, base);
@@ -280,7 +674,7 @@ const resolveLazyElements = (elements: Config["elements"]): string[] =>
 
 const elementEntryValues = <T>(
     elements: Config["elements"],
-    pick: (entry: ElementConfigEntry) => T | undefined,
+    pick: (entry: ElementConfigOptions) => T | undefined,
 ): Record<string, T> =>
     Object.fromEntries(
         Object.entries(elements?.config ?? {}).flatMap(([type, entry]) => {
@@ -290,35 +684,82 @@ const elementEntryValues = <T>(
         }),
     );
 
-const resolveElementComponents = (elements: Config["elements"]): Record<string, ModuleExport> =>
-    elementEntryValues(elements, (entry) => entry.component);
+const resolveModuleSpecifier = <T extends { module: string }>(reference: T, root: string): T =>
+    reference.module.startsWith("./") || reference.module.startsWith("../")
+        ? { ...reference, module: resolve(root, reference.module) }
+        : reference;
 
-const resolveElementProps = (elements: Config["elements"]): Record<string, ModuleExport> =>
-    elementEntryValues(elements, (entry) => entry.props);
+const resolveElementComponents = (elements: Config["elements"], root: string): Record<string, ModuleExport> =>
+    elementEntryValues(elements, (entry) => entry.component && resolveModuleSpecifier(entry.component, root));
+
+const resolveElementProps = (elements: Config["elements"], root: string): Record<string, ElementPropsExport> =>
+    elementEntryValues(elements, (entry) => entry.props && resolveModuleSpecifier(entry.props, root));
+
+const resolveAcceptedChildTypes = (elements: Config["elements"]): Record<string, string[]> =>
+    elementEntryValues(elements, (entry) => entry.acceptedChildTypes);
 
 const resolveOmittedProps = (elements: Config["elements"]): Record<string, string[]> =>
     elementEntryValues(elements, (entry) => entry.omittedProps);
 
-const resolveConfig = (config: Config, root?: string): ResolvedConfig => ({
+const isAgentRulesEnabled = (config: Config, isApplication: boolean): boolean => config.agents?.rules ?? isApplication;
+const isAgentReferenceEnabled = (config: Config, isApplication: boolean): boolean =>
+    config.agents?.reference ?? isApplication;
+
+const resolveMcpSettings = (config: Config): McpSettings => ({
+    tools: config.mcp?.tools ?? [],
+    isReadOnly: config.mcp?.readOnly === true,
+});
+
+const resolveConfig = (config: ApplicationConfig, translationDomain: string, root?: string): ResolvedConfig => ({
     applicationId: config.applicationId,
+    translationDomain,
     reactCompiler: resolveReactCompilerOptions(config.reactCompiler),
     userEventSignals: resolveUserEventSignals(config.userEventSignals),
+    future: {
+        v3ControlledRestore: config.future?.v3ControlledRestore === true,
+        v3SettingWriteErrors: config.future?.v3SettingWriteErrors === true,
+        v3ToastShowErrors: config.future?.v3ToastShowErrors === true,
+        v3StyleManagerElementErrors: config.future?.v3StyleManagerElementErrors === true,
+        v3CollectWrappers: config.future?.v3CollectWrappers === true,
+        v3UntouchedEnvironment: config.future?.v3UntouchedEnvironment === true,
+        v3SignalHandlerArguments: config.future?.v3SignalHandlerArguments === true,
+        v3InterfaceMethodPrecedence: config.future?.v3InterfaceMethodPrecedence === true,
+        v3NullArrayReturns: config.future?.v3NullArrayReturns === true,
+    },
     elements: resolveElementsModule(config.elements?.behaviors, root),
     lazyElements: resolveLazyElements(config.elements),
 });
 
 export {
+    configSchema,
     APPLICATION_ID_MAX_LENGTH,
+    LIBRARY_APPLICATION_ID,
     defineConfig,
+    isAgentReferenceEnabled,
+    isAgentRulesEnabled,
     isValidApplicationId,
+    graduatedFutureKeys,
     validateConfig,
     mergeConfig,
     resolveLazyElements,
     resolveElementComponents,
     resolveElementProps,
+    resolveAcceptedChildTypes,
+    resolveMcpSettings,
     resolveOmittedProps,
     resolveConfig,
+    type AgentsOptions,
+    type DeprecationsOptions,
+    type ElementsOptions,
+    type FutureOptions,
+    type McpOptions,
+    type McpSettings,
+    type ReactCompilerOptions,
     type ResolvedReactCompilerOptions,
+    type ApplicationConfig,
     type Config,
+    type ElementConfigOptions,
+    type ElementPropsExport,
+    type ModuleExport,
     type ResolvedConfig,
 };

@@ -1,80 +1,62 @@
-import { sortStrings } from "@gtkx/utils";
+import { isRecord, sortStrings } from "@gtkx/utils";
 import { join } from "node:path";
 import type { GirNamespace } from "../../gir/namespace.js";
-import { arrayGuard, hasFields, isString, recordGuard } from "../../guards.js";
+import { getNamespace } from "../../gir/libraries.js";
+import { arrayGuard, hasFields, isString } from "../../guards.js";
 import { readJsonFile } from "../../json.js";
 
-/** What a generated `@gtkx/gi` store binds, and the library releases it was generated against. */
+/** What a generated `@gtkx/gi` store binds. */
 type GeneratedLibraries = {
     /** GIR identifiers the store binds, such as `Gtk-4.0`, expanded from the project's `libraries`. */
     libraries: string[];
     /**
-     * `MAJOR.MINOR` release, keyed by GIR identifier. A library whose GIR declares no `MAJOR_VERSION`
-     * and `MINOR_VERSION` is absent, so an entry is present only for those that name their release.
+     * Shared libraries each bound GIR library loads, keyed by GIR identifier, from the `shared-library` attribute of
+     * its GIR or, without one, from its typelib, such as `libgtk-4.so.1` for `Gtk-4.0`. Absent from stores generated
+     * before GTKX recorded them.
      */
-    versions: Record<string, string>;
+    sharedLibraries?: Record<string, string[]> | undefined;
 };
 
 const LIBRARIES_FILENAME = "libraries.json";
-const MAJOR_CONSTANT = "MAJOR_VERSION";
-const MINOR_CONSTANT = "MINOR_VERSION";
-const DIGITS = /^\d+$/;
+const SHARED_LIBRARY_SEPARATOR = ",";
 
-const constantValue = (namespace: GirNamespace, name: string): string | undefined => {
-    const constant = namespace.constants.find((entry) => entry.name === name);
-
-    return constant !== undefined && DIGITS.test(constant.value) ? constant.value : undefined;
-};
-
-const namespaceVersion = (namespace: GirNamespace): string | undefined => {
-    const major = constantValue(namespace, MAJOR_CONSTANT);
-    const minor = constantValue(namespace, MINOR_CONSTANT);
-
-    return major === undefined || minor === undefined ? undefined : `${major}.${minor}`;
-};
-
-const getNamespaceName = (library: string): string => {
-    const separator = library.indexOf("-");
-
-    return separator === -1 ? library : library.slice(0, separator);
-};
+const sharedLibrariesOf = (namespace: GirNamespace | undefined): string[] =>
+    (namespace?.sharedLibrary ?? "")
+        .split(SHARED_LIBRARY_SEPARATOR)
+        .map((soname) => soname.trim())
+        .filter((soname) => soname.length > 0);
 
 const collectGeneratedLibraries = (
-    namespaces: Map<string, GirNamespace>,
     libraries: string[],
+    namespaces: ReadonlyMap<string, GirNamespace>,
 ): GeneratedLibraries => {
     const sorted = sortStrings(libraries);
-    const versions: Record<string, string> = {};
 
-    for (const library of sorted) {
-        const namespace = namespaces.get(getNamespaceName(library));
-        const version = namespace === undefined ? undefined : namespaceVersion(namespace);
-
-        if (version !== undefined) {
-            versions[library] = version;
-        }
-    }
-
-    return { libraries: sorted, versions };
+    return {
+        libraries: sorted,
+        sharedLibraries: Object.fromEntries(
+            sorted.map((library) => [library, sharedLibrariesOf(namespaces.get(getNamespace(library)))]),
+        ),
+    };
 };
 
-const renderGeneratedLibraries = (generated: GeneratedLibraries): string =>
-    `${JSON.stringify(generated, null, 2)}\n`;
+const renderGeneratedLibraries = (generated: GeneratedLibraries): string => `${JSON.stringify(generated, null, 2)}\n`;
+
+const isSharedLibraries = (value: unknown): value is Record<string, string[]> | undefined =>
+    value === undefined || (isRecord(value) && Object.values(value).every(arrayGuard(isString)));
 
 const isGeneratedLibraries = (value: unknown): value is GeneratedLibraries =>
     hasFields<GeneratedLibraries>(value, {
         libraries: arrayGuard(isString),
-        versions: recordGuard(isString),
+        sharedLibraries: isSharedLibraries,
     });
 
 /**
- * Reads which GIR libraries a generated `@gtkx/gi` store binds and which release of each its GIR declared,
- * out of the inventory codegen writes into the store. Answers "what does this project bind, and how new does
- * the installed library have to be" without parsing a `.gir` file or querying pkg-config.
+ * Reads the GIR library inventory written into a generated GI store.
  *
- * @param giStoreDir The gi store directory, as given by `resolveStore(projectRoot).gi.storeDir`.
- * @returns What the store recorded, or null when it holds no inventory codegen wrote, which covers an absent,
- * unreadable, unparseable and structurally foreign store file alike.
+ * @param giStoreDir Generated GI store directory.
+ * @returns The recorded libraries, or null if the inventory is absent, unreadable, unparseable,
+ * or has an unrecognized structure.
  */
 const readGeneratedLibraries = (giStoreDir: string): GeneratedLibraries | null => {
     const parsed = readJsonFile(join(giStoreDir, LIBRARIES_FILENAME));

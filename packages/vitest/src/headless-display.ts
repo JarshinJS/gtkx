@@ -1,16 +1,37 @@
-import { resolveExecutable, spawnWithParentDeathSignal } from "@gtkx/utils";
-import { type ChildProcess, spawnSync } from "node:child_process";
-import { chmodSync, createWriteStream, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { Socket } from "node:net";
+import {
+    cleanupDirectoryIdentity,
+    type ExternalTool,
+    HEADLESS_DISPLAY_TOOLS,
+    isProcessAlive,
+    missingToolLines,
+    readProcessIdentity,
+    tryResolveExecutable,
+} from "@gtkx/utils";
+import { type ChildProcess, spawn } from "node:child_process";
+import {
+    chmodSync,
+    closeSync,
+    existsSync,
+    mkdtempSync,
+    openSync,
+    renameSync,
+    rmSync,
+    writeFileSync,
+    writeSync,
+} from "node:fs";
+import { connect, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+    createBusConfig,
+    createHeadlessRuntimeMarker,
+    createSwayConfig,
+    HEADLESS_HELPER_ENV,
+    HEADLESS_RUNTIME_MARKER,
+} from "./headless-config.ts";
 import { startNotificationService } from "./notification-service.ts";
+import { type HeadlessRuntime, stopHeadlessRuntime } from "./reap-headless-displays.ts";
 import { startVirtualSeat } from "./virtual-seat.ts";
-
-/**
- * Wayland compositors that can back a headless display.
- */
-type CompositorId = "sway" | "weston";
 
 /**
  * Settings for the per-worker headless Wayland display.
@@ -18,114 +39,54 @@ type CompositorId = "sway" | "weston";
 type HeadlessOptions = {
     /** Output resolution as a "WIDTHxHEIGHT" string, for example "1024x768". */
     size: string;
-    /** Wayland compositor used to back the headless display. */
-    compositor: CompositorId;
 };
 
 type EnvSnapshot = Record<string, string | undefined>;
 
-type CompositorDescriptor = {
-    socket: string;
-    env: Record<string, string>;
-    requiresVirtualSeat: boolean;
-    start: (runtimeDir: string, width: string, height: string) => ChildProcess;
-};
+type HeadlessExecutables = Record<keyof typeof HEADLESS_DISPLAY_TOOLS, string>;
 
-type SpawnedCompositor = {
-    child: ChildProcess;
-    socket: string;
-    requiresVirtualSeat: boolean;
-};
-
-type WaitForSocketOptions = {
+type ChildMonitor = {
     label: string;
-    timeout?: number;
-    child?: ChildProcess;
-    signal?: AbortSignal;
-};
-
-type StderrCapture = {
+    path: string;
     read: () => string;
+    failure: () => string | undefined;
+    isRunning: () => boolean;
+    subscribe: (notify: (failure: string) => void) => () => void;
     stop: () => void;
 };
 
-type ChildHandlers = {
-    exit: (code: number | null, signal: NodeJS.Signals | null) => void;
-    error: (cause: Error) => void;
+type WaitForSocketsOptions = {
+    monitors: ChildMonitor[];
+    timeout?: number;
 };
 
 type DisplaySockets = {
-    compositor: SpawnedCompositor;
-    compositorSocketPath: string;
-    busChild: ChildProcess;
-    busSocketPath: string;
+    compositorMonitor: ChildMonitor;
+    busMonitor: ChildMonitor;
 };
 
-type SocketWatch = {
-    path: string;
-    options: WaitForSocketOptions;
+type CapturedStderr = {
+    chunks: string[];
+    logPath: string;
+    stop: () => void;
+};
+
+type SocketsWatch = {
+    options: WaitForSocketsOptions;
     resolve: () => void;
     reject: (error: Error) => void;
 };
 
 const DEFAULT_HEADLESS_SIZE = "1024x768";
-const DEFAULT_HEADLESS_COMPOSITOR: CompositorId = "sway";
+const HEADLESS_SIZE_PATTERN = /^[1-9]\d*x[1-9]\d*$/;
+const COMPOSITOR_SOCKET = "wayland-1";
 
-const BUS_CONFIG_DOCTYPE =
-    '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN" ' +
-    '"https://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">';
-
-const hasWestonFakeSeat = createWestonFakeSeatProbe();
-
-const compositorRegistry: Record<CompositorId, CompositorDescriptor> = {
-    sway: {
-        socket: "wayland-1",
-        requiresVirtualSeat: true,
-        env: {
-            WLR_BACKENDS: "headless",
-            WLR_RENDERER: "pixman",
-            WLR_RENDERER_ALLOW_SOFTWARE: "1",
-            WLR_LIBINPUT_NO_DEVICES: "1",
-            WLR_HEADLESS_OUTPUTS: "1",
-        },
-        start: (runtimeDir, width, height) => {
-            const configPath = join(runtimeDir, "sway.conf");
-
-            writeFileSync(
-                configPath,
-                [
-                    "xwayland disable",
-                    "default_border none",
-                    "default_floating_border none",
-                    `output HEADLESS-1 resolution ${width}x${height}`,
-                    "output HEADLESS-1 bg #000000 solid_color",
-                    'for_window [app_id=".*"] floating enable, border none',
-                    'for_window [title=".*"] floating enable, border none',
-                    "",
-                ].join("\n"),
-            );
-
-            return spawnWithParentDeathSignal("sway", ["-c", configPath], { stdio: ["ignore", "ignore", "pipe"] });
-        },
-    },
-    weston: {
-        socket: "wayland-0",
-        requiresVirtualSeat: false,
-        env: {},
-        start: (_runtimeDir, width, height) =>
-            spawnWithParentDeathSignal(
-                "weston",
-                [
-                    "--backend=headless",
-                    "--renderer=pixman",
-                    ...(hasWestonFakeSeat() ? ["--fake-seat"] : []),
-                    `--width=${width}`,
-                    `--height=${height}`,
-                    "--socket=wayland-0",
-                ],
-                { stdio: ["ignore", "ignore", "pipe"] },
-            ),
-    },
+const COMPOSITOR_ENV = {
+    WLR_BACKENDS: "headless",
+    WLR_RENDERER: "pixman",
+    WLR_RENDERER_ALLOW_SOFTWARE: "1",
+    WLR_LIBINPUT_NO_DEVICES: "1",
+    WLR_HEADLESS_OUTPUTS: "1",
 };
 
 const STATIC_HEADLESS_ENV = {
@@ -141,10 +102,15 @@ const STATIC_HEADLESS_ENV = {
     ALSOFT_LOGLEVEL: "0",
 };
 
-const resolveHeadlessOptions = (provided: Partial<HeadlessOptions>): HeadlessOptions => ({
-    size: provided.size ?? DEFAULT_HEADLESS_SIZE,
-    compositor: provided.compositor ?? DEFAULT_HEADLESS_COMPOSITOR,
-});
+const resolveHeadlessOptions = (provided: Partial<HeadlessOptions>): HeadlessOptions => {
+    const size = provided.size ?? DEFAULT_HEADLESS_SIZE;
+
+    if (!HEADLESS_SIZE_PATTERN.test(size)) {
+        throw new Error(`Invalid headless display size: ${size}`);
+    }
+
+    return { size };
+};
 
 const applyEnv = (snapshot: EnvSnapshot, values: Record<string, string>): void => {
     for (const [name, value] of Object.entries(values)) {
@@ -166,21 +132,6 @@ const restoreEnv = (snapshot: EnvSnapshot): void => {
     }
 };
 
-function createWestonFakeSeatProbe(): () => boolean {
-    let isSupported: boolean | undefined;
-
-    return () => {
-        if (isSupported === undefined) {
-            const help = spawnSync(resolveExecutable("weston"), ["--help"], { encoding: "utf8" });
-            isSupported = `${help.stdout}${help.stderr}`.includes("--fake-seat");
-        }
-
-        return isSupported;
-    };
-}
-
-const isCompositorId = (value: string): value is CompositorId => Object.hasOwn(compositorRegistry, value);
-
 const readHeadlessOptions = (params: URLSearchParams): Partial<HeadlessOptions> => {
     const options: Partial<HeadlessOptions> = {};
     const size = params.get("size");
@@ -189,64 +140,93 @@ const readHeadlessOptions = (params: URLSearchParams): Partial<HeadlessOptions> 
         options.size = size;
     }
 
-    const compositor = params.get("compositor");
-
-    if (compositor !== null && isCompositorId(compositor)) {
-        options.compositor = compositor;
-    }
-
     return options;
 };
 
-const startCompositor = (runtimeDir: string, options: HeadlessOptions, env: EnvSnapshot): SpawnedCompositor => {
-    const descriptor = compositorRegistry[options.compositor];
-    const [width = "", height = ""] = options.size.split("x", 2);
-    applyEnv(env, descriptor.env);
+const missingToolsMessage = (missing: ExternalTool[]): string =>
+    ["GTKX cannot start a headless display without these tools:", "", ...missingToolLines(missing)].join("\n");
 
-    return {
-        child: descriptor.start(runtimeDir, width, height),
-        socket: descriptor.socket,
-        requiresVirtualSeat: descriptor.requiresVirtualSeat,
-    };
+const resolveHeadlessExecutables = (): HeadlessExecutables => {
+    const compositor = tryResolveExecutable(HEADLESS_DISPLAY_TOOLS.compositor.command);
+    const bus = tryResolveExecutable(HEADLESS_DISPLAY_TOOLS.bus.command);
+
+    if (compositor === undefined || bus === undefined) {
+        throw new Error(
+            missingToolsMessage([
+                ...(compositor === undefined ? [HEADLESS_DISPLAY_TOOLS.compositor] : []),
+                ...(bus === undefined ? [HEADLESS_DISPLAY_TOOLS.bus] : []),
+            ]),
+        );
+    }
+
+    return { bus, compositor };
 };
 
-const noVirtualSeat = (): void => undefined;
+const startCompositor = (executable: string, runtimeDir: string, options: HeadlessOptions): ChildProcess => {
+    const [width = "", height = ""] = options.size.split("x", 2);
+    const configPath = join(runtimeDir, "sway.conf");
+    writeFileSync(configPath, createSwayConfig(width, height));
 
-const attachVirtualSeat = (compositor: SpawnedCompositor, socketPath: string): Promise<() => void> =>
-    compositor.requiresVirtualSeat ? startVirtualSeat(socketPath) : Promise.resolve(noVirtualSeat);
+    return spawn(executable, ["-c", configPath], {
+        detached: true,
+        stdio: ["ignore", "ignore", "pipe"],
+        env: { ...process.env, [HEADLESS_HELPER_ENV]: runtimeDir },
+    });
+};
+
+const noop = (): void => undefined;
 
 const writeBusConfig = (busConfigPath: string, busSocketPath: string): void => {
-    writeFileSync(
-        busConfigPath,
-        [
-            BUS_CONFIG_DOCTYPE,
-            "<busconfig>",
-            "  <type>session</type>",
-            `  <listen>unix:path=${busSocketPath}</listen>`,
-            "  <auth>EXTERNAL</auth>",
-            '  <policy context="default">',
-            '    <allow send_destination="*" eavesdrop="true"/>',
-            '    <allow eavesdrop="true"/>',
-            '    <allow own="*"/>',
-            "  </policy>",
-            "</busconfig>",
-        ].join("\n"),
-    );
+    writeFileSync(busConfigPath, createBusConfig(busSocketPath));
 };
 
-const captureStderr = (child: ChildProcess | undefined): StderrCapture => {
-    const stderr = child?.stderr ?? null;
-    let log = "";
-    stderr?.setEncoding("utf8");
+const exitedMessage = (label: string, path: string, code: number | null, signal: NodeJS.Signals | null): string =>
+    `${label} exited (code ${String(code)}, signal ${signal ?? "null"}) before ${path} appeared`;
 
-    stderr?.on("data", (chunk: string) => {
+const monitorChild = (child: ChildProcess, label: string, path: string): ChildMonitor => {
+    const stderr = child.stderr;
+    const subscribers: Set<(failure: string) => void> = new Set();
+    let log = "";
+    let failure: string | undefined;
+
+    const onData = (chunk: string): void => {
         log += chunk;
+    };
+
+    stderr?.setEncoding("utf8");
+    stderr?.on("data", onData);
+
+    const record = (cause: string): void => {
+        failure ??= cause;
+
+        for (const notify of subscribers) {
+            notify(cause);
+        }
+    };
+
+    child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+        record(`${exitedMessage(label, path, code, signal)}\n${log}`);
+    });
+
+    child.on("error", (cause: Error) => {
+        record(`${label} failed to spawn before ${path} appeared: ${cause.message}\n${log}`);
     });
 
     return {
+        label,
+        path,
         read: () => log,
+        failure: () => failure,
+        isRunning: () => child.exitCode === null && child.signalCode === null && isProcessAlive(child.pid),
+        subscribe: (notify) => {
+            subscribers.add(notify);
+
+            return (): void => {
+                subscribers.delete(notify);
+            };
+        },
         stop: () => {
-            stderr?.removeAllListeners("data");
+            stderr?.removeListener("data", onData);
             stderr?.resume();
 
             if (stderr instanceof Socket) {
@@ -256,19 +236,6 @@ const captureStderr = (child: ChildProcess | undefined): StderrCapture => {
     };
 };
 
-const trackChild = (child: ChildProcess, handlers: ChildHandlers): (() => void) => {
-    child.on("close", handlers.exit);
-    child.on("error", handlers.error);
-
-    return () => {
-        child.removeListener("close", handlers.exit);
-        child.removeListener("error", handlers.error);
-    };
-};
-
-const exitedMessage = (label: string, path: string, code: number | null, signal: NodeJS.Signals | null): string =>
-    `${label} exited (code ${String(code)}, signal ${signal ?? "null"}) before ${path} appeared`;
-
 const runCleanups = (cleanups: (() => void)[]): void => {
     for (const cleanup of cleanups) {
         cleanup();
@@ -277,38 +244,34 @@ const runCleanups = (cleanups: (() => void)[]): void => {
     cleanups.length = 0;
 };
 
-const pollForPath = (path: string, onFound: () => void): NodeJS.Timeout =>
-    setInterval(() => {
-        if (existsSync(path)) {
-            onFound();
+const isMonitorReady = (monitor: ChildMonitor): boolean => monitor.isRunning() && existsSync(monitor.path);
+
+const pendingMonitors = (monitors: ChildMonitor[]): ChildMonitor[] =>
+    monitors.filter((monitor) => !isMonitorReady(monitor));
+
+const isEveryMonitorReady = (monitors: ChildMonitor[]): boolean => monitors.every(isMonitorReady);
+
+const firstFailure = (monitors: ChildMonitor[]): string | undefined => {
+    for (const monitor of monitors) {
+        const failure = monitor.failure();
+
+        if (failure !== undefined) {
+            return failure;
         }
-    }, 50);
-
-const stderrSuffix = (child: ChildProcess | undefined, stderr: StderrCapture): string =>
-    child ? `\n${stderr.read()}` : "";
-
-const hasAlreadyAborted = (signal: AbortSignal | undefined, onAbort: () => void, cleanups: (() => void)[]): boolean => {
-    if (signal === undefined) {
-        return false;
     }
 
-    if (signal.aborted) {
-        return true;
-    }
-
-    signal.addEventListener("abort", onAbort);
-
-    cleanups.push(() => {
-        signal.removeEventListener("abort", onAbort);
-    });
-
-    return false;
+    return undefined;
 };
 
-const watchForSocket = ({ path, options, resolve, reject }: SocketWatch): void => {
-    const { label, timeout = 15_000, child, signal } = options;
-    const stderr = captureStderr(child);
-    const cleanups: (() => void)[] = [stderr.stop];
+const SOCKET_TIMEOUT_MS = 15_000;
+
+const missingMessage = (pending: ChildMonitor[], timeout: number): string =>
+    `${pending.map((monitor) => monitor.label).join(", ")} did not become available within ${String(timeout)}ms\n` +
+    pending.map((monitor) => monitor.read()).join("");
+
+const watchForSockets = ({ options, resolve, reject }: SocketsWatch): void => {
+    const { monitors, timeout = SOCKET_TIMEOUT_MS } = options;
+    const cleanups: (() => void)[] = [];
 
     const stop = (): void => {
         runCleanups(cleanups);
@@ -319,75 +282,95 @@ const watchForSocket = ({ path, options, resolve, reject }: SocketWatch): void =
         reject(new Error(message));
     };
 
-    const onExit = (code: number | null, terminationSignal: NodeJS.Signals | null): void => {
-        fail(`${exitedMessage(label, path, code, terminationSignal)}\n${stderr.read()}`);
-    };
+    const alreadyFailed = firstFailure(monitors);
 
-    const onError = (cause: Error): void => {
-        fail(`${label} failed to spawn: ${cause.message}\n${stderr.read()}`);
-    };
+    if (alreadyFailed !== undefined) {
+        fail(alreadyFailed);
 
-    const onAbort = (): void => {
-        fail(`${label} startup aborted before ${path} appeared`);
-    };
+        return;
+    }
 
-    const poll = pollForPath(path, () => {
+    const settle = (): void => {
         stop();
         resolve();
-    });
+    };
+
+    if (isEveryMonitorReady(monitors)) {
+        settle();
+
+        return;
+    }
+
+    const poll = setInterval(() => {
+        if (isEveryMonitorReady(monitors)) {
+            settle();
+        }
+    }, 10);
 
     const timer = setTimeout(() => {
-        fail(`${label} did not become available within ${String(timeout)}ms${stderrSuffix(child, stderr)}`);
+        fail(missingMessage(pendingMonitors(monitors), timeout));
     }, timeout);
 
-    cleanups.push(() => {
-        clearInterval(poll);
-        clearTimeout(timer);
-    });
-
-    if (child) {
-        cleanups.push(trackChild(child, { exit: onExit, error: onError }));
-    }
-
-    if (hasAlreadyAborted(signal, onAbort, cleanups)) {
-        onAbort();
-    }
+    cleanups.push(
+        () => {
+            clearInterval(poll);
+            clearTimeout(timer);
+        },
+        ...monitors.map((monitor) => monitor.subscribe(fail)),
+    );
 };
 
-const waitForSocket = (path: string, options: WaitForSocketOptions): Promise<void> =>
+const waitForSockets = (options: WaitForSocketsOptions): Promise<void> =>
     new Promise((resolve, reject) => {
-        watchForSocket({ path, options, resolve, reject });
+        watchForSockets({ options, resolve, reject });
     });
 
-const captureCompositorStderr = (child: ChildProcess, logPath: string): string[] => {
+const captureCompositorStderr = (child: ChildProcess, logPath: string): CapturedStderr => {
     const captured: string[] = [];
     const stderr = child.stderr;
 
-    if (stderr !== null) {
-        stderr.setEncoding("utf8");
-        const logStream = createWriteStream(logPath);
-        logStream.on("error", (): void => undefined);
-
-        stderr.on("data", (chunk: string) => {
-            captured.push(chunk);
-            logStream.write(chunk);
-        });
+    if (stderr === null) {
+        return { chunks: captured, logPath, stop: noop };
     }
 
-    return captured;
+    stderr.setEncoding("utf8");
+    const descriptor = openSync(logPath, "a");
+    let isOpen = true;
+
+    const onData = (chunk: string): void => {
+        captured.push(chunk);
+
+        try {
+            writeSync(descriptor, chunk);
+        } catch {
+            return;
+        }
+    };
+
+    stderr.on("data", onData);
+
+    return {
+        chunks: captured,
+        logPath,
+        stop: () => {
+            stderr.removeListener("data", onData);
+
+            if (isOpen) {
+                isOpen = false;
+                closeSync(descriptor);
+            }
+        },
+    };
 };
 
-const compositorExitMessage = (
-    code: number | null,
-    signal: NodeJS.Signals | null,
-    capturedStderr: string[],
-): string =>
+const compositorExitMessage = (code: number | null, signal: NodeJS.Signals | null, captured: CapturedStderr): string =>
     `[gtkx] the headless compositor exited (code ${String(code)}, signal ${signal ?? "null"}); ` +
-    `every Wayland client in this worker has been severed.\n${capturedStderr.join("")}`;
+    "every Wayland client in this worker has been severed. " +
+    `Its stderr log is kept at ${captured.logPath} until this worker exits.\n${captured.chunks.join("")}`;
 
-const watchCompositorExit = (child: ChildProcess, capturedStderr: string[]): (() => void) => {
+const watchCompositorExit = (child: ChildProcess, captured: CapturedStderr): (() => void) => {
     const report = (code: number | null, signal: NodeJS.Signals | null): void => {
-        process.stderr.write(compositorExitMessage(code, signal, capturedStderr));
+        process.stderr.write(compositorExitMessage(code, signal, captured));
     };
 
     child.on("exit", report);
@@ -395,21 +378,49 @@ const watchCompositorExit = (child: ChildProcess, capturedStderr: string[]): (()
     return () => child.removeListener("exit", report);
 };
 
-const waitForDisplaySockets = async (sockets: DisplaySockets): Promise<void> => {
-    const { compositor, compositorSocketPath, busChild, busSocketPath } = sockets;
-    const abort = new AbortController();
+const waitForDisplaySockets = ({ compositorMonitor, busMonitor }: DisplaySockets): Promise<void> =>
+    waitForSockets({ monitors: [busMonitor, compositorMonitor] });
 
-    try {
-        await Promise.all([
-            waitForSocket(compositorSocketPath, {
-                label: "Compositor",
-                child: compositor.child,
-                signal: abort.signal,
-            }),
-            waitForSocket(busSocketPath, { label: "D-Bus session bus", child: busChild, signal: abort.signal }),
-        ]);
-    } finally {
-        abort.abort();
+const CONNECT_RETRY_MS = 10;
+
+const pause = (duration: number): Promise<void> =>
+    new Promise((resolve) => {
+        setTimeout(resolve, duration);
+    });
+
+const connectFailure = (path: string): Promise<Error | undefined> =>
+    new Promise((resolve) => {
+        const socket = connect(path);
+
+        socket.once("connect", () => {
+            socket.destroy();
+            resolve(undefined);
+        });
+
+        socket.once("error", (cause: Error) => {
+            socket.destroy();
+            resolve(cause);
+        });
+    });
+
+const unreachableMessage = (monitor: ChildMonitor, cause: Error): string =>
+    `${monitor.label} did not accept a connection on ${monitor.path}: ${cause.message}\n${monitor.read()}`;
+
+const waitUntilConnectable = async (monitor: ChildMonitor): Promise<void> => {
+    const deadline = Date.now() + SOCKET_TIMEOUT_MS;
+
+    for (;;) {
+        const failure = await connectFailure(monitor.path);
+
+        if (failure === undefined) {
+            return;
+        }
+
+        if (!monitor.isRunning() || Date.now() >= deadline) {
+            throw new Error(unreachableMessage(monitor, failure));
+        }
+
+        await pause(CONNECT_RETRY_MS);
     }
 };
 
@@ -432,62 +443,111 @@ const makeTeardown = (stops: (() => void)[]): (() => void) => {
     };
 };
 
-const startHeadlessDisplay = async (options: HeadlessOptions): Promise<() => void> => {
-    const env: EnvSnapshot = {};
-    const runtimeDir = mkdtempSync(join(tmpdir(), "gtkx-xdg-"));
-    chmodSync(runtimeDir, 0o700);
-    const spawned: ChildProcess[] = [];
-
-    const removeRuntime = (): void => {
+const makeRemoveRuntime =
+    (env: EnvSnapshot, runtime: HeadlessRuntime): (() => void) =>
+    (): void => {
         restoreEnv(env);
+        stopHeadlessRuntime(runtime);
+    };
+
+const startBus = (executable: string, runtimeDir: string, busSocketPath: string): ChildProcess => {
+    const busConfigPath = join(runtimeDir, "session.conf");
+    writeBusConfig(busConfigPath, busSocketPath);
+
+    return spawn(executable, [`--config-file=${busConfigPath}`], {
+        detached: true,
+        stdio: ["ignore", "ignore", "pipe"],
+        env: { ...process.env, [HEADLESS_HELPER_ENV]: runtimeDir },
+    });
+};
+
+const createHeadlessRuntime = (): HeadlessRuntime => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "gtkx-xdg-"));
+
+    try {
+        chmodSync(runtimeDir, 0o700);
+        const owner = readProcessIdentity(process.pid);
+        if (owner === undefined) throw new Error("Cannot identify the headless display owner");
+        const cleanupDirectory = cleanupDirectoryIdentity(runtimeDir);
+        if (cleanupDirectory === undefined) throw new Error("Cannot identify the headless runtime directory");
+        const markerPath = join(runtimeDir, HEADLESS_RUNTIME_MARKER);
+        writeFileSync(markerPath, createHeadlessRuntimeMarker(runtimeDir, owner), { flag: "wx", mode: 0o600 });
+        chmodSync(markerPath, 0o600);
+
+        return { cleanupDirectory, owner, helpers: [] };
+    } catch (error) {
         rmSync(runtimeDir, { recursive: true, force: true });
+        throw error;
+    }
+};
+
+const startHeadlessDisplay = async (options: HeadlessOptions): Promise<() => void> => {
+    const executables = resolveHeadlessExecutables();
+    const env: EnvSnapshot = {};
+    const runtime = createHeadlessRuntime();
+    const runtimeDir = runtime.cleanupDirectory.path;
+    const spawned: ChildProcess[] = [];
+    const monitorStops: (() => void)[] = [];
+    const removeRuntime = makeRemoveRuntime(env, runtime);
+    const recordChild = (child: ChildProcess): void => {
+        spawned.push(child);
+        child.unref();
+        const identity = child.pid === undefined ? undefined : readProcessIdentity(child.pid);
+        if (identity === undefined) return;
+        runtime.helpers.push(identity);
+        const pending = join(runtimeDir, `${HEADLESS_RUNTIME_MARKER}.tmp`);
+        writeFileSync(pending, createHeadlessRuntimeMarker(runtimeDir, runtime.owner, runtime.helpers), {
+            mode: 0o600,
+        });
+        renameSync(pending, join(runtimeDir, HEADLESS_RUNTIME_MARKER));
     };
 
     try {
+        applyEnv(env, STATIC_HEADLESS_ENV);
         applyEnv(env, { XDG_RUNTIME_DIR: runtimeDir });
-        const busConfigPath = join(runtimeDir, "session.conf");
         const busSocketPath = join(runtimeDir, "bus");
-        writeBusConfig(busConfigPath, busSocketPath);
-
-        const busChild = spawnWithParentDeathSignal("dbus-daemon", [`--config-file=${busConfigPath}`], {
-            stdio: ["ignore", "ignore", "pipe"],
-        });
-
-        busChild.unref();
-        spawned.push(busChild);
+        const busChild = startBus(executables.bus, runtimeDir, busSocketPath);
+        recordChild(busChild);
+        const busMonitor = monitorChild(busChild, "D-Bus session bus", busSocketPath);
+        monitorStops.push(busMonitor.stop);
         applyEnv(env, { DBUS_SESSION_BUS_ADDRESS: `unix:path=${busSocketPath}` });
-        const compositor = startCompositor(runtimeDir, options, env);
-        compositor.child.unref();
-        spawned.push(compositor.child);
-        applyEnv(env, { WAYLAND_DISPLAY: compositor.socket });
-        const compositorSocketPath = join(runtimeDir, compositor.socket);
-        await waitForDisplaySockets({ compositor, compositorSocketPath, busChild, busSocketPath });
-        const stopVirtualSeat = await attachVirtualSeat(compositor, compositorSocketPath);
+        applyEnv(env, COMPOSITOR_ENV);
+        const compositor = startCompositor(executables.compositor, runtimeDir, options);
+        recordChild(compositor);
+        const compositorSocketPath = join(runtimeDir, COMPOSITOR_SOCKET);
+        const compositorMonitor = monitorChild(compositor, "Compositor", compositorSocketPath);
+        monitorStops.push(compositorMonitor.stop);
+        applyEnv(env, { WAYLAND_DISPLAY: COMPOSITOR_SOCKET });
+        await waitForDisplaySockets({ compositorMonitor, busMonitor });
+        await waitUntilConnectable(busMonitor);
+        await waitUntilConnectable(compositorMonitor);
+        const stopVirtualSeat = await startVirtualSeat(compositorSocketPath);
         const stopNotifications = await startNotificationService(`unix:path=${busSocketPath}`);
-        const capturedStderr = captureCompositorStderr(compositor.child, join(runtimeDir, "compositor.stderr.log"));
-        const stopExitWatch = watchCompositorExit(compositor.child, capturedStderr);
+        runCleanups(monitorStops);
+        const capturedStderr = captureCompositorStderr(compositor, join(runtimeDir, "compositor.stderr.log"));
+        const stopExitWatch = watchCompositorExit(compositor, capturedStderr);
 
         return makeTeardown([
             stopExitWatch,
-            () => {
-                killSpawned(spawned);
-            },
+            capturedStderr.stop,
             stopVirtualSeat,
             stopNotifications,
             removeRuntime,
+            () => killSpawned(spawned),
         ]);
     } catch (error) {
-        killSpawned(spawned);
+        runCleanups(monitorStops);
         removeRuntime();
+        killSpawned(spawned);
         throw error;
     }
 };
 
 export {
     STATIC_HEADLESS_ENV,
+    resolveHeadlessExecutables,
     resolveHeadlessOptions,
     readHeadlessOptions,
     startHeadlessDisplay,
-    type CompositorId,
     type HeadlessOptions,
 };

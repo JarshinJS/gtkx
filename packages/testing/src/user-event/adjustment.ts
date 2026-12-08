@@ -1,7 +1,8 @@
 import * as Gtk from "@gtkx/gi/gtk";
 import { scheduleNextFrame } from "../frame-sync.js";
 import { getTypeTag } from "../widget-getters.js";
-import { wrapEvent } from "./event-wrapper.js";
+import { wrapPointerEvent } from "./event-wrapper.js";
+import { usageError } from "../usage-error.js";
 
 /** A scroll distance in pixels along each axis. */
 type ScrollDelta = {
@@ -16,16 +17,12 @@ type ScrollAdjustments = {
     vertical: Gtk.Adjustment | null;
 };
 
-/**
- * Emits a jump `change-value` so a Gtk.Range moves to the given value.
- *
- * @throws When the widget is not a Gtk.Range.
- */
+/** Moves a range to a value. */
 const slide = (widget: Gtk.Widget, value: number): Promise<void> =>
-    wrapEvent(widget, () => {
+    wrapPointerEvent(widget, () => {
         if (!(widget instanceof Gtk.Range)) {
-            throw new TypeError(
-                `userEvent.slide requires a Gtk.Range (e.g. Gtk.Scale), got ${getTypeTag(widget)}`,
+            throw usageError(
+                new TypeError(`userEvent.slide requires a Gtk.Range (e.g. Gtk.Scale), got ${getTypeTag(widget)}`),
             );
         }
 
@@ -76,22 +73,16 @@ const applyScrollDelta = (adjustment: Gtk.Adjustment | null, delta: number): voi
     rampTo(adjustment, adjustment.getValue() + delta, pageSize > 0 ? pageSize : Math.abs(delta));
 };
 
-/**
- * Adds the delta to the adjustments of the widget itself, or of its nearest Gtk.ScrolledWindow or
- * Gtk.Scrollable ancestor.
- *
- * Each adjustment advances in viewport-sized steps rather than one jump, so virtualized views such
- * as Gtk.ListView, Gtk.GridView and Gtk.ColumnView re-anchor onto the rows the new offset shows.
- *
- * @throws When neither the widget nor any of its ancestors is scrollable.
- */
+/** Scrolls the widget or its nearest scrollable ancestor. */
 const scroll = (widget: Gtk.Widget, delta: ScrollDelta): Promise<void> =>
-    wrapEvent(widget, async () => {
+    wrapPointerEvent(widget, async () => {
         const adjustments = resolveScrollAdjustments(widget);
 
         if (!adjustments) {
-            throw new Error(
-                "userEvent.scroll: no Gtk.ScrolledWindow or Gtk.Scrollable found on the widget or its ancestors",
+            throw usageError(
+                new Error(
+                    "userEvent.scroll: no Gtk.ScrolledWindow or Gtk.Scrollable found on the widget or its ancestors",
+                ),
             );
         }
 

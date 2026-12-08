@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { LICENSE, REPO_URL } from "./content";
+import { docsLink, EXAMPLES_URL, LICENSE, REPO_URL } from "./content";
 
 const NPM_URL = "https://www.npmjs.com/package";
 
@@ -8,17 +8,20 @@ const cols: { h: string; items: Link[] }[] = [
     {
         h: "Docs",
         items: [
-            { t: "Why GTKX", href: "/guide/why-gtkx" },
-            { t: "Tutorial", href: "/tutorial/" },
-            { t: "Testing", href: "/guide/testing" },
-            { t: "Packaging", href: "/tutorial/packaging" },
+            { t: "Why GTKX", href: docsLink("guide/why-gtkx") },
+            { t: "Get started", href: docsLink("guide/getting-started") },
+            { t: "Tutorial", href: docsLink("tutorial/") },
+            { t: "Testing", href: docsLink("guide/testing") },
+            { t: "Packaging", href: docsLink("guide/deploying") },
         ],
     },
     {
         h: "Project",
         items: [
             { t: "GitHub", href: REPO_URL },
-            { t: "Examples", href: `${REPO_URL}/tree/main/examples` },
+            { t: "Contributing", href: "/contributing/" },
+            { t: "Brand", href: "/contributing/documentation#brand-assets" },
+            { t: "Examples", href: EXAMPLES_URL },
             { t: "Issues", href: `${REPO_URL}/issues` },
             { t: "Releases", href: `${REPO_URL}/releases` },
         ],
@@ -36,57 +39,61 @@ const cols: { h: string; items: Link[] }[] = [
     {
         h: "Platform",
         items: [
-            { t: "GTK4", href: "https://www.gtk.org" },
-            { t: "Adwaita", href: "https://gnome.pages.gitlab.gnome.org/libadwaita/" },
-            { t: "GObject", href: "https://docs.gtk.org/gobject/" },
             { t: "GNOME", href: "https://www.gnome.org" },
+            { t: "libadwaita", href: "https://gnome.pages.gitlab.gnome.org/libadwaita/" },
+            { t: "GTK", href: "https://www.gtk.org" },
+            { t: "GObject", href: "https://docs.gtk.org/gobject/" },
         ],
     },
 ];
 </script>
 
 <template>
-  <footer class="footer">
-    <span class="glow glow-soft" />
-    <div class="footer__inner">
-      <div class="footer__grid">
-        <div class="footer__brand">
-          <div class="footer__lockup">
-            <img src="/gtkx-mark.svg" width="32" height="32" alt="" />
-            <span class="footer__word">GTKX</span>
-          </div>
-          <p class="footer__tag">
-            The React framework for Linux. Free &amp; open source.
-          </p>
+    <footer class="footer">
+        <div class="footer__inner">
+            <div class="footer__grid">
+                <div class="footer__brand">
+                    <div class="footer__lockup">
+                        <img
+                            class="footer__logo footer__logo--light"
+                            src="/logo-wordmark-light.svg"
+                            width="107"
+                            height="32"
+                            alt="GTKX"
+                        />
+                        <img
+                            class="footer__logo footer__logo--dark"
+                            src="/logo-wordmark-dark.svg"
+                            width="107"
+                            height="32"
+                            alt="GTKX"
+                        />
+                    </div>
+                    <p class="footer__tag">The React framework for Linux. Free &amp; open source.</p>
+                </div>
+                <div v-for="c in cols" :key="c.h" class="footer__col">
+                    <p class="footer__h">{{ c.h }}</p>
+                    <ul class="footer__list">
+                        <li v-for="i in c.items" :key="i.t">
+                            <a :href="i.href">{{ i.t }}</a>
+                        </li>
+                    </ul>
+                </div>
+            </div>
+            <div class="footer__bar">
+                <span>© 2026 GTKX contributors · {{ LICENSE }} licensed</span>
+            </div>
         </div>
-        <div v-for="c in cols" :key="c.h" class="footer__col">
-          <p class="footer__h">{{ c.h }}</p>
-          <ul class="footer__list">
-            <li v-for="i in c.items" :key="i.t">
-              <a :href="i.href">{{ i.t }}</a>
-            </li>
-          </ul>
-        </div>
-      </div>
-      <div class="footer__bar">
-        <span>© 2026 GTKX contributors · {{ LICENSE }} licensed</span>
-      </div>
-    </div>
-  </footer>
+    </footer>
 </template>
 
 <style scoped>
 .footer {
-  position: relative;
-  overflow: hidden;
-  margin-top: clamp(2rem, 5vw, 4rem);
   border-top: 1px solid var(--border);
   background: var(--bg-alt);
 }
 .footer__inner {
-  position: relative;
-  z-index: 1;
-  max-width: var(--container-lg);
+  max-width: calc(var(--container-xl) + 2 * clamp(1rem, 4vw, 2.5rem));
   margin: 0 auto;
   padding: clamp(2.5rem, 5vw, 4rem) clamp(1rem, 4vw, 2.5rem);
 }
@@ -96,17 +103,17 @@ const cols: { h: string; items: Link[] }[] = [
   gap: 2rem;
 }
 .footer__lockup {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
   margin-bottom: 1rem;
 }
-.footer__word {
-  font-family: var(--font-display);
-  font-weight: 900;
-  font-size: 1.3rem;
-  letter-spacing: -0.03em;
-  color: var(--text-1);
+.footer__logo {
+  display: block;
+}
+.footer__logo--dark,
+html.dark .footer__logo--light {
+  display: none;
+}
+html.dark .footer__logo--dark {
+  display: block;
 }
 .footer__tag {
   font-family: var(--font-body);
@@ -144,7 +151,7 @@ const cols: { h: string; items: Link[] }[] = [
 @media (pointer: coarse) {
   .footer__list a {
     display: inline-block;
-    padding-block: 0.75rem;
+    padding-block: 0.5rem;
   }
   .footer__list {
     gap: 0;
@@ -168,10 +175,8 @@ const cols: { h: string; items: Link[] }[] = [
   .footer__grid {
     grid-template-columns: 1fr 1fr;
   }
-}
-@media (max-width: 460px) {
-  .footer__grid {
-    grid-template-columns: 1fr;
+  .footer__brand {
+    grid-column: 1 / -1;
   }
 }
 </style>

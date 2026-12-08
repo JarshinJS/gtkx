@@ -1,6 +1,3 @@
 {
-    "entryPoints": [
-        "./env.d.ts",
-        "./dist/vitest-plugin.d.ts"
-    ]
+    "entryPoints": ["./env.d.ts", "./src/vitest-plugin.ts"]
 }

@@ -8,7 +8,6 @@ import type { TabDescriptor, TabDescriptorMap, TabNavigationConfig, TabNavigatio
 import { HeaderBar } from "../shared/header-bar.js";
 import { getFocusedRoute, requireDescriptor } from "../shared/routes.js";
 import { ScenePage } from "../shared/scene-page.js";
-import { useLoadedRoutes } from "../shared/use-loaded-routes.js";
 import { usePopToTopOnBlur } from "../shared/use-pop-to-top-on-blur.js";
 
 type TabViewProps = TabNavigationConfig & {
@@ -24,25 +23,29 @@ type TabHeaderProps = {
 
 type TabPageProps = {
     descriptor: TabDescriptor;
+    isFocused: boolean;
     isLoaded: boolean;
 };
 
 const useTabSelection = (navigation: TabNavigationHelpers): ((name: string | null) => void) =>
-    useCallback((name: string | null) => {
-        const current = navigation.getState();
-        const focusedKey = getFocusedRoute(current).key;
-        const route = current.routes.find((candidate) => candidate.key === name);
+    useCallback(
+        (name: string | null) => {
+            const current = navigation.getState();
+            const focusedKey = getFocusedRoute(current).key;
+            const route = current.routes.find((candidate) => candidate.key === name);
 
-        if (route === undefined || route.key === focusedKey) {
-            return;
-        }
+            if (route === undefined || route.key === focusedKey) {
+                return;
+            }
 
-        const event = navigation.emit({ type: "tabPress", target: route.key, canPreventDefault: true });
+            const event = navigation.emit({ type: "tabPress", target: route.key, canPreventDefault: true });
 
-        if (!event.defaultPrevented) {
-            navigation.dispatch({ ...CommonActions.navigate(route.name, route.params), target: current.key });
-        }
-    }, [navigation]);
+            if (!event.defaultPrevented) {
+                navigation.dispatch({ ...CommonActions.navigate(route.name, route.params), target: current.key });
+            }
+        },
+        [navigation],
+    );
 
 const defaultTabHeader = ({ descriptor, viewSwitcher }: TabHeaderProps): ReactElement => (
     <HeaderBar
@@ -68,16 +71,18 @@ const TabHeader = (props: TabHeaderProps): ReactNode => {
     );
 };
 
-const TabPage = ({ descriptor, isLoaded }: TabPageProps): ReactNode => {
+const TabPage = ({ descriptor, isFocused, isLoaded }: TabPageProps): ReactNode => {
     const { route, options } = descriptor;
 
     return (
         <ScenePage
             name={route.key}
             title={options.tabBarLabel ?? options.title ?? route.name}
+            useUnderline={options.useUnderline}
             iconName={options.tabBarIcon}
             badgeNumber={options.tabBarBadge}
             needsAttention={options.needsAttention}
+            isFocused={isFocused}
             isLoaded={isLoaded || options.lazy === false}
             render={() => descriptor.render()}
         />
@@ -88,22 +93,20 @@ const TabView = ({ state, navigation, descriptors, tabBarPosition = "top" }: Tab
     const [stack, setStack] = useState<Adw.ViewStack | null>(null);
     const focused = getFocusedRoute(state);
     const descriptor = requireDescriptor(descriptors, focused.key);
-    const loaded = useLoadedRoutes(focused.key, state.preloadedRouteKeys);
     const onVisibleChildChanged = useTabSelection(navigation);
 
-    const viewSwitcher = stack === null
-        ? undefined
-        : <AdwViewSwitcher stack={stack} policy={Adw.ViewSwitcherPolicy.WIDE} />;
+    const viewSwitcher =
+        stack === null ? undefined : <AdwViewSwitcher stack={stack} policy={Adw.ViewSwitcherPolicy.WIDE} />;
 
     const hasSwitcherBar = tabBarPosition === "bottom" && stack !== null;
     usePopToTopOnBlur(state, descriptors, navigation);
 
     return (
         <AdwToolbarView
-            topBar={(
+            top={
                 <TabHeader descriptor={descriptor} viewSwitcher={tabBarPosition === "top" ? viewSwitcher : undefined} />
-            )}
-            bottomBar={hasSwitcherBar ? <AdwViewSwitcherBar stack={stack} reveal /> : undefined}
+            }
+            bottom={hasSwitcherBar ? <AdwViewSwitcherBar stack={stack} reveal /> : undefined}
         >
             <AdwViewStack
                 ref={setStack}
@@ -115,7 +118,8 @@ const TabView = ({ state, navigation, descriptors, tabBarPosition = "top" }: Tab
                     <TabPage
                         key={route.key}
                         descriptor={requireDescriptor(descriptors, route.key)}
-                        isLoaded={loaded.has(route.key)}
+                        isFocused={route.key === focused.key}
+                        isLoaded={route.key === focused.key || state.preloadedRouteKeys.includes(route.key)}
                     />
                 ))}
             </AdwViewStack>

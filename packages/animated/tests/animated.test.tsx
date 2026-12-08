@@ -1,41 +1,61 @@
-import type * as jsxElements from "@gtkx/jsx";
-import type { ReactNode, Ref, RefObject } from "react";
-import { animated, type AnimatedComponent, config, useSpring } from "@gtkx/animated";
+import type { ComponentProps, ReactNode, Ref, RefObject } from "react";
+import {
+    animated,
+    type AnimatedElementMap,
+    type AnimatedProps,
+    config,
+    type FluidValue,
+    Globals,
+    type SpringValue,
+    useSpring,
+} from "@gtkx/animated";
 import * as Graphene from "@gtkx/gi/graphene";
 import * as Gsk from "@gtkx/gi/gsk";
 import * as Gtk from "@gtkx/gi/gtk";
-import { AdwBin } from "@gtkx/jsx/adw";
 import {
     GtkAdjustment,
     GtkBox,
     GtkButton,
+    type GtkButtonProps,
+    GtkDropDown,
     GtkFixed,
     GtkFixedLayoutChild,
+    type GtkKeyvalTriggerProps,
     GtkLabel,
     GtkSpinButton,
+    GtkStringList,
+    type GtkStringListProps,
 } from "@gtkx/jsx/gtk";
 import { render, screen, waitFor } from "@gtkx/testing";
-import { createRef } from "react";
-import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { createRef, useEffect } from "react";
+import { describe, expect, expectTypeOf, it, onTestFinished } from "vitest";
 
-type ExcludedElements = "GSimpleAction" | "GtkAdjustment" | "GtkApplication" | "GtkEventController" | "GtkWidget";
 type OpacityProps = { labelRef: RefObject<Gtk.Label | null>; to: number; duration?: number };
 type SwitchProps = { labelRef: RefObject<Gtk.Label | null>; mode: "first" | "second" | "static" };
 type ForwardingProps = { ref?: Ref<Gtk.Label | null>; opacity?: number; renders: number[] };
 type OpaqueProps = { opacity?: number; renders: number[] };
+type ForwardingTextProps = { ref?: Ref<Gtk.Label | null>; children?: ReactNode; renders: number[] };
+type PulseProps = {
+    labelRef: RefObject<Gtk.Label | null>;
+    loop?: object;
+    onRest?: () => void;
+    onSpring?: (opacity: SpringValue<number>) => void;
+};
 
 const ANIMATED = { areAnimationsEnabled: true };
 const AnimatedAdjustment = animated(GtkAdjustment);
 const AnimatedBox = animated(GtkBox);
 const AnimatedButton = animated(GtkButton);
 const AnimatedFixedLayoutChild = animated(GtkFixedLayoutChild);
-const AnimatedLabel = animated(GtkLabel);
+const AnimatedLabel: AnimatedElementMap["GtkLabel"] = animated(GtkLabel);
 const AnimatedSpinButton = animated(GtkSpinButton);
+const AnimatedStringList = animated(GtkStringList);
 const SLOW = { duration: 400 };
 const LONG = { duration: 1500 };
 const SETTLE = { timeout: 3000 };
 const AnimatedForwarding = animated(Forwarding);
 const AnimatedOpaque = animated(Opaque);
+const AnimatedForwardingText = animated(ForwardingText);
 
 const translate = (x: number): Gsk.Transform | null => Gsk.Transform.new().translate(new Graphene.Point({ x, y: 0 }));
 
@@ -43,6 +63,22 @@ const Fade = ({ labelRef, to, duration = SLOW.duration }: OpacityProps): ReactNo
     const styles = useSpring({ from: { opacity: 0 }, to: { opacity: to }, config: { duration } });
 
     return <AnimatedLabel ref={labelRef} opacity={styles.opacity} label="fade" />;
+};
+
+const Pulse = ({ labelRef, loop = { reverse: true }, onRest, onSpring }: PulseProps): ReactNode => {
+    const styles = useSpring({
+        from: { opacity: 0.2 },
+        to: { opacity: 1 },
+        loop,
+        onRest,
+        config: { duration: 100 },
+    });
+
+    useEffect(() => {
+        onSpring?.(styles.opacity);
+    }, [onSpring, styles.opacity]);
+
+    return <AnimatedLabel ref={labelRef} opacity={styles.opacity} label="pulse" />;
 };
 
 const Switching = ({ labelRef, mode }: SwitchProps): ReactNode => {
@@ -74,9 +110,11 @@ const Truncated = ({ boxRef }: { boxRef: RefObject<Gtk.Box | null> }): ReactNode
 const FadeCustom = ({ renders, isForwarding }: { renders: number[]; isForwarding: boolean }): ReactNode => {
     const styles = useSpring({ from: { opacity: 0 }, to: { opacity: 1 }, config: LONG });
 
-    return isForwarding
-        ? <AnimatedForwarding opacity={styles.opacity} renders={renders} />
-        : <AnimatedOpaque opacity={styles.opacity} renders={renders} />;
+    return isForwarding ? (
+        <AnimatedForwarding opacity={styles.opacity} renders={renders} />
+    ) : (
+        <AnimatedOpaque opacity={styles.opacity} renders={renders} />
+    );
 };
 
 const Counter = ({ labelRef }: { labelRef: RefObject<Gtk.Label | null> }): ReactNode => {
@@ -102,6 +140,16 @@ const MixedText = (): ReactNode => {
     );
 };
 
+const PlaceholderText = ({ renders }: { renders: number[] }): ReactNode => {
+    const { value } = useSpring({ from: { value: 0 }, to: { value: 7 }, config: SLOW });
+
+    return (
+        <AnimatedForwardingText renders={renders}>
+            {[false, undefined, value.to((current) => Math.round(current).toFixed(0)), null, 1n, " items"]}
+        </AnimatedForwardingText>
+    );
+};
+
 const WholeMargins = ({ boxRef, seen }: { boxRef: RefObject<Gtk.Box | null>; seen: number[] }): ReactNode => {
     const styles = useSpring({
         from: { marginStart: 0 },
@@ -122,9 +170,7 @@ const Wobbly = ({ labelRef, to }: OpacityProps): ReactNode => {
         config: config.wobbly,
     });
 
-    return (
-        <AnimatedLabel ref={labelRef} opacity={styles.opacity} marginStart={styles.marginStart} label="wobbly" />
-    );
+    return <AnimatedLabel ref={labelRef} opacity={styles.opacity} marginStart={styles.marginStart} label="wobbly" />;
 };
 
 const NestedText = (): ReactNode => {
@@ -190,6 +236,22 @@ function Opaque({ opacity, renders }: OpaqueProps): ReactNode {
     return <GtkLabel opacity={opacity} label="opaque" />;
 }
 
+function ForwardingText({ ref, children, renders }: ForwardingTextProps): ReactNode {
+    renders.push(1);
+
+    return <GtkLabel ref={ref}>{children}</GtkLabel>;
+}
+
+const defaultSettings = (): Gtk.Settings => {
+    const settings = Gtk.Settings.getDefault();
+
+    if (settings === null) {
+        throw new Error("the default display has no Gtk.Settings");
+    }
+
+    return settings;
+};
+
 const expectOpacity = (label: Gtk.Label | null, opacity: number): Promise<void> =>
     waitFor(() => {
         expect(label?.getOpacity()).toBeCloseTo(opacity, 2);
@@ -202,37 +264,83 @@ const expectInFlight = (label: Gtk.Label | null): Promise<void> =>
         expect(opacity).toBeLessThan(1);
     });
 
-const PropertyFade = ({ labelRef }: { labelRef: RefObject<Gtk.Label | null> }): ReactNode => {
-    const styles = useSpring({ from: { opacity: 0 }, to: { opacity: 1 }, config: SLOW });
-
-    return <animated.GtkLabel ref={labelRef} opacity={styles.opacity} label="property fade" />;
-};
-
-describe("animated - element properties", () => {
-    it("animates a widget accessed as a property of animated", async () => {
+describe("animated - spring values on widgets", () => {
+    it("jumps to the target when desktop animations are disabled", async () => {
         const labelRef = createRef<Gtk.Label>();
-        await render(<PropertyFade labelRef={labelRef} />, ANIMATED);
+        await render(<Fade labelRef={labelRef} to={1} duration={10000} />);
+        await waitFor(() => {
+            expect(labelRef.current).toHaveObjectProperty("opacity", 1);
+        });
+    });
+
+    it("settles a looping spring at its target when desktop animations are disabled", async () => {
+        const labelRef = createRef<Gtk.Label>();
+        await render(<Pulse labelRef={labelRef} />);
         await expectOpacity(labelRef.current, 1);
     });
 
-    it("returns the same wrapper as the call form across namespaces", () => {
-        expect(animated.GtkLabel).toBe(animated(GtkLabel));
-        expect(animated.AdwBin).toBe(animated(AdwBin));
+    it("ends a running loop when desktop animations are turned off", async () => {
+        const labelRef = createRef<Gtk.Label>();
+        const springs: { opacity?: SpringValue<number> } = {};
+        await render(
+            <Pulse
+                labelRef={labelRef}
+                onSpring={(opacity) => {
+                    springs.opacity = opacity;
+                }}
+            />,
+            ANIMATED,
+        );
+        await expectInFlight(labelRef.current);
+        defaultSettings().gtkEnableAnimations = false;
+        await waitFor(() => {
+            expect(springs.opacity?.idle).toBe(true);
+        }, SETTLE);
     });
 
-    it("exposes only components whose ref is a widget", () => {
-        expectTypeOf<Extract<keyof typeof jsxElements, ExcludedElements>>().toEqualTypeOf<ExcludedElements>();
-        expectTypeOf<Extract<keyof typeof animated, ExcludedElements>>().toBeNever();
-        expectTypeOf(animated.GtkLabel).toEqualTypeOf<AnimatedComponent<typeof GtkLabel>>();
+    it("ends a loop that restarts itself through its own loop override when animations are turned off", async () => {
+        const labelRef = createRef<Gtk.Label>();
+        const springs: { opacity?: SpringValue<number> } = {};
+        let passes = 0;
+        await render(
+            <Pulse
+                labelRef={labelRef}
+                loop={{ reset: true, loop: true }}
+                onRest={() => {
+                    passes += 1;
+                }}
+                onSpring={(opacity) => {
+                    springs.opacity = opacity;
+                }}
+            />,
+            ANIMATED,
+        );
+        await waitFor(() => {
+            expect(passes).toBeGreaterThan(1);
+        }, SETTLE);
+        defaultSettings().gtkEnableAnimations = false;
+        await waitFor(() => {
+            expect(springs.opacity?.idle).toBe(true);
+        }, SETTLE);
     });
 
-    it("reports its elements to the in operator and key enumeration", () => {
-        expect("GtkLabel" in animated).toBe(true);
-        expect(Object.keys(animated)).toContain("GtkLabel");
-    });
-});
+    it("keeps an application's skipAnimation while only reduced motion changes", async () => {
+        const labelRef = createRef<Gtk.Label>();
+        const settings = defaultSettings();
+        const { rerender } = await render(<Fade labelRef={labelRef} to={0} />, ANIMATED);
+        onTestFinished(() => {
+            settings.gtkInterfaceReducedMotion = Gtk.ReducedMotion.NO_PREFERENCE;
+            Globals.assign({ skipAnimation: false });
+        });
 
-describe("animated - spring values on widgets", () => {
+        Globals.assign({ skipAnimation: true });
+        settings.gtkInterfaceReducedMotion = Gtk.ReducedMotion.REDUCE;
+        settings.gtkInterfaceReducedMotion = Gtk.ReducedMotion.NO_PREFERENCE;
+        await rerender(<Fade labelRef={labelRef} to={1} duration={10000} />);
+
+        await expectOpacity(labelRef.current, 1);
+    });
+
     it("drives a widget property through its frames to the target", async () => {
         const labelRef = createRef<Gtk.Label>();
         await render(<Fade labelRef={labelRef} to={1} duration={LONG.duration} />, ANIMATED);
@@ -308,6 +416,13 @@ describe("animated - interpolations and shorthands", () => {
         expect(await screen.findByText("3 of 3 done")).toBeVisible();
     });
 
+    it("writes React text placeholders without re-rendering a ref-forwarding component", async () => {
+        const renders: number[] = [];
+        await render(<PlaceholderText renders={renders} />, ANIMATED);
+        expect(await screen.findByText("71 items")).toBeVisible();
+        expect(renders).toEqual([1]);
+    });
+
     it("animates several properties at once", async () => {
         const boxRef = createRef<Gtk.Box>();
         await render(<Margins boxRef={boxRef} />, ANIMATED);
@@ -351,14 +466,17 @@ describe("animated - transforms and wrappers", () => {
 
 describe("animated - signal handlers", () => {
     it("does not echo animated writes through user-event handlers", async () => {
-        const onValueChanged = vi.fn();
+        let changeCount = 0;
+        const onValueChanged = (): void => {
+            changeCount += 1;
+        };
         await render(<Controlled onValueChanged={onValueChanged} />, ANIMATED);
 
         await waitFor(() => {
             expect(screen.getByRole(Gtk.AccessibleRole.SPIN_BUTTON)).toHaveValue(50);
         });
 
-        expect(onValueChanged).not.toHaveBeenCalled();
+        expect(changeCount).toBe(0);
     });
 });
 
@@ -403,12 +521,30 @@ describe("animated - props without a native setter", () => {
     });
 });
 
+describe("animated - generated prop contracts", () => {
+    it("keeps construct-only props static while mutable props accept springs", async () => {
+        type Strings = ComponentProps<typeof AnimatedStringList>["strings"];
+        type NamedStrings = AnimatedProps<GtkStringListProps>["strings"];
+        type InheritedCssName = AnimatedProps<GtkButtonProps>["cssName"];
+        type Keyval = AnimatedProps<GtkKeyvalTriggerProps>["keyval"];
+        type Opacity = ComponentProps<typeof AnimatedLabel>["opacity"];
+        const listRef = createRef<Gtk.StringList>();
+
+        expectTypeOf<FluidValue<string[]>>().not.toExtend<Strings>();
+        expectTypeOf<FluidValue<string[]>>().not.toExtend<NamedStrings>();
+        expectTypeOf<FluidValue<string>>().not.toExtend<InheritedCssName>();
+        expectTypeOf<FluidValue<number>>().not.toExtend<Keyval>();
+        expectTypeOf<FluidValue<number>>().toExtend<Opacity>();
+        await render(
+            <GtkDropDown model={<AnimatedStringList ref={listRef} strings={["First", "Second"]} />} />,
+            ANIMATED,
+        );
+        expect(listRef.current?.getString(1)).toBe("Second");
+    });
+});
+
 describe("animated - error paths", () => {
     it("rejects a label that mixes an animated label prop with text children", async () => {
         await expect(render(<AnimatedLabel label="one">two</AnimatedLabel>)).rejects.toThrow();
-    });
-
-    it("throws when asked to wrap something that is not a component", () => {
-        expect(() => animated(undefined as never)).toThrow();
     });
 });

@@ -1,83 +1,91 @@
 ---
 title: "Cairo"
-description: "Draw 2D graphics in a GTKX app using @gtkx/cairo: contexts, surfaces, patterns, and fonts behind the GtkDrawingArea draw callback, plus offscreen rendering to PNG."
+description: "Use GTKX Cairo values in drawing callbacks and render images offscreen."
 ---
 
 # Cairo
 
-`@gtkx/cairo` draws 2D graphics from TypeScript: paths, gradients, text, and offscreen surfaces, against the `cairo.Context` that GTK hands every draw callback. It installs separately:
+`@gtkx/cairo` provides the drawing objects used by GTKX's native bindings. Projects created with `create-gtkx` already depend on it; otherwise, install it:
 
 ```bash
 npm install @gtkx/cairo
 ```
 
-## What the package contains
+For drawing techniques, use the [Cairo manual](https://www.cairographics.org/manual/); for available methods and types, see the [GTKX Cairo reference](/reference/@gtkx/cairo/).
 
-The cairo drawing model, behind named imports:
+## Draw in a widget
 
-```ts
-import { Context, Format, ImageSurface, Pattern, Status } from "@gtkx/cairo";
-```
+Add a `GtkDrawingArea` inside your application's JSX tree. Its `drawFunc` receives a managed Cairo context and the widget's current dimensions:
 
-`Context` is the drawing context every operation goes through. `Surface` is what a context draws onto, with `ImageSurface` (pixels in memory) and `RecordingSurface` (replayable operations) as its concrete kinds. `Pattern` is what a context draws *with*: `createRgb` for solid colors, `createLinear` and `createRadial` for gradients, `createMesh` for mesh gradients. `FontFace`, `ScaledFont`, and `FontOptions` select and configure text rendering; `Matrix`, `Region`, and `Path` round out the geometry types.
+<<< @/figures/guide/cairo-circle.tsx [src/components/circle.tsx]
 
-`Surface`, `Pattern`, and `FontFace` are abstract: instances come from their `create*` statics, from a concrete subclass constructor such as `new ImageSurface(...)`, or from GTK. Whatever the source, an instance arrives as its concrete class, so `surface instanceof ImageSurface` narrows a surface GTK handed you, and `ctx.getSource() instanceof LinearPattern` holds after `ctx.setSource(Pattern.createLinear(...))`.
+<figure class="result">
+    <img class="result-light" src="/figures/guide-cairo-circle-light.png" width="360" height="260" loading="lazy" alt="A window titled Cairo filled by a drawing area with a blue circle at its center." />
+    <img class="result-dark" src="/figures/guide-cairo-circle-dark.png" width="360" height="260" loading="lazy" alt="A window titled Cairo filled by a drawing area with a blue circle at its center." />
+    <figcaption>Captured from the sample above. The area fills the window, so the circle follows the callback's <code>width</code> and <code>height</code> rather than the requested 200 × 120.</figcaption>
+</figure>
 
-Constructors and `create*` factories throw when cairo reports an error, so an invalid size or a missing file never yields a broken object. On an existing object, operations report failure through a status instead of throwing: `ctx.status()`, `surface.status()`, and `pattern.status()` return a `Status`, and `statusToString(status)` describes it. The [@gtkx/cairo reference](/reference/@gtkx/cairo/) lists every class, enum, and type.
+Draw only inside this callback: do not update widget properties or React state from it. Keep the context local to the callback: GTKX releases it when the callback returns, and any later call on it throws.
 
-## The GtkDrawingArea draw callback
+If drawing data changes without replacing the callback, call `queueDraw()` on the area obtained through its `ref`. Use the callback's dimensions when drawing; `contentWidth` and `contentHeight` request a size, which can differ from the allocated space.
 
-`GtkDrawingArea` is the widget you draw into. Its `drawFunc` prop runs whenever the widget paints, receiving the area, a `Context` already clipped to the widget, and the current width and height:
+## Draw text
+
+Use Pango for application text. Inside `drawFunc`, create the layout with the widget's `createPangoLayout(text)`, which uses the widget's font, and draw it with PangoCairo:
 
 ```tsx
-import { Context, FontSlant, FontWeight, Pattern } from "@gtkx/cairo";
-import type * as Gtk from "@gtkx/gi/gtk";
+import * as PangoCairo from "@gtkx/gi/pangocairo";
 import { GtkDrawingArea } from "@gtkx/jsx/gtk";
 
-const drawGradient = (area: Gtk.DrawingArea, cr: Context, width: number, height: number) => {
-    const gradient = Pattern.createLinear(0, 0, 0, height);
-    gradient.addColorStopRgb(0, 0.2, 0.4, 0.9);
-    gradient.addColorStopRgb(1, 0.1, 0.1, 0.3);
-    cr.setSource(gradient);
-    cr.paint();
-
-    cr.setSourceRgb(1, 1, 1);
-    cr.selectFontFace("Sans", FontSlant.NORMAL, FontWeight.BOLD);
-    cr.setFontSize(24);
-    cr.moveTo(12, height / 2);
-    cr.showText(`${width} × ${height}`);
-};
-
-const GradientCard = () => <GtkDrawingArea contentWidth={200} contentHeight={100} drawFunc={drawGradient} />;
+const Caption = () => (
+    <GtkDrawingArea
+        contentWidth={200}
+        contentHeight={40}
+        drawFunc={(area, cr) => {
+            const layout = area.createPangoLayout("Mood this week");
+            cr.moveTo(8, 8);
+            PangoCairo.showLayout(cr, layout);
+        }}
+    />
+);
 ```
 
-The context only lives for the duration of the callback, so do not keep it in a ref or state. A re-render does not repaint the area; `area.queueDraw()` does, so a control that changes the scene sets its state and queues a draw. `onResize` fires with the new viewport size when the area changes size, and the next draw receives the updated width and height.
+`PangoCairo.createLayout(cr)` creates a layout with Pango's default font rather than the widget's, so text drawn with it does not match the rest of the interface. Use it for offscreen rendering, and set a font with `layout.setFontDescription()`; `widget.getPangoContext().getFontDescription()` returns the font a widget uses. The [PangoCairo documentation](https://docs.gtk.org/PangoCairo/) covers shaping, font fallback and layout; import its bindings from `@gtkx/gi/pangocairo`.
 
-## Offscreen rendering
+<span id="share-values-with-native-libraries"></span>GTK and PangoCairo return the same managed classes that you import from `@gtkx/cairo`, so pass them directly between APIs. The [`Context` reference](/reference/@gtkx/cairo/classes/Context) covers copying paths into other libraries, such as `Gsk.PathBuilder`, and the concrete class of `cr.getTarget()`.
 
-An `ImageSurface` draws without a widget: construct one, point a `Context` at it, and write the result to a PNG:
+## Render offscreen
+
+An `ImageSurface` lets you draw without a widget. Create a context for it, then save the result:
 
 ```ts
-import { Context, Format, ImageSurface, Status, statusToString } from "@gtkx/cairo";
+import {
+    Context,
+    Format,
+    ImageSurface,
+    Status,
+    statusToString,
+} from "@gtkx/cairo";
 
-const surface = new ImageSurface(Format.ARGB32, 256, 256);
-const cr = Context.create(surface);
-cr.setSourceRgb(0.9, 0.3, 0.2);
-cr.arc(128, 128, 96, 0, 2 * Math.PI);
-cr.fill();
+const writeSwatch = (path: string): void => {
+    const surface = new ImageSurface(Format.ARGB32, 256, 256);
+    using cr = Context.create(surface);
+    cr.setSourceRgb(0.9, 0.3, 0.2);
+    cr.paint();
 
-const status = surface.writeToPng("circle.png");
-if (status !== Status.SUCCESS) throw new Error(statusToString(status));
+    const status = surface.writeToPng(path);
+    if (status !== Status.SUCCESS) throw new Error(statusToString(status));
+};
 ```
 
-`surface.getData()` returns the raw pixel buffer as a `Uint8Array` for inspection, and `ImageSurface.createFromPng(path)` loads one back, throwing if the file is missing or not a PNG.
+## Release contexts you create
 
-## The deprecated `@gtkx/gi/cairo` alias
+A context obtained outside a draw callback holds its target surface until JavaScript garbage-collects it. This applies to the contexts from `Context.create(surface)` and from `snapshot.appendCairo(bounds)` in a widget's `vfuncSnapshot`, as well as those returned by other native calls. Declare the context with [`using`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/using) so it is released when its block exits; the offscreen example above does. To release it at another point, call `cr[Symbol.dispose]()`.
 
-Before GTKX 1.3, the cairo binding was generated into the binding store as `@gtkx/gi/cairo`. That subpath remains for all of 1.x as a re-export of `@gtkx/cairo`, so existing imports keep working unchanged, but it is deprecated and removed in 2.0.
+Releasing them matters most for contexts created on every frame. Without releasing them, a widget that paints a canvas it keeps updating can grow to gigabytes before the garbage collector runs. [Subclassing](/guide/subclassing#draw-with-cairo-in-vfuncsnapshot) shows the pattern.
 
-New projects scaffolded by `create-gtkx` already depend on `@gtkx/cairo`. An existing project should add it to its dependencies; until it does, codegen links the copy `@gtkx/codegen` ships into the generated store and prints a one-line warning on every run.
+[`Symbol.dispose`](/reference/@gtkx/cairo/classes/Context#dispose) describes what a released context does.
 
-## Next
+## Handle errors
 
-Continue with [OpenGL](/guide/opengl) to draw with the GPU inside a widget.
+Creating an image with an invalid size, loading a missing PNG, or a query that cannot return a value throws, while drawing operations keep Cairo's status model. Check `cr.status()` after drawing and the `Status` that operations such as `writeToPng` return, and use `statusToString` when presenting an error.

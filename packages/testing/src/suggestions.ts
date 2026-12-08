@@ -9,6 +9,7 @@ import {
     getWidgetOwnLabel,
     getWidgetPlaceholderText,
 } from "./widget-accessible-properties.js";
+import { requireWidget } from "./widget-target.js";
 
 /** The query variant a suggestion targets. */
 type Variant = "get" | "getAll" | "query" | "queryAll" | "find" | "findAll";
@@ -55,7 +56,7 @@ const roleSuggestion = (widget: Gtk.Widget, variant: Variant): Suggestion | unde
         return makeSuggestion("Role", variant, roleText);
     }
 
-    return makeSuggestion("Role", variant, `${roleText}, { name: '${name}' }`);
+    return makeSuggestion("Role", variant, `${roleText}, { name: ${JSON.stringify(name)} }`);
 };
 
 const textSuggestion = (queryName: Method, variant: Variant, value: string | null): Suggestion | undefined => {
@@ -63,22 +64,23 @@ const textSuggestion = (queryName: Method, variant: Variant, value: string | nul
         return undefined;
     }
 
-    return makeSuggestion(queryName, variant, `'${value}'`);
+    return makeSuggestion(queryName, variant, JSON.stringify(value));
 };
 
 /**
  * Computes the recommended query for reaching the given widget, preferring role, then label text,
  * placeholder text, text, display value, and name.
- * @param widget Widget to build a suggestion for.
+ * @param target Widget to build a suggestion for.
  * @param variant Query variant the suggestion should use.
  * @param method Restrict the suggestion to a specific query family instead of choosing by priority.
  * @returns The best available suggestion, or undefined when no query applies.
  */
 const getSuggestedQuery = (
-    widget: Gtk.Widget,
+    target: Gtk.Accessible,
     variant: Variant = "get",
     method?: Method,
 ): Suggestion | undefined => {
+    const widget = requireWidget(target);
     const builders: Record<Method, () => Suggestion | undefined> = {
         Role: () => roleSuggestion(widget, variant),
         LabelText: () =>

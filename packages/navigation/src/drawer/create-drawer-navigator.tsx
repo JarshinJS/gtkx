@@ -47,9 +47,21 @@ type DrawerTypeBag<
 /** Declares a typed screen of a drawer navigator for the static configuration API. */
 const createDrawerScreen: StaticScreenFactory<DrawerTypeBag> = createScreenFactory<DrawerTypeBag>();
 
+const createFlag = (isInitial: boolean) => {
+    let isCurrent = isInitial;
+
+    return {
+        read: () => isCurrent,
+        update: (isNext: boolean) => {
+            isCurrent = isNext;
+        },
+    };
+};
+
 const useDrawerRouter = (isCollapsed: boolean): DrawerRouterFactory => {
-    const [flag] = useState(() => new CollapsedFlag(isCollapsed));
-    const [createRouter] = useState(() => createDrawerRouter(() => flag.isCollapsed));
+    const [flag] = useState(() => createFlag(isCollapsed));
+
+    const [createRouter] = useState(() => createDrawerRouter(flag.read));
 
     useEffect(() => {
         flag.update(isCollapsed);
@@ -72,7 +84,7 @@ function DrawerNavigator({
 }: DrawerNavigatorProps): ReactNode {
     const createRouter = useDrawerRouter(collapsed === true);
 
-    const { state, descriptors, navigation, NavigationContent } = useNavigationBuilder<
+    const { state, descriptors, navigation, render } = useNavigationBuilder<
         DrawerNavigationState<ParamListBase>,
         DrawerRouterOptions,
         DrawerActionHelpers<ParamListBase>,
@@ -80,21 +92,19 @@ function DrawerNavigator({
         DrawerNavigationEventMap
     >(createRouter, { ...options, defaultStatus: defaultStatus ?? (collapsed === true ? "closed" : "open") });
 
-    return (
-        <NavigationContent>
-            <DrawerView
-                state={state}
-                navigation={navigation}
-                descriptors={descriptors}
-                drawerContent={drawerContent}
-                collapsed={collapsed}
-                sidebarPosition={sidebarPosition}
-                pinSidebar={pinSidebar}
-                minSidebarWidth={minSidebarWidth}
-                maxSidebarWidth={maxSidebarWidth}
-                sidebarWidthFraction={sidebarWidthFraction}
-            />
-        </NavigationContent>
+    return render(
+        <DrawerView
+            state={state}
+            navigation={navigation}
+            descriptors={descriptors}
+            drawerContent={drawerContent}
+            collapsed={collapsed}
+            sidebarPosition={sidebarPosition}
+            pinSidebar={pinSidebar}
+            minSidebarWidth={minSidebarWidth}
+            maxSidebarWidth={maxSidebarWidth}
+            sidebarWidthFraction={sidebarWidthFraction}
+        />,
     );
 }
 
@@ -103,21 +113,19 @@ function createDrawerNavigator<
     const ParamList extends ParamListBase,
     const NavigatorID extends string | undefined = string | undefined,
     const TypeBag extends NavigatorTypeBagBase = DrawerTypeBag<ParamList, NavigatorID>,
-    const Config extends StaticConfig<TypeBag> | undefined = undefined,
+>(): TypedNavigator<TypeBag, undefined>;
+/** Creates a drawer navigator rendered with `AdwOverlaySplitView`: a sidebar listing the screens beside the content. */
+function createDrawerNavigator<
+    const ParamList extends ParamListBase,
+    const NavigatorID extends string | undefined = string | undefined,
+    const TypeBag extends NavigatorTypeBagBase = DrawerTypeBag<ParamList, NavigatorID>,
+    const Config extends StaticConfig<TypeBag> = StaticConfig<TypeBag>,
+>(config: Config): TypedNavigator<TypeBag, Config>;
+function createDrawerNavigator<
+    const TypeBag extends NavigatorTypeBagBase,
+    const Config extends StaticConfig<TypeBag> | undefined,
 >(config?: Config): TypedNavigator<TypeBag, Config> {
     return createNavigatorFactory(DrawerNavigator)(config) as TypedNavigator<TypeBag, Config>;
-}
-
-class CollapsedFlag {
-    isCollapsed: boolean;
-
-    constructor(isCollapsed: boolean) {
-        this.isCollapsed = isCollapsed;
-    }
-
-    update(isCollapsed: boolean): void {
-        this.isCollapsed = isCollapsed;
-    }
 }
 
 export { createDrawerNavigator, createDrawerScreen, DrawerNavigator, type DrawerTypeBag };

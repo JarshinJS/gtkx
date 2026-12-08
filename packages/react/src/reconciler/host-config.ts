@@ -1,48 +1,92 @@
+import * as Gio from "@gtkx/gi/gio";
 import type * as GObject from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
 import { type AnyClass, getClassType, typeName } from "@gtkx/runtime";
-import { getOrInsert } from "@gtkx/utils";
 import { createContext } from "react";
 import ReactReconciler from "react-reconciler";
 import { DefaultEventPriority, DiscreteEventPriority, NoEventPriority } from "react-reconciler/constants.js";
 import type { Props } from "./registry.js";
 import packageManifest from "../../package.json" with { type: "json" };
-import { Prop } from "../components/element.js";
+import { ParentOwnedProp, Prop, routedPropElements } from "../components/element.js";
 import {
+    applyActivityVisibility,
     applyAdoptedProps,
     applyElementProps,
     assertPropsCanChange,
+    commitElement,
+    discardAccessible,
     flushAccessible,
-    flushBehaviors,
-    teardownBehaviors,
+    flushControlledProps,
+    flushDefaultProps,
+    flushDependentProps,
+    flushPlacedPositions,
+    hasControlledChanges,
+    restoreControlledProps,
 } from "./apply-props.js";
 import { attachChild, detachChild } from "./child-routing.js";
+import { releaseFocus } from "./focus.js";
 import { resolveElementNode } from "./instance.js";
+import { typeInfoFor } from "./metadata.js";
 import {
     type AnyNode,
+    childNodes,
     createElementNode,
     createPropNode,
     createTextNode,
+    countCommit,
+    type Dispatch,
     ELEMENT_KIND,
     type ElementNode,
     type Instance,
+    isUncommitted,
     LAZY_KIND,
     lazyTarget,
+    markUncommitted,
+    nodeObject,
+    type PropNode,
+    renderedChildren,
+    TEXT_KIND,
     type TextNode,
 } from "./node.js";
+import {
+    flushAdoptions,
+    flushSlotChecks,
+    commitAttaches,
+    commitLazy,
+    commitParentOwned,
+    flushParentOwned,
+    flushReattaches,
+    queueSlotCheck,
+    recordConstructedSlots,
+    teardownPlacements,
+} from "./placement.js";
 import { isRootElement, type RootElement } from "./root-element.js";
-import { disconnectAllHandlers } from "./signals.js";
-import { releaseStyle } from "./style.js";
+import { applyMutation, disconnectAllHandlers, scheduleQueuedNotifies, whileRendering } from "./signals.js";
+import { flushStyles, releaseCssClasses, releaseStyle } from "./style.js";
 import {
     didUpdateTextSurgically,
     enclosingHost,
     flushTextHosts,
     markTextDirty,
+    releaseTextResource,
     validateContentMix,
 } from "./text.js";
 
 /** What a tree is rendered into: any GObject, or the {@link RootElement} marker to render at the top level. */
 type Container = RootElement | GObject.Object;
+
+type HostContext = { isParentOwned: boolean };
+
+/**
+ * The translation between host instances and the objects they create, which the renderer hands React DevTools as
+ * `rendererConfig` in development so a development tool can highlight and pick widgets.
+ */
+type InspectionConfig = {
+    /** The widget a host instance created, or the nearest widgets below it when it created none. */
+    getWidgetsForInstance: (instance: AnyNode) => Gtk.Widget[];
+    /** The host instance the renderer keeps for an object, or `null` when it keeps none. */
+    getInstanceForObject: (object: GObject.Object) => AnyNode | null;
+};
 
 type PriorityTracker = {
     get: () => number;
@@ -51,9 +95,27 @@ type PriorityTracker = {
 };
 
 const RENDERER_VERSION = packageManifest.version;
-const HOST_CONTEXT: Record<string, never> = {};
-const containerNodes: WeakMap<object, ElementNode> = new WeakMap();
+const HOST_CONTEXT: HostContext = { isParentOwned: false };
+const PARENT_OWNED_CONTEXT: HostContext = { isParentOwned: true };
+const containerNodes: WeakMap<GObject.Object, ElementNode> = new WeakMap();
+const propNodes: WeakMap<Props, PropNode> = new WeakMap();
 const priority = createPriorityTracker();
+const controlledRestore = { isScheduled: false };
+
+const inspectionConfig: InspectionConfig = {
+    getWidgetsForInstance: (instance) => {
+        if (instance.kind === TEXT_KIND) {
+            return [];
+        }
+
+        if (instance.kind === ELEMENT_KIND && instance.object instanceof Gtk.Widget) {
+            return [instance.object];
+        }
+
+        return childNodes(instance).flatMap(inspectionConfig.getWidgetsForInstance);
+    },
+    getInstanceForObject: (object) => containerNodes.get(object) ?? null,
+};
 
 const hostConfig = {
     rendererPackageName: "@gtkx/react",
@@ -72,10 +134,13 @@ const hostConfig = {
     cancelTimeout: (id: ReturnType<typeof setTimeout>): void => {
         clearTimeout(id);
     },
-    createInstance: (type: string, props: Props): Instance => createNode(type, props),
-    createTextInstance: (text: string): TextNode => createTextNode(text),
+    createInstance: (type: string, props: Props, _container: Container, context: HostContext): Instance =>
+        whileRendering(() => createNode(type, props, context.isParentOwned)),
+    createTextInstance: createTextNode,
     appendInitialChild: (parent: Instance, child: AnyNode): void => {
-        attachChild(parent, child, null);
+        whileRendering(() => {
+            attachChild(parent, child, null);
+        });
     },
     finalizeInitialChildren: (instance: Instance, _type: string, props: Props): boolean => {
         if (instance.kind === ELEMENT_KIND) {
@@ -84,31 +149,52 @@ const hostConfig = {
 
         return false;
     },
+    commitMount: (): void => undefined,
     shouldSetTextContent: (): boolean => false,
-    getRootHostContext: (): Record<string, never> => HOST_CONTEXT,
-    getChildHostContext: (parent: Record<string, never>): Record<string, never> => parent,
-    getPublicInstance: (instance: Instance): object => getPublicInstance(instance),
+    getRootHostContext: (): HostContext => HOST_CONTEXT,
+    getChildHostContext: (_parent: HostContext, type: string): HostContext =>
+        type === ParentOwnedProp ? PARENT_OWNED_CONTEXT : HOST_CONTEXT,
+    getPublicInstance,
     prepareForCommit: (): null => null,
     resetAfterCommit: (): void => {
+        flushReattaches();
+        countCommit();
+        flushDependentProps();
+        flushParentOwned();
+        flushPlacedPositions();
+        flushControlledProps();
         flushTextHosts();
-        flushBehaviors();
         flushAccessible();
+        flushStyles();
+        flushAdoptions();
+
+        if (process.env.NODE_ENV !== "production") {
+            flushSlotChecks();
+        }
+
+        flushDefaultProps();
+        flushControlledProps();
+        scheduleQueuedNotifies();
     },
     preparePortalMount: (): void => undefined,
     clearContainer: (): void => undefined,
     appendChild: (parent: Instance, child: AnyNode): void => {
+        commitInserted(child);
         attachChild(parent, child, null);
     },
     appendChildToContainer: (container: Container, child: AnyNode): void => {
         attachToContainer(container, child, null);
     },
     insertBefore: (parent: Instance, child: AnyNode, before: AnyNode): void => {
+        commitInserted(child);
         attachChild(parent, child, before);
     },
     insertInContainerBefore: (container: Container, child: AnyNode, before: AnyNode): void => {
         attachToContainer(container, child, before);
     },
     removeChild: (parent: Instance, child: AnyNode): void => {
+        releaseFocus(child);
+        detachSubtree(child);
         detachChild(parent, child);
     },
     removeChildFromContainer: (container: Container, child: AnyNode): void => {
@@ -126,20 +212,14 @@ const hostConfig = {
         updateInstance(instance, prevProps, nextProps);
     },
     hideInstance: (instance: Instance): void => {
-        setWidgetVisible(instance, false);
+        setActivityVisibility(instance, true);
     },
-    unhideInstance: (instance: Instance, props: Props): void => {
-        setWidgetVisible(instance, props.visible !== false);
+    unhideInstance: (instance: Instance): void => {
+        setActivityVisibility(instance, false);
     },
     hideTextInstance: (): void => undefined,
     unhideTextInstance: (): void => undefined,
-    detachDeletedInstance: (instance: Instance): void => {
-        if (instance.kind === ELEMENT_KIND) {
-            detachElement(instance);
-        } else if (instance.kind === LAZY_KIND && instance.adopted !== null) {
-            disconnectAllHandlers(lazyTarget(instance, instance.adopted));
-        }
-    },
+    detachDeletedInstance: (): void => undefined,
     getInstanceFromNode: (): null => null,
     beforeActiveInstanceBlur: (): void => undefined,
     afterActiveInstanceBlur: (): void => undefined,
@@ -157,15 +237,21 @@ const hostConfig = {
     resolveEventType: (): null => null,
     resolveEventTimeStamp: (): number => -1,
     maySuspendCommit: (): boolean => false,
+    maySuspendCommitOnUpdate: (): boolean => false,
+    maySuspendCommitInSyncRender: (): boolean => false,
     preloadInstance: (): boolean => true,
     startSuspendingCommit: (): void => undefined,
     suspendInstance: (): void => undefined,
+    suspendOnActiveViewTransition: (): void => undefined,
     waitForCommitToBeReady: (): null => null,
+    getSuspendedCommitReason: (): null => null,
     NotPendingTransition: null,
-    HostTransitionContext: createContext(null) as unknown as ReactReconciler.ReactContext<null>,
+    extraDevToolsConfig: process.env.NODE_ENV === "production" ? null : inspectionConfig,
+    bindToConsole: (): (() => void) => () => undefined,
+    HostTransitionContext: createContext(null),
 };
 
-const reconciler: ReactReconciler.Reconciler<Container, Instance, TextNode, unknown, unknown, object> =
+const reconciler: ReactReconciler.Reconciler<Container, Instance, TextNode, unknown, unknown, object | null> =
     ReactReconciler(hostConfig);
 
 function createPriorityTracker(): PriorityTracker {
@@ -189,12 +275,110 @@ function createPriorityTracker(): PriorityTracker {
     };
 }
 
+const restoreAfterEvent = (): void => {
+    controlledRestore.isScheduled = false;
+    reconciler.flushSyncWork();
+    restoreControlledProps();
+};
+
+const dispatchEvent: Dispatch = (fn) => {
+    const result = priority.withDiscrete(fn);
+
+    if (hasControlledChanges() && !controlledRestore.isScheduled) {
+        controlledRestore.isScheduled = true;
+        queueMicrotask(restoreAfterEvent);
+    }
+
+    return result;
+};
+
+const isRunningApplication = (object: GObject.Object): boolean =>
+    object instanceof Gio.Application && object.getIsRegistered() && !object.getIsRemote();
+
+/**
+ * Destroys a removed window once the commit has removed its content, so that content leaves a realized window:
+ * libadwaita renders the thumbnail of a closing tab page with the window's renderer, which a destroyed window no
+ * longer has. GTK keeps a window until it is destroyed, so this is how a window leaves the tree; hiding it, as an
+ * `Activity` boundary does, keeps it.
+ */
+const destroyWindow = (window: Gtk.Window): void => {
+    queueMicrotask(() => {
+        applyMutation(() => {
+            window.destroy();
+        });
+    });
+};
+
 const detachElement = (instance: ElementNode): void => {
-    disconnectAllHandlers(instance);
-    teardownBehaviors(instance);
+    disconnectAllHandlers(instance, isRunningApplication(instance.object));
+    discardAccessible(instance);
+    releaseTextResource(instance);
+
+    for (const child of renderedChildren(instance)) {
+        if (!instance.externalChildren.has(child)) {
+            detachSubtree(child);
+        }
+    }
+
+    teardownPlacements(instance, true);
+    instance.children = instance.children.filter((child) => instance.externalChildren.has(child));
+    instance.content = instance.content.filter((child) => instance.externalChildren.has(child));
 
     if (instance.object instanceof Gtk.Widget) {
+        releaseCssClasses(instance.object, instance);
         releaseStyle(instance.object);
+    }
+
+    if (instance.object instanceof Gtk.Window) {
+        destroyWindow(instance.object);
+    }
+};
+
+const detachSubtree = (instance: AnyNode): void => {
+    if (instance.kind === TEXT_KIND) {
+        return;
+    }
+
+    if (instance.kind === ELEMENT_KIND) {
+        detachElement(instance);
+
+        return;
+    }
+
+    if (instance.kind === LAZY_KIND && instance.adopted !== null) {
+        disconnectAllHandlers(lazyTarget(instance, instance.adopted));
+    }
+
+    for (const child of childNodes(instance)) {
+        detachSubtree(child);
+    }
+};
+
+/**
+ * Commits the instances React commits for the first time by inserting `node`, children first: each element, lazy
+ * node and parent-owned node queues the work the end of the commit does for it, and each element has its slots checked
+ * in development. An element React committed before, and the instances below it, are left alone.
+ */
+const commitInserted = (node: AnyNode): void => {
+    if (node.kind === ELEMENT_KIND && !isUncommitted(node)) {
+        return;
+    }
+
+    for (const child of renderedChildren(node)) {
+        commitInserted(child);
+    }
+
+    if (node.kind === LAZY_KIND && node.isParentOwned) {
+        commitParentOwned(node);
+    } else if (node.kind === LAZY_KIND && isUncommitted(node)) {
+        commitLazy(node);
+    } else if (node.kind === ELEMENT_KIND) {
+        commitElement(node);
+        commitAttaches(node);
+
+        if (process.env.NODE_ENV !== "production") {
+            queueSlotCheck(node);
+        }
     }
 };
 
@@ -206,40 +390,52 @@ const updateInstance = (instance: Instance, prev: Props, next: Props): void => {
         return;
     }
 
-    if (instance.kind === LAZY_KIND && instance.adopted !== null) {
+    if (instance.kind === LAZY_KIND) {
         assertPropsCanChange(instance.typeName, prev, next);
-        applyAdoptedProps(lazyTarget(instance, instance.adopted), prev, next);
         instance.props = next;
+
+        if (instance.adopted !== null) {
+            applyAdoptedProps(lazyTarget(instance, instance.adopted), prev, next);
+        }
     }
 };
 
 const attachToContainer = (container: Container, child: AnyNode, before: AnyNode | null): void => {
+    commitInserted(child);
+
     if (!isRootElement(container)) {
-        attachChild(getOrCreateContainerNode(container), child, before);
+        const parent = getOrCreateContainerNode(container);
+        parent.externalChildren.add(child);
+        attachChild(parent, child, before);
     }
 };
 
 const detachFromContainer = (container: Container, child: AnyNode): void => {
+    releaseFocus(child);
+    detachSubtree(child);
+
     if (!isRootElement(container)) {
-        detachChild(getOrCreateContainerNode(container), child);
+        const parent = getOrCreateContainerNode(container);
+        detachChild(parent, child);
+        parent.externalChildren.delete(child);
     }
 };
 
-const getPublicInstance = (instance: Instance): object => {
+function getPublicInstance(instance: Instance): object | null {
     if (instance.kind === ELEMENT_KIND) {
         return instance.object;
     }
 
-    if (instance.kind === LAZY_KIND) {
-        return instance.adopted ?? instance;
+    if (instance.kind === LAZY_KIND && instance.isParentOwned) {
+        return instance.adopted;
     }
 
     return instance;
-};
+}
 
-const setWidgetVisible = (instance: Instance, isVisible: boolean): void => {
+const setActivityVisibility = (instance: Instance, isHidden: boolean): void => {
     if (instance.kind === ELEMENT_KIND && instance.object instanceof Gtk.Widget) {
-        instance.object.setVisible(isVisible);
+        applyActivityVisibility(instance, isHidden);
     }
 };
 
@@ -250,25 +446,56 @@ const adoptContainer = (container: GObject.Object): ElementNode => {
         throw new Error("Cannot adopt a container whose GType has no registered name");
     }
 
-    return createElementNode(name, container, priority.withDiscrete, null);
+    return createElementNode(name, container, dispatchEvent, null);
 };
 
 const getOrCreateContainerNode = (container: GObject.Object): ElementNode =>
-    getOrInsert(containerNodes, container, adoptContainer);
+    containerNodes.getOrInsertComputed(container, adoptContainer);
 
-const createNode = (type: string, props: Props): Instance => {
-    if (type === Prop) {
-        return createPropNode(props.propName as string);
+const routedObject = (node: PropNode | undefined): GObject.Object | null => {
+    const [child] = node?.children ?? [];
+
+    return child === undefined ? null : nodeObject(child);
+};
+
+const constructOnlyRoutedObjects = (type: string, props: Props): Props => {
+    const { constructOnly } = typeInfoFor(type);
+    const objects: Props = {};
+
+    for (const element of routedPropElements(props)) {
+        const { propName } = element.props;
+        const object = constructOnly.has(propName) ? routedObject(propNodes.get(element.props)) : null;
+
+        if (object !== null) {
+            objects[propName] = object;
+        }
     }
 
-    const node = resolveElementNode(type, props, priority.withDiscrete);
+    return objects;
+};
+
+const createNode = (type: string, props: Props, isParentOwned: boolean): Instance => {
+    if (type === Prop || type === ParentOwnedProp) {
+        const propNode = createPropNode(props.propName as string);
+        propNodes.set(props, propNode);
+
+        return propNode;
+    }
+
+    const routedObjects = constructOnlyRoutedObjects(type, props);
+    const node = resolveElementNode(type, props, dispatchEvent, routedObjects, isParentOwned);
+
+    if (node.kind === LAZY_KIND && !isParentOwned) {
+        markUncommitted(node);
+    }
 
     if (node.kind === ELEMENT_KIND) {
         containerNodes.set(node.object, node);
-        applyElementProps(node, {}, props);
+        recordConstructedSlots(node, routedObjects);
+        applyElementProps(node, {}, props, node.props);
     }
 
     return node;
 };
 
-export { reconciler, type Container };
+export { reconciler, type Container, type InspectionConfig };

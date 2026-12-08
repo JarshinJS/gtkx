@@ -1,16 +1,59 @@
-/* eslint-disable gtkx/no-library-prefix */
+import type * as Adw from "@gtkx/gi/adw";
 import type * as Gdk from "@gtkx/gi/gdk";
+import type * as Gio from "@gtkx/gi/gio";
 import type * as GLib from "@gtkx/gi/glib";
-import type * as GObject from "@gtkx/gi/gobject";
 import type * as Gtk from "@gtkx/gi/gtk";
+import type { NativeInstance } from "@gtkx/runtime";
 import type { CSSProperties, ReactNode } from "react";
 
-/** One entry of a `GMenu`'s `items` prop; `submenu` and `section` nest further menus. */
-type MenuItem = {
+declare const constructOnlyProps: unique symbol;
+
+type ConstructOnlyMetadata<ConstructOnly extends PropertyKey> = Readonly<Record<ConstructOnly, true>>;
+
+type GeneratedElementProps<Props, ConstructOnly extends PropertyKey = never> = Props & {
+    readonly [constructOnlyProps]?: ConstructOnlyMetadata<ConstructOnly>;
+};
+
+type ConstructOnlyPropNames<Props> = typeof constructOnlyProps extends keyof Props
+    ? keyof NonNullable<Props[typeof constructOnlyProps]>
+    : never;
+
+/** Text and GtkBuilder menu attributes of a menu item, written onto the item when it is inserted. */
+type MenuItemAttributes = {
     /** Text shown for the entry, or the heading of the submenu or section it introduces. */
     label?: string | null;
-    /** Detailed action name the entry activates, ignored when `submenu` or `section` is given. */
+    /**
+     * Detailed action name the entry activates, ignored when `submenu` or `section` is given. An action with a
+     * parameter takes its target in the name, as in `win.open('todo.md')`, and `Gio.Action.printDetailedName` writes
+     * that name for a target that holds quotes. A name GLib cannot parse throws. The entry is greyed out while the
+     * action is disabled.
+     */
     action?: string | null;
+    /**
+     * ID of a widget placed in the entry instead of a label: the `customChildren` key of the
+     * `GtkPopoverMenu`, `GtkPopoverMenuBar` or `GtkMenuButton` showing the menu.
+     */
+    custom?: string | null;
+    /** Hides the entry while its action is disabled or missing, or in a macOS menu bar. */
+    hiddenWhen?: "action-disabled" | "action-missing" | "macos-menubar" | null;
+    /** Accelerator shown beside the entry, in `Gtk.acceleratorParse` syntax such as `<Control>n`. */
+    accel?: string | null;
+    /** Name of the icon shown for the entry or the submenu it opens. */
+    icon?: string | null;
+    /** Name of the icon shown instead of the label in a section displayed as a row of buttons. */
+    verbIcon?: string | null;
+    /** Whether `label` is Pango markup. */
+    useMarkup?: boolean | null;
+    /** Name of a boolean action tracking whether the entry's submenu is open. */
+    submenuAction?: string | null;
+    /** Shows the section the entry introduces as a row of buttons. */
+    displayHint?: "horizontal-buttons" | "circular-buttons" | "inline-buttons" | null;
+    /** Text direction of a section the entry introduces with the `horizontal-buttons` hint. */
+    textDirection?: "rtl" | "ltr" | "none" | null;
+};
+
+/** One entry of a `GMenu`'s `items` prop; `submenu` and `section` nest further menus. */
+type MenuItem = MenuItemAttributes & {
     /** Entries of a separate menu the labelled entry opens. */
     submenu?: MenuItem[];
     /** Entries appended below the label as an inline section, used only when `submenu` is absent. */
@@ -55,6 +98,58 @@ type CreditSection = {
     people: string[];
 };
 
+/** One additional link in an `Adw.AboutDialog`. */
+type AboutDialogLink = {
+    /** Link label, with underscores marking mnemonics. */
+    title: string;
+    /** Address opened when the link is activated. */
+    url: string;
+};
+
+/** One credit or acknowledgement section in an `Adw.AboutDialog`. */
+type AboutDialogSection = {
+    /** Optional section heading. */
+    name?: string | null;
+    /** Names, email addresses or links in the format accepted by libadwaita. */
+    people: string[];
+};
+
+/** One legal section in an `Adw.AboutDialog`. */
+type AboutDialogLegalSection = {
+    /** Heading of the section. */
+    title: string;
+    /**
+     * Copyright information as Pango markup; escape plain text from outside the app with
+     * `GLib.markupEscapeText(text, -1)`.
+     */
+    copyright?: string | null;
+    /** Built-in license, or `Gtk.License.CUSTOM` when supplying `license`. */
+    licenseType: Gtk.License;
+    /**
+     * Custom license text as Pango markup, ignored for built-in licenses; escape plain text from outside the app with
+     * `GLib.markupEscapeText(text, -1)`.
+     */
+    license?: string | null;
+};
+
+/** One related application in an `Adw.AboutDialog`. */
+type AboutDialogOtherApp = {
+    /** Application ID, also used to look up its icon. */
+    appid: string;
+    /** Application name. */
+    name: string;
+    /** Short description of the application. */
+    summary: string;
+};
+
+/** Extra content accepted by tabs in an `Adw.TabBar` or `Adw.TabOverview`. */
+type TabExtraDropTarget = {
+    /** Supported drag actions. */
+    actions: Gdk.DragAction;
+    /** GTypes or generated classes accepted by the target. */
+    types: NonNullable<Parameters<Adw.TabBar["setupExtraDropTarget"]>[1]>;
+};
+
 /** One command-line option a `Gtk.Application` accepts. */
 type MainOption = {
     /** Name the option is spelled with after two dashes, such as `verbose` for `--verbose`. */
@@ -63,7 +158,11 @@ type MainOption = {
     shortName?: string | null;
     /** How the option itself is parsed and listed; defaults to `GLib.OptionFlags.NONE`. */
     flags?: GLib.OptionFlags;
-    /** Type of argument the option takes; defaults to `GLib.OptionArg.NONE`, meaning it takes none. */
+    /**
+     * Type of argument the option takes; defaults to `GLib.OptionArg.NONE`, meaning it takes none. Read the value of
+     * a `GLib.OptionArg.STRING` option with `options.lookupValue("name", null)?.getString()[0]`; other argument types
+     * arrive as other variant types, read with the matching getter or `unpack()`.
+     */
     arg?: GLib.OptionArg;
     /** Text describing the option in `--help`. */
     description: string;
@@ -98,92 +197,139 @@ type ChildrenProps = {
 /** Paint and typography declarations GTK4 CSS accepts, spelled the way React DOM spells them. */
 type StyleProperties = Pick<
     CSSProperties,
-    | "animation" |
-    "animationDelay" |
-    "animationDirection" |
-    "animationDuration" |
-    "animationFillMode" |
-    "animationIterationCount" |
-    "animationName" |
-    "animationPlayState" |
-    "animationTimingFunction" |
-    "background" |
-    "backgroundClip" |
-    "backgroundColor" |
-    "backgroundImage" |
-    "backgroundOrigin" |
-    "backgroundPosition" |
-    "backgroundRepeat" |
-    "backgroundSize" |
-    "border" |
-    "borderBottom" |
-    "borderColor" |
-    "borderLeft" |
-    "borderRadius" |
-    "borderRight" |
-    "borderStyle" |
-    "borderTop" |
-    "borderWidth" |
-    "boxShadow" |
-    "caretColor" |
-    "color" |
-    "filter" |
-    "font" |
-    "fontFamily" |
-    "fontSize" |
-    "fontStyle" |
-    "fontVariant" |
-    "fontWeight" |
-    "letterSpacing" |
-    "lineHeight" |
-    "margin" |
-    "marginBottom" |
-    "marginLeft" |
-    "marginRight" |
-    "marginTop" |
-    "minHeight" |
-    "minWidth" |
-    "opacity" |
-    "outline" |
-    "outlineColor" |
-    "outlineOffset" |
-    "outlineStyle" |
-    "outlineWidth" |
-    "padding" |
-    "paddingBottom" |
-    "paddingLeft" |
-    "paddingRight" |
-    "paddingTop" |
-    "textDecoration" |
-    "textDecorationColor" |
-    "textDecorationLine" |
-    "textDecorationStyle" |
-    "textShadow" |
-    "textTransform" |
-    "transform" |
-    "transformOrigin" |
-    "transition" |
-    "transitionDelay" |
-    "transitionDuration" |
-    "transitionProperty" |
-    "transitionTimingFunction"
+    | "animation"
+    | "animationDelay"
+    | "animationDirection"
+    | "animationDuration"
+    | "animationFillMode"
+    | "animationIterationCount"
+    | "animationName"
+    | "animationPlayState"
+    | "animationTimingFunction"
+    | "background"
+    | "backgroundBlendMode"
+    | "backgroundClip"
+    | "backgroundColor"
+    | "backgroundImage"
+    | "backgroundOrigin"
+    | "backgroundPosition"
+    | "backgroundRepeat"
+    | "backgroundSize"
+    | "border"
+    | "borderBottom"
+    | "borderBottomColor"
+    | "borderBottomLeftRadius"
+    | "borderBottomRightRadius"
+    | "borderBottomStyle"
+    | "borderBottomWidth"
+    | "borderColor"
+    | "borderImage"
+    | "borderImageRepeat"
+    | "borderImageSlice"
+    | "borderImageSource"
+    | "borderImageWidth"
+    | "borderLeft"
+    | "borderLeftColor"
+    | "borderLeftStyle"
+    | "borderLeftWidth"
+    | "borderRadius"
+    | "borderRight"
+    | "borderRightColor"
+    | "borderRightStyle"
+    | "borderRightWidth"
+    | "borderStyle"
+    | "borderTop"
+    | "borderTopColor"
+    | "borderTopLeftRadius"
+    | "borderTopRightRadius"
+    | "borderTopStyle"
+    | "borderTopWidth"
+    | "borderWidth"
+    | "boxShadow"
+    | "caretColor"
+    | "color"
+    | "filter"
+    | "font"
+    | "fontFamily"
+    | "fontFeatureSettings"
+    | "fontKerning"
+    | "fontSize"
+    | "fontStretch"
+    | "fontStyle"
+    | "fontVariant"
+    | "fontVariantAlternates"
+    | "fontVariantCaps"
+    | "fontVariantEastAsian"
+    | "fontVariantLigatures"
+    | "fontVariantNumeric"
+    | "fontVariantPosition"
+    | "fontVariationSettings"
+    | "fontWeight"
+    | "letterSpacing"
+    | "lineHeight"
+    | "margin"
+    | "marginBottom"
+    | "marginLeft"
+    | "marginRight"
+    | "marginTop"
+    | "minHeight"
+    | "minWidth"
+    | "opacity"
+    | "outline"
+    | "outlineColor"
+    | "outlineOffset"
+    | "outlineStyle"
+    | "outlineWidth"
+    | "padding"
+    | "paddingBottom"
+    | "paddingLeft"
+    | "paddingRight"
+    | "paddingTop"
+    | "textDecoration"
+    | "textDecorationColor"
+    | "textDecorationLine"
+    | "textDecorationStyle"
+    | "textShadow"
+    | "textTransform"
+    | "transform"
+    | "transformOrigin"
+    | "transition"
+    | "transitionDelay"
+    | "transitionDuration"
+    | "transitionProperty"
+    | "transitionTimingFunction"
 >;
 
-/**
- * Style declarations for one widget. A key starting with `&` nests a block under a selector derived from
- * it, such as `"&:hover"` or `"& label"`. GTK4 CSS covers paint and typography only, so layout properties
- * such as `display`, `width` and `gap` are deliberately absent; use the widget's own layout props instead.
- */
-type Style = StyleProperties & Partial<Record<`&${string}`, StyleProperties>>;
+/** Custom properties, such as `"--accent-bg-color"`, which the widget and its descendants read through `var()`. */
+type CustomProperties = Partial<Record<`--${string}`, string | number>>;
+
+/** Style declarations for one widget, as its `style` prop takes them. */
+type Style = StyleProperties & CustomProperties & Partial<Record<`&${string}`, StyleProperties & CustomProperties>>;
 
 /** Objects a widget takes through a method call rather than a property. */
 type GtkWidgetProps = {
+    /** Text direction override; `null`, omission or `Gtk.TextDirection.NONE` restores GTK's default direction. */
+    textDirection?: Gtk.TextDirection | null | undefined;
     /** `Gtk.EventController` elements added to the widget. */
     controllers?: ReactNode | null | undefined;
     /** `Gio.ActionGroup` elements inserted into the widget, each under its own `prefix`. */
     actionGroups?: ReactNode | null | undefined;
-    /** Style declarations applied to this widget alone, outranking any class in `cssClasses`. */
+    /**
+     * Style declarations applied to this widget alone, outranking any class in `cssClasses`. A number becomes a
+     * length in pixels, so `minHeight: 48` becomes `min-height: 48px`, except in properties that take a plain number,
+     * such as `opacity` and `fontWeight`, and in custom properties; give other units as strings.
+     *
+     * A key starting with `&` nests a block under a selector derived from the widget, such as `"&:hover"`. The rest of
+     * the selector matches GTK's [CSS node names](https://docs.gtk.org/gtk4/css-overview.html#css-nodes), which each
+     * widget's API documentation lists, so `"& label"` matches the label inside a button. GTK4 CSS covers paint and
+     * typography only, so layout properties such as `display`, `width` and `gap` are absent; use the widget's own
+     * layout props instead.
+     *
+     * GTKX applies the declarations through a generated class it adds to the widget and manages; leave that class in
+     * place. `null` or omission removes the declarations.
+     */
     style?: Style | null | undefined;
+    textChildAnchor?: Gtk.TextChildAnchor | undefined;
 } & ChildrenProps;
 
 /** Props of an action group placed in a widget's `actionGroups` slot. */
@@ -202,7 +348,76 @@ type ActionMapProps = {
 type MenuProps = {
     /** Entries the menu is rebuilt from whenever they change. */
     items?: MenuItem[] | null | undefined;
+} & ChildrenProps;
+
+type MenuItemProps = MenuItemAttributes & {
+    submenu?: ReactNode;
+    section?: ReactNode;
 };
+
+/** Props of an element whose generated menu shows widgets in its `custom` items. */
+type CustomChildrenProps = {
+    /**
+     * Widgets shown in the menu, keyed by the `custom` attribute of the item each one replaces, like
+     * `<child type="ID">` in GtkBuilder. They stay in place when the menu model or its items change. A key that no
+     * item's `custom` attribute names leaves its widget out of the menu.
+     */
+    customChildren?: Record<string, ReactNode> | null | undefined;
+};
+
+/** Props of a `Gtk.Window` element and its subclasses. */
+type GtkWindowProps = {
+    /**
+     * Whether the window is shown. GTKX presents the window when it mounts unless `visible` is `false`, or `visible`
+     * is absent and `defaultVisible` is `false`; a window rendered with `visible={false}` stays hidden until `visible`
+     * becomes `true`.
+     */
+    visible?: boolean | null | undefined;
+    /**
+     * Window the window stays above as its transient parent. Except on an application window, it defaults to the
+     * nearest window ancestor; another window makes that one the parent, and `null` keeps the window independent.
+     */
+    transientFor?: NativeInstance<Gtk.Window> | null | undefined;
+} & ChildrenProps;
+
+/** Props of a `Gtk.MenuButton` element. */
+type GtkMenuButtonProps = CustomChildrenProps & ChildrenProps;
+
+/** Props of a `Gtk.SearchBar` element, whose `children` is the content it reveals. */
+type GtkSearchBarProps = {
+    /**
+     * Entry the bar drives, as `connectEntry` connects it: Escape in the entry ends search mode, enabling search mode
+     * focuses the entry, and keys typed in `keyCaptureWidget` go to it. GTK connects an entry that is the bar's direct
+     * child itself; name one placed deeper, such as in a box beside other buttons. `null`, or removing the prop after
+     * passing an entry, disconnects the bar's entry, even one GTK connected.
+     *
+     * @example
+     * ```tsx
+     * const [entry, setEntry] = useState<Gtk.SearchEntry | null>(null);
+     *
+     * <GtkSearchBar
+     *     entry={entry}
+     *     searchModeEnabled={open}
+     *     onNotifySearchModeEnabled={setOpen}
+     *     keyCaptureWidget={view}
+     * >
+     *     <AdwClamp>
+     *         <GtkBox spacing={6}>
+     *             <GtkSearchEntry ref={setEntry} hexpand />
+     *             <GtkToggleButton iconName="folder-open-symbolic" />
+     *         </GtkBox>
+     *     </AdwClamp>
+     * </GtkSearchBar>
+     * ```
+     */
+    entry?: NativeInstance<Gtk.Editable> | null | undefined;
+} & ChildrenProps;
+
+type AdwToggleGroupProps = ChildrenProps &
+    (
+        | { active?: Adw.ToggleGroup["active"] | undefined; activeName?: never }
+        | { activeName?: Adw.ToggleGroup["activeName"] | undefined; active?: never }
+    );
 
 /** Props of a `Gtk.ShortcutController` element. */
 type GtkShortcutControllerProps = {
@@ -210,10 +425,82 @@ type GtkShortcutControllerProps = {
     shortcuts?: ReactNode | null | undefined;
 };
 
+/** Props of a `Gtk.EventControllerKey` element. */
+type GtkEventControllerKeyProps = {
+    /**
+     * Input method the controller hands key events to before reporting them, a `Gtk.IMContext` element such as
+     * `GtkIMMulticontext`, as `setImContext` sets it. The controller's widget is the input method's client widget
+     * while the widget is realized. Removing the element unsets both.
+     *
+     * @example
+     * ```tsx
+     * <GtkDrawingArea
+     *     focusable
+     *     controllers={
+     *         <GtkEventControllerKey onKeyPressed={onKeyPressed}>
+     *             <GtkIMMulticontext
+     *                 onCommit={(text) => dispatch({ type: "input", text })}
+     *                 onPreeditChanged={(im) => setPreedit(im.getPreeditString()[0])}
+     *             />
+     *         </GtkEventControllerKey>
+     *     }
+     * />
+     * ```
+     */
+    children?: ReactNode;
+};
+
+type GtkCallbackActionElementProps = {
+    callback: Gtk.ShortcutFunc;
+} & GeneratedElementProps<object, "callback">;
+
+/** Callbacks defining a `Gtk.CustomLayout`; updates keep the native layout instance. */
+type GtkCustomLayoutElementProps = {
+    /** Request mode, defaulting to constant size. */
+    requestMode?: Gtk.CustomRequestModeFunc | null | undefined;
+    /**
+     * Computes the owning widget's sizes, returned as `[minimum, natural, minimumBaseline, naturalBaseline]`. A new
+     * callback on a later render invalidates the measurements without replacing the layout, so an inline callback can
+     * read current props.
+     */
+    measure: Gtk.CustomMeasureFunc;
+    /** Allocates the owning widget's children. */
+    allocate: Gtk.CustomAllocateFunc;
+};
+
+type GtkShortcutTriggerElementProps = {
+    accelerator: string;
+} & GeneratedElementProps<object, "accelerator">;
+
+/**
+ * Props of a `Gtk.MediaFile` element, which opens its source when it is created. Its playback and audio state are the
+ * stream's own props, such as `playing`, `muted`, `volume` and `loop`. A `GtkVideo` given the stream sets its `loop`
+ * to the video's own, so pass `loop` to the video there.
+ *
+ * @example
+ * ```tsx
+ * const QuickLook = ({ file, playing }: { file: Gio.File; playing: boolean }) => (
+ *     <GtkVideo loop mediaStream={<GtkMediaFile file={file} muted playing={playing} />} />
+ * );
+ * ```
+ */
+type GtkMediaFileElementProps = {
+    /**
+     * File the stream plays. A file with another URI builds a new media file and closes the one it replaces, so a
+     * widget showing the stream switches to the new one; a new `Gio.File` for the same URI keeps the stream.
+     */
+    file?: Gio.File | null | undefined;
+    /**
+     * Stream of media data played when there is no `file`. Changing it throws: give the element a `key` that changes
+     * with it.
+     */
+    inputStream?: Gio.InputStream | null | undefined;
+};
+
 /** Props of a `Gtk.Overlay` element, whose `children` is the widget the overlays sit above. */
 type GtkOverlayProps = {
     /** Widgets stacked over the main child. */
-    overlays?: ReactNode | null | undefined;
+    overlay?: ReactNode | null | undefined;
 } & ChildrenProps;
 
 /** Props of a `Gtk.ConstraintLayout` element. */
@@ -226,18 +513,50 @@ type GtkConstraintLayoutProps = {
     vfl?: VflConstraints[] | null | undefined;
 };
 
-/** Props of `GtkTextChildAnchor`, which embeds either a child widget or a paintable in a text buffer. */
+/**
+ * Props of `GtkTextChildAnchor`, which embeds either a child widget or a paintable in a text buffer.
+ *
+ * GTK cannot move an anchor within its buffer, so a render that moves a keyed anchor past another anchor of the same
+ * buffer throws. Give the anchor that moves a new key so it is created anew. Moving another keyed child, such as a tag,
+ * across two or more anchors can also throw, because React carries out that move by moving the anchors; give the moved
+ * child a new key.
+ */
 type GtkTextChildAnchorProps = {
     /** Image inserted into the buffer instead of an anchored widget; giving both is an error. */
     paintable?: Gdk.Paintable | null | undefined;
+    /** Character the buffer's text holds in place of the anchor; a string of any other length is an error. */
+    replacement?: string | undefined;
 } & ChildrenProps;
 
-/** Props of a `Gtk.HeaderBar` or `Gtk.ActionBar` element. */
+/** Props of a `Gtk.HeaderBar`, `Adw.HeaderBar` or `Gtk.ActionBar` element. */
 type GtkHeaderBarProps = {
-    /** Widgets packed at the start of the bar. */
+    /**
+     * Widgets packed at the start of the bar. The element packs its `children` there too, so pass widgets whose
+     * relative order matters through only one of `children` and `start`.
+     */
     start?: ReactNode | null | undefined;
     /** Widgets packed at the end of the bar. */
     end?: ReactNode | null | undefined;
+};
+
+/** Props of a `Gtk.ActionBar` element. */
+type GtkActionBarProps = {
+    /** Widget shown in the middle of the bar. */
+    center?: ReactNode | null | undefined;
+} & GtkHeaderBarProps;
+
+/** Props of a `Gtk.Notebook` element, whose `children` are its pages. */
+type GtkNotebookProps = {
+    /** Widget shown before the tabs. */
+    actionStart?: ReactNode | null | undefined;
+    /** Widget shown after the tabs. */
+    actionEnd?: ReactNode | null | undefined;
+} & ChildrenProps;
+
+/** Props of a `Gtk.NotebookPage` element. */
+type GtkNotebookPageProps = {
+    /** Widget shown as the page's tab in place of its `tabLabel` text. */
+    tab?: ReactNode | null | undefined;
 };
 
 /** Props of a `Gtk.Scale` element. */
@@ -249,10 +568,15 @@ type GtkScaleProps = {
 /** Props of a `Gtk.ListBox` element. */
 type GtkListBoxProps = {
     /**
-     * Index of the row to select; `-1` or `null` selects none. Applied once the row exists, and
-     * re-applied whenever the box's own selection drifts from it. Left alone while the prop is absent.
+     * Index of the row to select; a negative index or `null` selects none, and a non-integer throws a `RangeError`.
+     * Until that row exists, the current selection stays, and the index applies once it does. Re-applied whenever the
+     * box's own selection drifts from it, so update the value from `onRowSelected`, which reports native selection
+     * changes but not GTKX's own updates or rows a commit removes, to keep a new selection. Left alone while the prop
+     * is absent.
      */
     selectedIndex?: number | null | undefined;
+    /** Widget shown in place of the rows while the box has none to show. */
+    placeholder?: ReactNode | null | undefined;
 } & ChildrenProps;
 
 /** Props of a `Gtk.Calendar` element. */
@@ -282,21 +606,96 @@ type GtkAboutDialogProps = {
     creditSections?: CreditSection[] | null | undefined;
 };
 
+/** Additional metadata for an `Adw.AboutDialog`, fixed once each nonempty list is applied. */
+type AdwAboutDialogProps = {
+    /**
+     * Additional links below the website. Libadwaita cannot remove one, so once the list is applied nonempty, a
+     * different list throws; give the dialog a new key to replace it.
+     */
+    links?: AboutDialogLink[] | null | undefined;
+    /**
+     * Additional credits sections. Libadwaita cannot remove one, so once the list is applied nonempty, a different
+     * list throws; give the dialog a new key to replace it.
+     */
+    creditSections?: AboutDialogSection[] | null | undefined;
+    /**
+     * Acknowledgement sections. Libadwaita cannot remove one, so once the list is applied nonempty, a different list
+     * throws; give the dialog a new key to replace it.
+     */
+    acknowledgementSections?: AboutDialogSection[] | null | undefined;
+    /**
+     * Copyright and license sections. Libadwaita cannot remove one, so once the list is applied nonempty, a different
+     * list throws; give the dialog a new key to replace it.
+     */
+    legalSections?: AboutDialogLegalSection[] | null | undefined;
+    /**
+     * Related applications. Libadwaita cannot remove one, so once the list is applied nonempty, a different list
+     * throws; give the dialog a new key to replace it.
+     */
+    otherApps?: AboutDialogOtherApp[] | null | undefined;
+};
+
+/** Configuration shared by `Adw.TabBar` and `Adw.TabOverview`. */
+type AdwTabDropProps = {
+    /**
+     * Additional drop formats and actions, whose `actions` and `types` can follow React state; drops are reported to
+     * `onExtraDragDrop`. Removing the prop disables the extra target.
+     */
+    extraDropTarget?: TabExtraDropTarget | null | undefined;
+};
+
+/** Props of a page owned by an `Adw.TabView`. */
+type AdwTabPageProps = {
+    /**
+     * Whether its current owning view pins this page; removing the prop unpins it. Changing it moves the page as
+     * libadwaita does: after the other pinned pages, or before the other unpinned ones. Keyed pages keep their JSX
+     * order within each pin group.
+     */
+    pinned?: boolean | undefined;
+    /**
+     * Whether this page is its owning view's selected page. Turning it on, or adding the page with it on, selects the
+     * page; turning it off or removing it leaves the selection as it is, since a view with pages always has one
+     * selected. The view selects other pages itself, such as the one the user clicks in an `AdwTabBar`, so update the
+     * value from `onNotifySelected`.
+     *
+     * @example
+     * ```tsx
+     * <AdwTabView>
+     *     {documents.map((document) => (
+     *         <AdwTabPage
+     *             key={document.path}
+     *             title={document.name}
+     *             selected={document.path === activePath}
+     *             onNotifySelected={(selected) => {
+     *                 if (selected) setActivePath(document.path);
+     *             }}
+     *         >
+     *             <Editor document={document} />
+     *         </AdwTabPage>
+     *     ))}
+     * </AdwTabView>
+     * ```
+     */
+    selected?: boolean | undefined;
+} & ChildrenProps;
+
 /** Props of a `Gtk.Application` element, whose `children` are the windows it owns. */
 type GtkApplicationProps = {
     /** Accelerators bound to the application's actions. */
     actionAccels?: ActionAccel[] | null | undefined;
     /**
      * Command-line options the application parses, registered before it starts. GLib offers no way to
-     * unregister one, so the list cannot change once it has been applied.
+     * unregister one, so the list cannot change once it has been applied. GLib's
+     * [`add_main_option_entries`](https://docs.gtk.org/gio/method.Application.add_main_option_entries.html) documents
+     * the fields and when each handler sees them.
      */
     mainOptions?: MainOption[] | null | undefined;
 } & ChildrenProps;
 
 /** Props of a `Gtk.DropTarget` element. */
 type GtkDropTargetProps = {
-    /** GTypes the target accepts a drop of. */
-    types?: GObject.Type[] | null | undefined;
+    /** GTypes or generated classes the target accepts a drop of. */
+    types?: Parameters<Gtk.DropTarget["setGtypes"]>[0] | undefined;
 };
 
 /** Props of a `Gtk.DrawingArea` element. */
@@ -311,35 +710,129 @@ type GtkDragSourceProps = {
     icon?: DragSourceIcon | null | undefined;
 };
 
+/** One button in an `Adw.AlertDialog`'s `responses` prop. */
+type AlertDialogResponse = {
+    /** Name the dialog reports on `onResponse` when this button is chosen. */
+    id: string;
+    /** Text shown on the button. */
+    label: string;
+    /** Styling the button is given, such as suggested or destructive; defaults to the plain appearance. */
+    appearance?: Adw.ResponseAppearance;
+    /** Whether the button can be activated; defaults to true. */
+    isEnabled?: boolean;
+};
+
+/** Props of an `Adw.AlertDialog` element. */
+type AdwAlertDialogProps = {
+    /** Buttons the dialog offers, added and removed as the list changes. */
+    responses?: AlertDialogResponse[] | null | undefined;
+    /**
+     * Widget set as the dialog's extra child, shown below the `heading` and `body` and above the
+     * response buttons, leaving the dialog's own chrome in place.
+     */
+    children?: ReactNode;
+};
+
+/** Props of an `Adw.PreferencesRow` element. */
+type AdwPreferencesRowProps = {
+    /** Widgets added at the start of the row, before its title. */
+    prefix?: ReactNode | null | undefined;
+    /**
+     * Widgets added at the end of the row. An `Adw.ActionRow` or `Adw.EntryRow` adds its `children` as suffixes too,
+     * so pass widgets whose relative order matters through only one of `children` and `suffix`.
+     */
+    suffix?: ReactNode | null | undefined;
+};
+
+/** Props of an `Adw.ExpanderRow` element. */
+type AdwExpanderRowProps = {
+    /** Widgets added to the area the row reveals when it expands. */
+    children?: ReactNode;
+} & AdwPreferencesRowProps;
+
+/** Props of an `Adw.ToolbarView` element, whose `children` is the content the bars surround. */
+type AdwToolbarViewProps = {
+    /** Widgets stacked above the content. */
+    top?: ReactNode | null | undefined;
+    /** Widgets stacked below the content. */
+    bottom?: ReactNode | null | undefined;
+} & ChildrenProps;
+
+/** Props of an element that hosts breakpoints, such as `Adw.Window` or `Adw.BreakpointBin`. */
+type AdwBreakpointsProps = {
+    /** `Adw.Breakpoint` elements added to the element, each applying while its condition holds. */
+    breakpoints?: ReactNode | null | undefined;
+} & ChildrenProps;
+
+/** Props of an `Adw.MultiLayoutView` element. */
+type AdwMultiLayoutViewProps = {
+    /** `Adw.Layout` elements added to the view, each holding the content it lays out. */
+    layouts?: ReactNode | null | undefined;
+    /**
+     * Widget the view places in the `Adw.LayoutSlot` whose `id` is the prop name without its `Slot`
+     * suffix, so `sidebarSlot` fills the slot with id `sidebar` in whichever layout is current.
+     */
+    [slot: `${string}Slot`]: ReactNode | null | undefined;
+};
+
 export {
-    type MenuItem,
-    type VflConstraints,
+    type ConstructOnlyMetadata,
+    type ConstructOnlyPropNames,
+    type GeneratedElementProps,
+    type constructOnlyProps,
     type ScaleMark,
     type LevelBarOffset,
     type CreditSection,
+    type AboutDialogLink,
+    type AboutDialogSection,
+    type AboutDialogLegalSection,
+    type AboutDialogOtherApp,
+    type TabExtraDropTarget,
     type MainOption,
     type ActionAccel,
     type DragSourceIcon,
     type ChildrenProps,
     type GtkWidgetProps,
-    type Style,
-    type StyleProperties,
     type ActionGroupProps,
     type ActionMapProps,
     type MenuProps,
+    type MenuItemProps,
+    type CustomChildrenProps,
+    type GtkWindowProps,
+    type GtkMenuButtonProps,
+    type GtkSearchBarProps,
+    type AdwToggleGroupProps,
     type GtkShortcutControllerProps,
+    type GtkEventControllerKeyProps,
+    type GtkCallbackActionElementProps,
+    type GtkCustomLayoutElementProps,
+    type GtkShortcutTriggerElementProps,
+    type GtkMediaFileElementProps,
     type GtkOverlayProps,
     type GtkTextChildAnchorProps,
     type GtkConstraintLayoutProps,
     type GtkHeaderBarProps,
+    type GtkActionBarProps,
+    type GtkNotebookProps,
+    type GtkNotebookPageProps,
     type GtkScaleProps,
     type GtkListBoxProps,
     type GtkCalendarProps,
     type GtkLevelBarProps,
     type GtkSizeGroupProps,
     type GtkAboutDialogProps,
+    type AdwAboutDialogProps,
+    type AdwTabDropProps,
+    type AdwTabPageProps,
     type GtkApplicationProps,
     type GtkDropTargetProps,
     type GtkDrawingAreaProps,
     type GtkDragSourceProps,
+    type AlertDialogResponse,
+    type AdwAlertDialogProps,
+    type AdwPreferencesRowProps,
+    type AdwExpanderRowProps,
+    type AdwToolbarViewProps,
+    type AdwBreakpointsProps,
+    type AdwMultiLayoutViewProps,
 };

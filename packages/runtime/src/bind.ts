@@ -1,4 +1,7 @@
-import { call, type Descriptor, bind as nativeBind } from "@gtkx/native";
+import { bind as nativeBind } from "./native.js";
+import type { Descriptor } from "./descriptor-types.js";
+import { compileCallPlan, createCall } from "./call.js";
+import { callLayout } from "./call-layout.js";
 
 /**
  * Precompiles a call to a C function, marshalling the values it is given through the argument
@@ -17,26 +20,24 @@ function bind(
     argDescriptors: Descriptor[],
     returnDescriptor: Descriptor,
 ): (...values: unknown[]) => unknown {
-    const descriptor = nativeBind(sharedLibrary, symbol, argDescriptors, returnDescriptor);
+    const plans = compileCallPlan(argDescriptors, returnDescriptor);
+    const descriptor = nativeBind(
+        sharedLibrary,
+        symbol,
+        plans.args.map((argument) => argument.compiled),
+        plans.returns.compiled,
+        callLayout(argDescriptors),
+    );
 
-    return (...values) => call(descriptor, values);
+    const invoke = createCall(descriptor, plans);
+
+    return (...values) => invoke(values);
 }
 
 function createBindCache(): (key: string, ...args: Parameters<typeof bind>) => ReturnType<typeof bind> {
     const cache: Map<string, ReturnType<typeof bind>> = new Map();
 
-    return (key, ...args) => {
-        const existing = cache.get(key);
-
-        if (existing !== undefined) {
-            return existing;
-        }
-
-        const bound = bind(...args);
-        cache.set(key, bound);
-
-        return bound;
-    };
+    return (key, ...args) => cache.getOrInsertComputed(key, () => bind(...args));
 }
 
 export { bind, createBindCache };

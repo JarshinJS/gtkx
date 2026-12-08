@@ -1,0 +1,221 @@
+{
+    "upstream": "https://github.com/GNOME/gobject-introspection-tests",
+    "revision": "5987255086f59ca271a3a0aa53fbbb15b189be65",
+    "refresh": "Run pnpm exec nx run @gtkx/native:test-asan --skip-nx-cache without filters, then pnpm exec tsx packages/e2e/tests/helpers/native-fixtures-coverage.ts --write",
+    "methodology": "V8 precise execution coverage of generated namespace functions, concrete constructors, class/interface methods and each getter/setter, matched by receiver and source range. Native tests assert their upstream contracts under ASan with per-test LSan. This measures generated callable coverage, not C branch coverage. The raw GIR audit independently requires bindings for every introspectable callable, signal, property access mode and virtual method, except the callables and signals that pass a native address, which bindings omit; lifecycle-only vfuncs require metadata but have no generated call proxy. Declarations disabled by the upstream scanner are listed separately. Signal contracts are asserted separately by the signal and property suites. diagnosticOnly entries assert missing upstream C symbols; they do not execute a native implementation.",
+    "evidence": "build/native-tests/coverage/inventory.json",
+    "suites": [
+        "abi-validation.test.ts",
+        "abi-values.test.ts",
+        "arrays-c.test.ts",
+        "arrays-containers.test.ts",
+        "boxed.test.ts",
+        "cairo-conversion.test.ts",
+        "cairo-coverage.test.ts",
+        "callbacks.test.ts",
+        "compiled-descriptors.test.ts",
+        "diagnostics.test.ts",
+        "enums-flags.test.ts",
+        "errors.test.ts",
+        "field-bounds.test.ts",
+        "flat-values.test.ts",
+        "floating-objects.test.ts",
+        "foreign-record.test.ts",
+        "foreign-thread.test.ts",
+        "function-signatures.test.ts",
+        "fundamentals.test.ts",
+        "gtypes.test.ts",
+        "gvalues.test.ts",
+        "hashtables.test.ts",
+        "inout-coverage.test.ts",
+        "lifecycle-callbacks.test.ts",
+        "lifecycle-resolution.test.ts",
+        "lifecycle-scopes.test.ts",
+        "marshalling-coverage.test.ts",
+        "marshalling-signals.test.ts",
+        "nested-arrays.test.ts",
+        "numbers.test.ts",
+        "numeric-transport.test.ts",
+        "objects.test.ts",
+        "opaque-handle-overrides.test.ts",
+        "opaque-handles.test.ts",
+        "outputs.test.ts",
+        "pointer-callbacks.test.ts",
+        "properties.test.ts",
+        "reference-storage.test.ts",
+        "regex-ownership.test.ts",
+        "regress-coverage.test.ts",
+        "regress-properties.test.ts",
+        "regress-records.test.ts",
+        "runloop.test.ts",
+        "scalar-abi.test.ts",
+        "shared-buffers.test.ts",
+        "signals.test.ts",
+        "strings.test.ts",
+        "structs.test.ts",
+        "transfer-matrix.test.ts",
+        "transfer-overrides.test.ts",
+        "value-transforms.test.ts",
+        "vfuncs-interfaces.test.ts",
+        "view-lifetime.test.ts",
+        "vtable-handles.test.ts",
+        "wrapper-collection.test.ts",
+        "wrapper-lifetime.test.ts"
+    ],
+    "upstreamSurface": [
+        {
+            "namespace": "GIMarshallingTests",
+            "callableCount": 658,
+            "generatedCallableCount": 657,
+            "omittedCallables": [
+                {
+                    "symbol": "gi_marshalling_tests_pointer_in_return",
+                    "owner": "GIMarshallingTests",
+                    "name": "pointer_in_return"
+                }
+            ],
+            "scannerExcludedCallables": [],
+            "missingNativeSymbols": [
+                "gi_marshalling_tests_object_full_in",
+                "gi_marshalling_tests_object_method_variant_array_in"
+            ],
+            "signalCount": 11,
+            "generatedSignalCount": 11,
+            "omittedSignals": [],
+            "scannerExcludedSignals": [],
+            "propertyCount": 49,
+            "generatedPropertyCount": 49,
+            "omittedProperties": [],
+            "scannerExcludedProperties": [],
+            "virtualMethodCount": 34,
+            "generatedVirtualMethodCount": 34,
+            "omittedVirtualMethods": [],
+            "scannerExcludedVirtualMethods": [],
+            "lifecycleVirtualMethods": []
+        },
+        {
+            "namespace": "Regress",
+            "callableCount": 383,
+            "generatedCallableCount": 380,
+            "omittedCallables": [
+                {
+                    "symbol": "regress_annotation_object_with_voidp",
+                    "owner": "AnnotationObject",
+                    "name": "with_voidp"
+                },
+                {
+                    "symbol": "regress_foo_object_various",
+                    "owner": "FooObject",
+                    "name": "various"
+                },
+                {
+                    "symbol": "regress_introspectable_via_alias",
+                    "owner": "Regress",
+                    "name": "introspectable_via_alias"
+                }
+            ],
+            "scannerExcludedCallables": [
+                "regress_annotation_object_watch",
+                "regress_foo_object_new_cookie",
+                "regress_foo_object_skipped_method",
+                "regress_foo_object_take_all",
+                "regress_foo_rectangle_new",
+                "regress_foo_skip_me",
+                "regress_foo_some_variant",
+                "regress_foo_some_variant_ptr",
+                "regress_foo_test_varargs_callback",
+                "regress_foo_test_varargs_callback2",
+                "regress_foo_test_varargs_callback3",
+                "regress_not_introspectable_via_alias",
+                "regress_random_function_with_skipped_structure",
+                "regress_test_skip_unannotated_callback",
+                "regress_test_value_get_fundamental_object",
+                "regress_test_value_set_fundamental_object"
+            ],
+            "missingNativeSymbols": [
+                "regress_foo_async_ready_callback",
+                "regress_foo_bunion_get_contained_type",
+                "regress_foo_dbus_data_method",
+                "regress_foo_destroy_notify_callback",
+                "regress_foo_test_const_char_param",
+                "regress_foo_test_const_char_retval",
+                "regress_foo_test_const_struct_param",
+                "regress_foo_test_const_struct_retval",
+                "regress_foo_test_unsigned_type",
+                "regress_set_abort_on_error"
+            ],
+            "signalCount": 27,
+            "generatedSignalCount": 25,
+            "omittedSignals": [
+                {
+                    "owner": "AnnotationObject",
+                    "name": "doc-empty-arg-parsing"
+                },
+                {
+                    "owner": "FooObject",
+                    "name": "signal"
+                }
+            ],
+            "scannerExcludedSignals": [],
+            "propertyCount": 23,
+            "generatedPropertyCount": 23,
+            "omittedProperties": [],
+            "scannerExcludedProperties": ["FooObject::hidden"],
+            "virtualMethodCount": 12,
+            "generatedVirtualMethodCount": 12,
+            "omittedVirtualMethods": [],
+            "scannerExcludedVirtualMethods": [],
+            "lifecycleVirtualMethods": ["TestFundamentalObject::finalize"]
+        }
+    ],
+    "namespaces": {
+        "GIMarshallingTests": {
+            "generated": 876,
+            "executed": 868,
+            "unavailable": [
+                {
+                    "reason": "Abstract record with no upstream constructor, factory or function returning an instance.",
+                    "members": ["NotSimpleStruct.get:pointer", "NotSimpleStruct.set:pointer"]
+                },
+                {
+                    "reason": "Abstract union with no upstream constructor, factory or function returning an instance.",
+                    "members": [
+                        "UnregisteredUnion.get:long",
+                        "UnregisteredUnion.set:long",
+                        "UnregisteredUnion.get:size",
+                        "UnregisteredUnion.set:size",
+                        "UnregisteredUnion.get:str",
+                        "UnregisteredUnion.set:str"
+                    ]
+                }
+            ],
+            "diagnosticOnly": ["Object.method:fullIn", "Object.method:methodVariantArrayIn"]
+        },
+        "Regress": {
+            "generated": 611,
+            "executed": 609,
+            "unavailable": [
+                {
+                    "reason": "Private owned pointer; overwriting it would corrupt the boxed destructor's ownership.",
+                    "members": ["TestBoxed.set:priv"]
+                },
+                {
+                    "reason": "Native reference-count bookkeeping; arbitrary mutation invalidates object lifetime.",
+                    "members": ["TestBoxedC.set:refcount"]
+                }
+            ],
+            "diagnosticOnly": [
+                "Regress.function:fooAsyncReadyCallback",
+                "Regress.function:fooDestroyNotifyCallback",
+                "Regress.function:fooTestConstCharParam",
+                "Regress.function:fooTestConstCharRetval",
+                "Regress.function:fooTestConstStructParam",
+                "Regress.function:fooTestConstStructRetval",
+                "Regress.function:fooTestUnsignedType",
+                "Regress.function:setAbortOnError",
+                "FooDBusData.method:method",
+                "FooBUnion.method:getContainedType"
+            ]
+        }
+    }
+}

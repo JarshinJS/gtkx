@@ -1,6 +1,6 @@
 import type { CSSInterpolation, RegisteredCache, SerializedStyles } from "@emotion/serialize";
 import { serializeStyles } from "@emotion/serialize";
-import { eachRule, terminateDeclarations } from "./serialize-rule.js";
+import { serializeRule, terminateDeclarations } from "./serialize-rule.js";
 import { StyleSheet } from "./stylesheet.js";
 
 /** A `cx` argument: a non-empty class name, or a boolean or nullish value that is dropped. */
@@ -15,15 +15,26 @@ type Css = {
     css: (...args: CSSInterpolation[]) => string;
     /**
      * Filters out falsy tokens and returns the remaining class names, collapsing two or more
-     * GTKX-generated classes into one merged class where later styles win.
+     * GTKX-generated classes into one merged class where later declarations win. Nested rules
+     * and at-rules follow all merged declarations, as within one `css` call.
      */
     cx: (...classNames: CxToken[]) => string[];
     /** Serializes and inserts the given styles into the stylesheet globally, unscoped by any class. */
     injectGlobal: (...args: CSSInterpolation[]) => void;
+    /**
+     * Removes the global styles injected for `owner` and returns an `injectGlobal` whose styles belong to
+     * `owner`. They keep the stylesheet position of the owner's first styles.
+     */
+    injectGlobalFor: (owner: string) => (...args: CSSInterpolation[]) => void;
 };
 
 type TokenPartition = { rawClasses: string[]; registeredStyles: string[] };
-type CssState = { sheet: StyleSheet; inserted: Set<string>; registered: RegisteredCache };
+type CssState = {
+    sheet: StyleSheet;
+    global: Set<string>;
+    scoped: Set<string>;
+    registered: RegisteredCache;
+};
 
 const KEY = "gtkx";
 
@@ -47,39 +58,51 @@ const partitionTokens = (tokens: string[], registered: RegisteredCache): TokenPa
     return { rawClasses, registeredStyles };
 };
 
-const insertRules = (state: CssState, input: string): void => {
-    eachRule(input, (rule) => {
-        state.sheet.insert(rule);
-    });
-};
-
-const didMarkNewStyle = (state: CssState, serialized: SerializedStyles): boolean => {
-    if (state.inserted.has(serialized.name)) {
+const didMarkNewStyle = (inserted: Set<string>, serialized: SerializedStyles): boolean => {
+    if (inserted.has(serialized.name)) {
         return false;
     }
 
-    state.inserted.add(serialized.name);
+    inserted.add(serialized.name);
 
     return true;
 };
 
 const insertStyles = (state: CssState, serialized: SerializedStyles): void => {
-    if (!didMarkNewStyle(state, serialized)) {
+    if (!didMarkNewStyle(state.scoped, serialized)) {
         return;
     }
 
     const className = getClassName(serialized);
     const styles = terminateDeclarations(serialized.styles);
-    insertRules(state, `.${className}{${styles}}`);
+
+    state.sheet.insert(serializeRule(`.${className}{${styles}}`));
+
     state.registered[className] = styles;
 };
 
-const insertWithoutScoping = (state: CssState, serialized: SerializedStyles): void => {
-    if (!didMarkNewStyle(state, serialized)) {
+const insertWithoutScoping = (
+    state: CssState,
+    inserted: Set<string>,
+    args: CSSInterpolation[],
+    owner?: string,
+): void => {
+    const serialized = serializeStyles(args, state.registered);
+
+    if (!didMarkNewStyle(inserted, serialized)) {
         return;
     }
 
-    insertRules(state, serialized.styles);
+    state.sheet.insert(serializeRule(serialized.styles), owner);
+};
+
+const injectGlobalFor = (state: CssState, owner: string): Css["injectGlobal"] => {
+    const inserted: Set<string> = new Set();
+    state.sheet.clear(owner);
+
+    return (...args) => {
+        insertWithoutScoping(state, inserted, args, owner);
+    };
 };
 
 const cssClassName = (state: CssState, args: CSSInterpolation[]): string => {
@@ -100,15 +123,21 @@ const cxClassNames = (state: CssState, classNames: CxToken[]): string[] => {
     return [...rawClasses, cssClassName(state, [registeredStyles.join("")])];
 };
 
-const createCss = (): Css => {
-    const state: CssState = { sheet: new StyleSheet(), inserted: new Set(), registered: {} };
+const createCss = (priority: number): Css => {
+    const state: CssState = {
+        sheet: new StyleSheet(priority),
+        global: new Set(),
+        scoped: new Set(),
+        registered: Object.create(null) as RegisteredCache,
+    };
 
     return {
         css: (...args) => cssClassName(state, args),
         cx: (...classNames) => cxClassNames(state, classNames),
         injectGlobal: (...args) => {
-            insertWithoutScoping(state, serializeStyles(args, state.registered));
+            insertWithoutScoping(state, state.global, args);
         },
+        injectGlobalFor: (owner) => injectGlobalFor(state, owner),
     };
 };
 

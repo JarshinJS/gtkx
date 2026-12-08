@@ -8,6 +8,8 @@ export default mergeConfig(
         plugins: [gtkx()],
         test: {
             name: "navigation",
+            fsModuleCache: true,
+            execArgv: ["--expose-gc"],
         },
     }),
 );

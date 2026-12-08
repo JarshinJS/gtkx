@@ -1,5 +1,6 @@
 import { sourceStringLiteral } from "@gtkx/utils";
 import type { ModuleContext } from "../../writer/context.js";
+import { type GirNamespace, sharedLibraryOf } from "../../gir/namespace.js";
 import { PRIMITIVE_TS_TYPE } from "../../gir/primitives.js";
 
 type TypeSource = {
@@ -7,52 +8,71 @@ type TypeSource = {
     glibTypeName: string | undefined;
 };
 
+type GtypeSource = { typeName: string } | { library: string; typeFnName: string };
+
 const gtypeTsType = (context: ModuleContext): string =>
     context.namespace.name === "GObject" ? "Type" : PRIMITIVE_TS_TYPE.gtype;
 
 const gtypeParamTsType = (context: ModuleContext): string => {
     context.addRuntimeTypeImport("AnyClass");
     context.addRuntimeTypeImport("TypedClass");
+    const typedEnum = context.addRuntimeTypeImport("TypedEnum");
 
-    return `${gtypeTsType(context)} | AnyClass<TypedClass>`;
+    return `${gtypeTsType(context)} | AnyClass<TypedClass> | ${typedEnum}`;
 };
 
 const gtypeMemberDeclaration = (context: ModuleContext): string => `declare __type__: ${gtypeTsType(context)};`;
 
-const renderInternGtype = (context: ModuleContext, typeName: string | undefined): string | undefined => {
-    if (typeName === undefined) {
-        return undefined;
-    }
-
+const renderInternGtype = (context: ModuleContext, typeName: string): string => {
     if (context.namespace.name !== "GObject") {
         context.addRuntimeImport("typeFromName");
+
+        return `typeFromName(${sourceStringLiteral(typeName)})`;
     }
 
-    return `typeFromName(${sourceStringLiteral(typeName)})`;
+    context.module.imports.addNamed("@gtkx/runtime", "typeFromName", false, "runtimeTypeFromName");
+
+    return `runtimeTypeFromName(${sourceStringLiteral(typeName)})`;
 };
 
-const renderResolveGtype = (context: ModuleContext, typeFnName: string): string | undefined => {
-    const lib = context.namespace.sharedLibrary;
+const gtypeSource = (namespace: GirNamespace, source: TypeSource): GtypeSource | undefined => {
+    const { glibGetType, glibTypeName } = source;
 
-    if (lib === undefined) {
+    if (namespace.name === "GLib" && glibGetType === "g_match_info_get_type") {
+        return { typeName: "GtkxMatchInfo" };
+    }
+
+    if (glibGetType === undefined) {
         return undefined;
+    }
+
+    if (glibGetType === "intern") {
+        return glibTypeName === undefined ? undefined : { typeName: glibTypeName };
+    }
+
+    const library = sharedLibraryOf(namespace);
+
+    return library === undefined ? undefined : { library, typeFnName: glibGetType };
+};
+
+/** Whether the module of a type's namespace registers the type's GType, as `renderSourceGtype` renders it. */
+const hasSourceGtype = (namespace: GirNamespace, source: TypeSource): boolean =>
+    gtypeSource(namespace, source) !== undefined;
+
+const renderSourceGtype = (context: ModuleContext, source: TypeSource): string | undefined => {
+    const gtype = gtypeSource(context.namespace, source);
+
+    if (gtype === undefined) {
+        return undefined;
+    }
+
+    if ("typeName" in gtype) {
+        return renderInternGtype(context, gtype.typeName);
     }
 
     context.addRuntimeImport("resolveType");
 
-    return `resolveType(${sourceStringLiteral(lib)}, ${sourceStringLiteral(typeFnName)})`;
+    return `resolveType(${sourceStringLiteral(gtype.library)}, ${sourceStringLiteral(gtype.typeFnName)})`;
 };
 
-const renderGtypeExpression = (
-    context: ModuleContext,
-    typeFnName: string,
-    typeName: string | undefined,
-): string | undefined =>
-    typeFnName === "intern" ? renderInternGtype(context, typeName) : renderResolveGtype(context, typeFnName);
-
-const renderSourceGtype = (context: ModuleContext, source: TypeSource): string | undefined =>
-    source.glibGetType === undefined
-        ? undefined
-        : renderGtypeExpression(context, source.glibGetType, source.glibTypeName);
-
-export { gtypeTsType, gtypeParamTsType, gtypeMemberDeclaration, renderSourceGtype };
+export { gtypeTsType, gtypeParamTsType, gtypeMemberDeclaration, hasSourceGtype, renderSourceGtype };

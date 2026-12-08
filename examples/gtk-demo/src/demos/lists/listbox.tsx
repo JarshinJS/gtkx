@@ -1,7 +1,6 @@
 import * as Gdk from "@gtkx/gi/gdk";
 import * as Gtk from "@gtkx/gi/gtk";
 import * as Pango from "@gtkx/gi/pango";
-import { GMenu, GSimpleAction, GSimpleActionGroup } from "@gtkx/jsx/gio";
 import {
     GtkBox,
     GtkButton,
@@ -12,13 +11,12 @@ import {
     GtkLinkButton,
     GtkListBox,
     GtkListBoxRow,
-    GtkMenuButton,
     GtkRevealer,
     GtkScrolledWindow,
 } from "@gtkx/jsx/gtk";
-import { useRef, useState } from "react";
-import { path as appleRedPath } from "#data/demos/css/apple-red.png";
+import { useState } from "react";
 import type { Demo } from "../types.js";
+import appleRedPath from "../../../data/demos/css/apple-red.png?resource";
 import sourceCode from "./listbox.tsx?raw";
 import messagesRaw from "./messages.txt?raw";
 
@@ -28,11 +26,12 @@ type Message = {
     senderNick: string;
     message: string;
     time: number;
-    replyTo: number;
     resentBy: string | null;
     nFavorites: number;
     nReshares: number;
 };
+
+type MessageFields = [string, string, string, string, string, string, string, string, string];
 
 type MessageRowProps = {
     message: Message;
@@ -44,7 +43,7 @@ type MessageRowProps = {
 
 type MessageExtraButtonsProps = {
     message: Message;
-    extraButtonsRef: React.RefObject<Gtk.Box | null>;
+    isVisible: boolean;
     onFavorite: (id: number) => void;
     onReshare: (id: number) => void;
 };
@@ -77,24 +76,20 @@ const listboxDemo: Demo = {
     windowTitle: "List Box — Complex",
 };
 
-function messageField(parts: string[], index: number): string {
-    return parts[index] ?? "";
-}
-
 function parseMessage(line: string): Message {
-    const parts = line.split("|");
-    const resentBy = messageField(parts, 6);
+    const [id, senderName, senderNick, message, time, , resentBy, nFavorites, nReshares] = line.split(
+        "|",
+    ) as MessageFields;
 
     return {
-        id: Number(messageField(parts, 0)),
-        senderName: messageField(parts, 1),
-        senderNick: messageField(parts, 2),
-        message: messageField(parts, 3),
-        time: Number(messageField(parts, 4)),
-        replyTo: Number(messageField(parts, 5)),
+        id: Number(id),
+        senderName,
+        senderNick,
+        message,
+        time: Number(time),
         resentBy: resentBy.length > 0 ? resentBy : null,
-        nFavorites: Number(messageField(parts, 7)),
-        nReshares: Number(messageField(parts, 8)),
+        nFavorites: Number(nFavorites),
+        nReshares: Number(nReshares),
     };
 }
 
@@ -102,7 +97,7 @@ function parseMessages(raw: string): Message[] {
     return raw
         .split("\n")
         .filter((line) => line.length > 0)
-        .map((line) => parseMessage(line));
+        .map(parseMessage);
 }
 
 function formatShortTime(timestamp: number): string {
@@ -153,6 +148,7 @@ const MessageAvatar = ({ message }: { message: Message }) => (
             heightRequest={32}
             halign={Gtk.Align.CENTER}
             valign={Gtk.Align.START}
+            accessibleRole={Gtk.AccessibleRole.PRESENTATION}
             marginTop={8}
             marginBottom={8}
             marginStart={8}
@@ -164,11 +160,9 @@ const MessageAvatar = ({ message }: { message: Message }) => (
 const MessageHeader = ({ message }: { message: Message }) => (
     <GtkGridLayoutChild column={1} row={0}>
         <GtkBox hexpand baselinePosition={Gtk.BaselinePosition.TOP}>
-            <GtkButton receivesDefault hasFrame={false} valign={Gtk.Align.BASELINE_FILL}>
-                <GtkLabel valign={Gtk.Align.BASELINE_FILL} attributes={boldAttrs}>
-                    {message.senderName}
-                </GtkLabel>
-            </GtkButton>
+            <GtkLabel valign={Gtk.Align.BASELINE_FILL} attributes={boldAttrs}>
+                {message.senderName}
+            </GtkLabel>
             <GtkLabel valign={Gtk.Align.BASELINE_FILL} cssClasses={["dim-label"]}>
                 {message.senderNick}
             </GtkLabel>
@@ -187,50 +181,24 @@ const MessageBody = ({ message }: { message: Message }) => (
     </GtkGridLayoutChild>
 );
 
-const MessageResentBy = ({ message }: { message: Message }) => (
-    <GtkGridLayoutChild column={1} row={2}>
-        <GtkBox visible={message.resentBy !== null}>
-            <GtkImage iconName="media-playlist-repeat" />
-            <GtkLabel>Resent by</GtkLabel>
-            <GtkLinkButton label={message.resentBy ?? ""} receivesDefault hasFrame={false} uri="https://www.gtk.org" />
-        </GtkBox>
-    </GtkGridLayoutChild>
-);
+function MessageResentBy({ message }: { message: Message }) {
+    if (message.resentBy === null) {
+        return null;
+    }
 
-const MessageMoreMenuButton = () => (
-    <GtkMenuButton
-        receivesDefault
-        hasFrame={false}
-        label="More..."
-        menuModel={(
-            <GMenu
-                items={[
-                    {
-                        section: [
-                            { label: "Email message", action: "msg.email" },
-                            { label: "Embed message", action: "msg.embed" },
-                        ],
-                    },
-                ]}
-            />
-        )}
-        actionGroups={(
-            <GSimpleActionGroup
-                prefix="msg"
-                actions={(
-                    <>
-                        <GSimpleAction name="email" onActivate={(): void => undefined} />
-                        <GSimpleAction name="embed" onActivate={(): void => undefined} />
-                    </>
-                )}
-            />
-        )}
-    />
-);
+    return (
+        <GtkGridLayoutChild column={1} row={2}>
+            <GtkBox>
+                <GtkImage iconName="media-playlist-repeat" accessibleRole={Gtk.AccessibleRole.PRESENTATION} />
+                <GtkLabel>Resent by</GtkLabel>
+                <GtkLinkButton label={message.resentBy} receivesDefault hasFrame={false} uri="https://www.gtk.org" />
+            </GtkBox>
+        </GtkGridLayoutChild>
+    );
+}
 
-const MessageExtraButtons = ({ message, extraButtonsRef, onFavorite, onReshare }: MessageExtraButtonsProps) => (
-    <GtkBox ref={extraButtonsRef} spacing={6} visible={false}>
-        <GtkButton label="Reply" receivesDefault hasFrame={false} />
+const MessageExtraButtons = ({ message, isVisible, onFavorite, onReshare }: MessageExtraButtonsProps) => (
+    <GtkBox spacing={6} visible={isVisible}>
         <GtkButton
             label="Reshare"
             receivesDefault
@@ -247,14 +215,13 @@ const MessageExtraButtons = ({ message, extraButtonsRef, onFavorite, onReshare }
                 onFavorite(message.id);
             }}
         />
-        <MessageMoreMenuButton />
     </GtkBox>
 );
 
 const MessageActions = ({
     message,
     isExpanded,
-    extraButtonsRef,
+    isVisible,
     onToggleExpand,
     onFavorite,
     onReshare,
@@ -272,7 +239,7 @@ const MessageActions = ({
             />
             <MessageExtraButtons
                 message={message}
-                extraButtonsRef={extraButtonsRef}
+                isVisible={isVisible}
                 onFavorite={onFavorite}
                 onReshare={onReshare}
             />
@@ -294,7 +261,6 @@ const MessageDetails = ({ message, isExpanded }: { message: Message; isExpanded:
                 </GtkBox>
                 <GtkBox>
                     <GtkLabel cssClasses={["dim-label"]}>{formatDetailedTime(message.time)}</GtkLabel>
-                    <GtkButton label="Details" receivesDefault hasFrame={false} cssClasses={["dim-label"]} />
                 </GtkBox>
             </GtkBox>
         </GtkRevealer>
@@ -302,12 +268,11 @@ const MessageDetails = ({ message, isExpanded }: { message: Message; isExpanded:
 );
 
 const MessageRow = ({ message, isExpanded, onToggleExpand, onFavorite, onReshare }: MessageRowProps) => {
-    const extraButtonsRef = useRef<Gtk.Box>(null);
+    const [areExtraButtonsVisible, setAreExtraButtonsVisible] = useState(false);
 
     const handleStateFlagsChanged = (_previousFlags: Gtk.StateFlags, row: Gtk.Widget) => {
         const flags = row.getStateFlags();
-        const isVisible = (flags & Gtk.StateFlags.PRELIGHT) !== 0 || (flags & Gtk.StateFlags.SELECTED) !== 0;
-        extraButtonsRef.current?.setVisible(isVisible);
+        setAreExtraButtonsVisible((flags & Gtk.StateFlags.PRELIGHT) !== 0 || (flags & Gtk.StateFlags.SELECTED) !== 0);
     };
 
     return (
@@ -320,7 +285,7 @@ const MessageRow = ({ message, isExpanded, onToggleExpand, onFavorite, onReshare
                 <MessageActions
                     message={message}
                     isExpanded={isExpanded}
-                    extraButtonsRef={extraButtonsRef}
+                    isVisible={areExtraButtonsVisible || isExpanded}
                     onToggleExpand={onToggleExpand}
                     onFavorite={onFavorite}
                     onReshare={onReshare}

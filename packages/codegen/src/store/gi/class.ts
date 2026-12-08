@@ -7,39 +7,54 @@ import {
     collectInheritedMethods,
     collectInheritedPropertyTypes,
     collectInterfaceMergeOmissions,
-    conflictRename,
-    type InheritedMethods,
+    hasNaturalClassChainMember,
+    hasNaturalMember,
+    naturalSignalMemberNames,
+    shadowedInstanceMemberName,
 } from "../../analysis/inheritance.js";
 import {
-    areCallablesAssignable,
     type ClaimedMembers,
     claimInterfaceMembers,
     inheritedMembers,
     interfaceConflicts,
     omittedKeys,
     omittedTypeRef,
+    precedentInterfaceMethods,
 } from "../../analysis/interface-conflicts.js";
 import { ancestorChain, getParentRef, type ResolvedAncestor } from "../../gir/ancestry.js";
 import { isEmittableEntity } from "../../gir/emittable.js";
-import { indentMembers } from "../../writer/emit.js";
+import { declaredFunctionName } from "../../gir/function.js";
+import { indentMembers, privateName } from "../../writer/emit.js";
 import {
     type Callables,
+    constructorMemberName,
     dedupeCallables,
     generateBindings,
     type InstanceScope,
     instanceScope,
+    isEmittableCallable,
     renderClassInstanceMember,
+    renderShadowingClassInstanceMember,
+    renderShadowingInstanceMethodSignature,
     renderStaticHead,
     staticMembers,
 } from "./callables.js";
-import { renderClassConstructor, renderConstructorPropsInterface } from "./constructor-props.js";
+import {
+    isAbstractClass,
+    isFundamentalClass,
+    renderClassConstructor,
+    renderConstructorPropsInterface,
+} from "./constructor-props.js";
 import { getDoc } from "./doc-spec.js";
-import { gtypeMemberDeclaration, renderSourceGtype } from "./gtype-binding.js";
-import { methodExportName } from "./method.js";
+import { appendElementMetadata } from "./element-metadata.js";
+import { declareFoldedClass } from "./folded.js";
+import { gtypeMemberDeclaration, hasSourceGtype, renderSourceGtype } from "./gtype-binding.js";
+import { memberName, methodExportName } from "./method.js";
+import { nativeIdentityMember } from "./native-instance.js";
 import { renderPropertyDeclarations } from "./properties.js";
-import { renderResolvedPropertyAccessor, resolveAccessor, type ResolvedAccessor } from "./property-accessor.js";
+import { renderResolvedPropertyAccessor, resolveAccessor } from "./property-accessor.js";
 import { appendWrapperClassRegistration } from "./registration.js";
-import { renderSignalDeclarations, renderSignalMembers } from "./signal.js";
+import { renderSignalDeclarations, renderSignalMembers, renderSignalRegistration } from "./signal.js";
 import { renderVfuncMembers, renderVfuncMetadata } from "./vtable.js";
 
 type ImplementedRef = {
@@ -47,18 +62,20 @@ type ImplementedRef = {
     makerRef: string;
     interfaceKlass: GirClass;
     interfaceNamespace: string;
+    isRegistered: boolean;
     conflicts: string[];
+    signalMembers: string[];
+    precedentMethods: GirFunction[];
 };
 
 type MemberDeclarationsOptions = {
     context: ModuleContext;
     klass: GirClass;
     className: string;
-    accessors: ResolvedAccessor[];
     implemented: ImplementedRef[];
 };
 
-type ClassMembers = { members: string[]; accessors: ResolvedAccessor[] };
+type ClassMembers = { members: string[] };
 
 type ImplementedRefOptions = {
     context: ModuleContext;
@@ -72,10 +89,41 @@ type AppendInstanceMethodsOptions = {
     context: ModuleContext;
     methods: GirFunction[];
     scope: InstanceScope;
-    inherited: InheritedMethods;
     members: string[];
     claimedNames: Set<string>;
+    shadowedNames: Set<string>;
+};
+
+type ClassDeclarationOptions = {
+    klass: GirClass;
     className: string;
+    heritage: string;
+    body: string;
+    implemented: ImplementedRef[];
+};
+
+type MixinRegistrationOptions = {
+    context: ModuleContext;
+    targetName: string;
+    runtimeName: "installInterfaces" | "installMixins";
+    refs: string[];
+    overrides: string[];
+};
+
+type InterfaceMerge = { typeRef: string; members: string[] };
+
+const SIGNAL_MEMBER_NAMES = ["connect", "disconnect", "emit", "off", "on", "once"];
+
+const overrideNames = (ref: ImplementedRef): string[] => [
+    ...ref.signalMembers,
+    ...ref.precedentMethods.map(methodExportName),
+];
+
+type ExtendsClauseOptions = {
+    context: ModuleContext;
+    parentExpression: string | undefined;
+    klass: GirClass;
+    callables: Callables;
 };
 
 const generateClass = (context: ModuleContext, klass: GirClass): void => {
@@ -93,35 +141,62 @@ const generateClass = (context: ModuleContext, klass: GirClass): void => {
 
     generateBindings(context, callables);
     const parentExpression = resolveParent(context, klass);
-    const extendsClause = renderExtendsClause(context, parentExpression, klass, callables);
     const implemented = resolveImplementedRefs(context, klass);
-    const typeRefs = implemented.map((ref) => omittedTypeRef(ref.typeRef, ref.conflicts));
-    const implementsClause = typeRefs.length === 0 ? "" : ` implements ${typeRefs.join(", ")}`;
-    const { members, accessors } = renderClassMembers(context, klass, callables, parentExpression !== undefined);
+    const heritage = renderExtendsClause({ context, parentExpression, klass, callables });
+    const { members } = renderClassMembers(context, klass, callables, parentExpression !== undefined);
     const body = indentMembers(members);
-    const doc = getDoc(klass);
-    const modifier = klass.isAbstract ? "abstract " : "";
-
-    context.declare({
-        name: className,
-        code: `${doc}export ${modifier}class ${className}${extendsClause}${implementsClause} {\n${body}\n}`,
-        owner: klass.name,
-    });
+    declareClass(context, { klass, className, heritage, body, implemented });
 
     context.declare({
         name: `${className}ConstructorProps`,
         code: renderConstructorPropsInterface(context, klass, className),
     });
 
-    appendMemberDeclarations({ context, klass, className, accessors, implemented });
-    appendInstallMixins(context, className, implemented);
-    appendClassRegistrations(context, klass, className);
+    appendMemberDeclarations({ context, klass, className, implemented });
+
+    if (klass.glibTypeName !== undefined && klass.glibGetType !== undefined && !isFundamentalClass(context, klass)) {
+        context.generatedClasses.push({ className, glibTypeName: klass.glibTypeName });
+    }
+};
+
+const classModifier = (context: ModuleContext, klass: GirClass): string =>
+    isAbstractClass(context, klass) ? "abstract " : "";
+
+const declareClass = (context: ModuleContext, options: ClassDeclarationOptions): void => {
+    const { klass, className, heritage, body, implemented } = options;
+    const localName = privateName(className);
+    const instanceBase = context.qualify("GObject", "TypeInstance");
+    const identity = nativeIdentityMember(context, klass.name);
+    context.module.appendDeclaration({
+        name: localName,
+        code: `interface ${localName} extends ${instanceBase} {\n    ${identity}\n}`,
+        isLocal: true,
+    });
+    appendInstallMixins(context, localName, implemented);
+    appendClassRegistrations(context, klass, localName);
+    const signalRegistration = renderSignalRegistration(context, klass, localName);
+
+    if (signalRegistration !== undefined) {
+        context.collectRegistration(signalRegistration);
+    }
+
+    const registrations = context.takeRegistrations();
+
+    declareFoldedClass({
+        context,
+        className,
+        doc: getDoc(klass),
+        owner: klass.name,
+        localDeclaration: `${classModifier(context, klass)}class ${localName}${heritage} {\n${body}\n}`,
+        registrations,
+        hasInstanceInterface: true,
+    });
 };
 
 const appendMemberDeclarations = (options: MemberDeclarationsOptions): void => {
-    const { context, klass, className, accessors, implemented } = options;
+    const { context, klass, className, implemented } = options;
 
-    for (const declaration of renderPropertyDeclarations(context, klass, className, accessors)) {
+    for (const declaration of renderPropertyDeclarations(context, klass, className)) {
         context.declare(declaration);
     }
 
@@ -142,12 +217,26 @@ const appendInterfaceMerge = (
         return;
     }
 
-    const mergeRefs = implemented.map((ref) => interfaceMergeRef(context, klass, ref));
+    const merges = implemented.map((ref) => interfaceMerge(context, klass, ref));
+    const members = merges.flatMap((merge) => merge.members);
+    const body = members.length === 0 ? "{}" : `{\n${indentMembers(members)}\n}`;
 
     context.declare({
         name: className,
-        code: `export interface ${className} extends ${mergeRefs.join(", ")} {}`,
+        code: `export interface ${className} extends ${merges.map((merge) => merge.typeRef).join(", ")} ${body}`,
     });
+};
+
+const instanceMethodCollisions = (context: ModuleContext, klass: GirClass, methods: GirFunction[]): Set<string> => {
+    const inheritedMethods = collectInheritedMethods(context, klass);
+    const scope = instanceScope(klass.name, klass);
+
+    return new Set(
+        methods
+            .filter((callable) => isEmittableCallable(context, callable))
+            .map((callable) => shadowedInstanceMemberName(context, callable, scope, inheritedMethods))
+            .filter((name): name is string => name !== undefined),
+    );
 };
 
 const renderClassMembers = (
@@ -158,7 +247,7 @@ const renderClassMembers = (
 ): ClassMembers => {
     const className = sanitizeTypeIdentifier(klass.name);
     const members: string[] = [gtypeMemberDeclaration(context)];
-    const constructorBlock = renderClassConstructor(context, klass, className, hasParent);
+    const constructorBlock = renderClassConstructor(context, { klass, className, hasParent, callables });
 
     if (constructorBlock !== undefined) {
         members.push(constructorBlock);
@@ -166,24 +255,14 @@ const renderClassMembers = (
 
     const claimedNames: Set<string> = new Set();
     members.push(...renderStaticHead(context, callables, className));
-    const inherited = collectInheritedMethods(context, klass);
     const scope = instanceScope(className, callables);
-
-    appendInstanceMethods({
-        context,
-        methods: callables.methods,
-        scope,
-        inherited,
-        members,
-        claimedNames,
-        className,
-    });
+    const shadowedNames = instanceMethodCollisions(context, klass, callables.methods);
+    appendInstanceMethods({ context, methods: callables.methods, scope, members, claimedNames, shadowedNames });
 
     members.push(...renderVfuncMembers({ context, klass, mode: "implementation" }));
     const inheritedPropertyTypes = collectInheritedPropertyTypes(context, klass);
     const inheritedNames = ancestorClassMethodNames(context, klass);
-    const accessors: ResolvedAccessor[] = [];
-
+    const owner = { name: privateName(className), methodByName: scope.methodByName, claimedNames, shadowedNames };
     for (const property of klass.properties) {
         const inheritedTypes = inheritedPropertyTypes.get(toCamelIdentifier(property.name));
 
@@ -199,62 +278,85 @@ const renderClassMembers = (
             continue;
         }
 
-        accessors.push(accessor);
-        members.push(renderResolvedPropertyAccessor(context, property, accessor));
+        members.push(renderResolvedPropertyAccessor(context, property, accessor, owner));
     }
 
     members.push(...renderSignalMembers(context, klass));
 
-    return { members, accessors };
+    return { members };
 };
 
 const appendInstanceMethods = (options: AppendInstanceMethodsOptions): void => {
-    const { context, methods, scope, inherited, members, claimedNames, className } = options;
+    const { context, methods, scope, members, claimedNames, shadowedNames } = options;
 
     for (const callable of methods) {
-        const rename = conflictRename(context, callable, inherited, className);
-        const block = renderClassInstanceMember(context, callable, scope, rename);
+        const render = shadowedNames.has(methodExportName(callable))
+            ? renderShadowingClassInstanceMember
+            : renderClassInstanceMember;
+        const block = render(context, callable, scope);
 
         if (block === undefined) {
             continue;
         }
 
+        const name = methodExportName(callable);
         members.push(block);
-        claimedNames.add(rename ?? methodExportName(callable));
+        claimedNames.add(name);
     }
 };
 
-const appendInstallMixins = (context: ModuleContext, className: string, implemented: ImplementedRef[]): void => {
-    if (implemented.length === 0) {
+const appendMixinRegistration = (options: MixinRegistrationOptions): void => {
+    const { context, targetName, runtimeName, refs, overrides } = options;
+
+    if (refs.length === 0) {
         return;
     }
 
-    context.addRuntimeImport("installMixins");
-    const makerRefs = implemented.map((ref) => ref.makerRef);
-    const localRefs = makerRefs.filter((ref) => !ref.includes("."));
-
-    context.module.appendRegistration(`installMixins(${className}, [${makerRefs.join(", ")}]);`, [
-        className,
-        ...localRefs,
-    ]);
+    context.addRuntimeImport(runtimeName);
+    const overrideArg = overrides.length === 0 ? "" : `, [${overrides.map((name) => JSON.stringify(name)).join(", ")}]`;
+    context.collectRegistration(`${runtimeName}(${targetName}, [${refs.join(", ")}]${overrideArg});`);
 };
 
-const appendClassRegistrations = (context: ModuleContext, klass: GirClass, className: string): void => {
+const appendInstallMixins = (context: ModuleContext, targetName: string, implemented: ImplementedRef[]): void => {
+    const registered = implemented.filter((ref) => ref.isRegistered);
+    const unregistered = implemented.filter((ref) => !ref.isRegistered);
+
+    appendMixinRegistration({
+        context,
+        targetName,
+        runtimeName: "installInterfaces",
+        refs: registered.map((ref) => ref.typeRef),
+        overrides: [...new Set(registered.flatMap(overrideNames))],
+    });
+    appendMixinRegistration({
+        context,
+        targetName,
+        runtimeName: "installMixins",
+        refs: unregistered.map((ref) => ref.makerRef),
+        overrides: [...new Set(unregistered.flatMap(overrideNames))],
+    });
+};
+
+const appendClassRegistrations = (context: ModuleContext, klass: GirClass, targetName: string): void => {
     const gtypeExpr = renderSourceGtype(context, klass);
 
     appendWrapperClassRegistration(context, {
-        className,
+        className: targetName,
         gtypeExpr,
         vfuncs: renderVfuncMetadata(context, klass),
     });
 
-    appendClassStructRegistration(context, klass, className, gtypeExpr);
+    if (gtypeExpr !== undefined) {
+        appendElementMetadata(context, klass);
+    }
+
+    appendClassStructRegistration(context, klass, targetName, gtypeExpr);
 };
 
 const appendClassStructRegistration = (
     context: ModuleContext,
     klass: GirClass,
-    className: string,
+    targetName: string,
     gtypeExpr: string | undefined,
 ): void => {
     const typeStruct = klass.glibTypeStruct;
@@ -271,11 +373,7 @@ const appendClassStructRegistration = (
 
     const structName = sanitizeTypeIdentifier(resolved.value.name);
     context.addRuntimeImport("registerClassStruct");
-
-    context.module.appendRegistration(`registerClassStruct(${className}, ${structName});`, [
-        className,
-        structName,
-    ]);
+    context.collectRegistration(`registerClassStruct(${targetName}, ${structName});`);
 };
 
 const addAncestorInterfaceKeys = (context: ModuleContext, ancestor: ResolvedAncestor, keys: Set<string>): void => {
@@ -308,13 +406,25 @@ const inheritedInterfaceKeys = (context: ModuleContext, klass: GirClass): Set<st
     return keys;
 };
 
-const interfaceMergeRef = (context: ModuleContext, klass: GirClass, ref: ImplementedRef): string => {
+const interfaceMerge = (context: ModuleContext, klass: GirClass, ref: ImplementedRef): InterfaceMerge => {
     const omissions = collectInterfaceMergeOmissions(context, klass, {
         klass: ref.interfaceKlass,
         namespaceName: ref.interfaceNamespace,
     });
 
-    return omittedTypeRef(ref.typeRef, [...omissions, ...ref.conflicts]);
+    const mergeOmissions = [...omissions, ...ref.conflicts];
+
+    if (mergeOmissions.length > 0 && !hasNaturalMember(context, ref.interfaceKlass, "emit")) {
+        mergeOmissions.push("emit");
+    }
+
+    const scope = instanceScope(ref.interfaceKlass.name, ref.interfaceKlass);
+    const members = ref.precedentMethods
+        .filter((method) => mergeOmissions.includes(methodExportName(method)))
+        .map((method) => renderShadowingInstanceMethodSignature(context, method, scope))
+        .filter((member): member is string => member !== undefined);
+
+    return { typeRef: omittedTypeRef(ref.typeRef, mergeOmissions), members };
 };
 
 const implementedRefFor = (options: ImplementedRefOptions): ImplementedRef | undefined => {
@@ -338,7 +448,11 @@ const implementedRefFor = (options: ImplementedRefOptions): ImplementedRef | und
         ifaceNamespace: resolved.namespace.name,
     };
 
-    const conflicts = interfaceConflicts(conflictOptions, options.claimed);
+    const classSignalMembers = SIGNAL_MEMBER_NAMES.filter((member) =>
+        hasNaturalClassChainMember(context, klass, member),
+    );
+    const conflicts = [...new Set([...interfaceConflicts(conflictOptions, options.claimed), ...classSignalMembers])];
+    const precedentMethods = precedentInterfaceMethods(conflictOptions, options.claimed);
     claimInterfaceMembers(conflictOptions, options.claimed);
 
     return {
@@ -346,7 +460,12 @@ const implementedRefFor = (options: ImplementedRefOptions): ImplementedRef | und
         makerRef: context.qualify(resolved.namespace.name, `make${typeName}`),
         interfaceKlass: resolved.value,
         interfaceNamespace: resolved.namespace.name,
+        isRegistered: hasSourceGtype(resolved.namespace, resolved.value),
         conflicts,
+        signalMembers: naturalSignalMemberNames(context, resolved.value).filter(
+            (member) => !hasNaturalClassChainMember(context, klass, member),
+        ),
+        precedentMethods,
     };
 };
 
@@ -381,7 +500,9 @@ const resolveParentClass = (context: ModuleContext, klass: GirClass): ResolvedAn
 
     const resolved = context.library.resolveType(parent.namespaceName ?? context.namespace.name, parent.typeName);
 
-    return resolved?.kind === "class" ? { klass: resolved.value, namespaceName: resolved.namespace.name } : undefined;
+    return resolved?.kind === "class"
+        ? { klass: resolved.value, namespace: resolved.namespace, namespaceName: resolved.namespace.name }
+        : undefined;
 };
 
 const addAncestorStatics = (context: ModuleContext, klass: GirClass, table: Map<string, GirFunction>): void => {
@@ -412,21 +533,25 @@ const inheritedStatics = (context: ModuleContext, klass: GirClass): Map<string, 
 const shadowedStaticNames = (context: ModuleContext, klass: GirClass, callables: Callables): string[] => {
     const inherited = inheritedStatics(context, klass);
 
-    return staticMembers(context, callables)
-        .filter((member) => {
-            const shadowed = inherited.get(member.name);
-
-            return shadowed !== undefined && !areCallablesAssignable(context.library, member.callable, shadowed);
-        })
+    const shadowed = staticMembers(context, callables)
+        .filter((member) => inherited.has(member.name))
         .map((member) => member.name);
+
+    const constructorAliases = callables.constructors
+        .filter((callable) => declaredFunctionName(callable) !== callable.name)
+        .map((callable) => constructorMemberName(declaredFunctionName(callable)))
+        .filter((name): name is string => name !== undefined);
+
+    const functionAliases = callables.functions
+        .filter((callable) => declaredFunctionName(callable) !== callable.name)
+        .map((callable) => memberName(declaredFunctionName(callable)));
+
+    return [...new Set([...shadowed, ...constructorAliases, ...functionAliases])];
 };
 
-const renderExtendsClause = (
-    context: ModuleContext,
-    parentExpression: string | undefined,
-    klass: GirClass,
-    callables: Callables,
-): string => {
+const renderExtendsClause = (options: ExtendsClauseOptions): string => {
+    const { context, parentExpression, klass, callables } = options;
+
     if (parentExpression === undefined) {
         return "";
     }
@@ -437,17 +562,33 @@ const renderExtendsClause = (
         return ` extends ${parentExpression}`;
     }
 
-    context.addRuntimeTypeImport("StaticBase");
+    const className = sanitizeTypeIdentifier(klass.name);
+    const baseName = privateName(`${className}$Base`);
+    const staticBaseType =
+        `${context.addRuntimeTypeImport("StaticBase")}<` + `typeof ${parentExpression}, ${omittedKeys(staticNames)}>`;
 
-    return ` extends (${parentExpression} as StaticBase<typeof ${parentExpression}, ${omittedKeys(staticNames)}>)`;
+    context.module.appendDeclaration({
+        name: baseName,
+        code: `const ${baseName}: ${staticBaseType} = ${parentExpression};`,
+        isLocal: true,
+    });
+
+    return ` extends ${baseName}`;
 };
 
 const resolveParent = (context: ModuleContext, klass: GirClass): string | undefined => {
     const parent = getParentRef(klass);
 
-    return parent === undefined
-        ? undefined
-        : context.qualify(parent.namespaceName ?? context.namespace.name, sanitizeTypeIdentifier(parent.typeName));
+    if (parent === undefined) {
+        return undefined;
+    }
+
+    const qualified = context.qualify(
+        parent.namespaceName ?? context.namespace.name,
+        sanitizeTypeIdentifier(parent.typeName),
+    );
+
+    return context.hoistBaseRef(qualified);
 };
 
 export { generateClass };

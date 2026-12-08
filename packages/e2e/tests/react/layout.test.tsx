@@ -27,7 +27,7 @@ import {
 } from "@gtkx/jsx/gtk";
 import { render, screen, waitFor } from "@gtkx/testing";
 import { createRef, useMemo, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 type Constructor<T> = abstract new (...args: never[]) => T;
 
@@ -176,39 +176,62 @@ function GuideBox({ boxRef, isShown }: { boxRef: RefObject<Gtk.Box | null>; isSh
     return (
         <GtkBox
             ref={boxRef}
-            layoutManager={(
+            layoutManager={
                 <GtkConstraintLayout
-                    guides={isShown && (
-                        <GtkConstraintGuide
-                            name="space"
-                            minWidth={10}
-                            minHeight={10}
-                            natWidth={100}
-                            natHeight={20}
-                            maxWidth={200}
-                            maxHeight={30}
-                            strength={S.STRONG}
-                        />
-                    )}
+                    guides={
+                        isShown && (
+                            <GtkConstraintGuide
+                                name="space"
+                                minWidth={10}
+                                minHeight={10}
+                                natWidth={100}
+                                natHeight={20}
+                                maxWidth={200}
+                                maxHeight={30}
+                                strength={S.STRONG}
+                            />
+                        )
+                    }
                 />
-            )}
+            }
         />
     );
 }
 
-function VflBox({ boxRef, lines }: { boxRef: RefObject<Gtk.Box | null>; lines: string[] }) {
+function VflBox({
+    boxRef,
+    lines,
+    hasDescription = true,
+    constraints,
+}: {
+    boxRef: RefObject<Gtk.Box | null>;
+    lines: string[];
+    hasDescription?: boolean;
+    constraints?: ReactNode;
+}) {
     const [a, setA] = useState<Gtk.Button | null>(null);
     const [b, setB] = useState<Gtk.Button | null>(null);
 
     const views = useMemo(
-        () => (a === null || b === null ? null : new Map<string, Gtk.ConstraintTarget>([["a", a], ["b", b]])),
+        () =>
+            a === null || b === null
+                ? null
+                : new Map<string, Gtk.ConstraintTarget>([
+                      ["a", a],
+                      ["b", b],
+                  ]),
         [a, b],
     );
 
     return (
         <GtkBox
             ref={boxRef}
-            layoutManager={<GtkConstraintLayout vfl={views && [{ lines, hspacing: 8, vspacing: 8, views }]} />}
+            layoutManager={
+                <GtkConstraintLayout
+                    constraints={constraints}
+                    vfl={hasDescription && views ? [{ lines, hspacing: 8, vspacing: 8, views }] : undefined}
+                />
+            }
         >
             <GtkButton ref={setA} label="A" />
             <GtkButton ref={setB} label="B" />
@@ -292,7 +315,7 @@ function ClippedOverlayApp({
     return (
         <GtkOverlay
             ref={overlayRef}
-            overlays={[
+            overlay={[
                 <GtkOverlayLayoutChild key="a" clipOverlay={shouldClip}>
                     <GtkButton label="Clipped" />
                 </GtkOverlayLayoutChild>,
@@ -306,7 +329,7 @@ function ClippedOverlayApp({
 function TransientOverlayApp({ labelRef, shouldShow }: { labelRef: RefObject<Gtk.Label | null>; shouldShow: boolean }) {
     return (
         <GtkOverlay
-            overlays={
+            overlay={
                 shouldShow && (
                     <GtkOverlayLayoutChild>
                         <GtkButton label="Transient" />
@@ -329,13 +352,13 @@ function RemovableOverlayApp({
     return (
         <GtkOverlay
             ref={overlayRef}
-            overlays={
+            overlay={
                 shouldShow
                     ? [
-                            <GtkOverlayLayoutChild key="a">
-                                <GtkButton label="Removable" />
-                            </GtkOverlayLayoutChild>,
-                        ]
+                          <GtkOverlayLayoutChild key="a">
+                              <GtkButton label="Removable" />
+                          </GtkOverlayLayoutChild>,
+                      ]
                     : []
             }
         >
@@ -475,6 +498,50 @@ describe("render - GtkConstraintLayout attach", () => {
 });
 
 describe("render - GtkConstraint props", () => {
+    it("allocates a child from its parent's width and follows window resizing", async () => {
+        const boxRef = createRef<Gtk.Box>();
+        await render(
+            <ConstrainedBox
+                boxRef={boxRef}
+                build={(button) => (
+                    <>
+                        <GtkConstraint
+                            target={button}
+                            targetAttribute={A.START}
+                            sourceAttribute={A.START}
+                            constant={8}
+                        />
+                        <GtkConstraint target={button} targetAttribute={A.TOP} sourceAttribute={A.TOP} constant={8} />
+                        <GtkConstraint
+                            target={button}
+                            targetAttribute={A.WIDTH}
+                            sourceAttribute={A.WIDTH}
+                            multiplier={0.5}
+                        />
+                    </>
+                )}
+            />,
+        );
+        const box = boxRef.current;
+        const button = screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "A" });
+        const window = button.getRoot();
+
+        if (box === null || !(window instanceof Gtk.Window)) {
+            throw new Error("constraint layout has no window");
+        }
+
+        for (const width of [320, 480]) {
+            window.setDefaultSize(width, 240);
+            await waitFor(() => {
+                const [wasComputed, bounds] = button.computeBounds(box);
+                expect(wasComputed).toBe(true);
+                expect(box.getWidth()).toBe(width);
+                expect(bounds.getWidth()).toBe(width / 2);
+                expect(bounds.getX()).toBe(8);
+            });
+        }
+    });
+
     it("builds a constraint from a widget reference", async () => {
         const boxRef = createRef<Gtk.Box>();
         await render(<WidthBox boxRef={boxRef} constant={100} />);
@@ -499,6 +566,18 @@ describe("render - GtkConstraint props", () => {
 });
 
 describe("render - GtkConstraint lifecycle", () => {
+    it("removes constraints before unmounting their entire layout subtree", async () => {
+        const boxRef = createRef<Gtk.Box>();
+        const { unmount } = await render(<WidthBox boxRef={boxRef} constant={100} />);
+        const layout = layoutFrom(boxRef);
+        const constraint = onlyConstraint(boxRef);
+
+        await unmount();
+
+        expect(collectConstraints(layout)).toHaveLength(0);
+        expect(constraint.isAttached()).toBe(false);
+    });
+
     it("recreates the constraint when its key changes with a construct-only prop", async () => {
         const boxRef = createRef<Gtk.Box>();
         const { rerender } = await render(<WidthBox boxRef={boxRef} constant={100} />);
@@ -549,10 +628,27 @@ describe("render - GtkConstraintGuide", () => {
 });
 
 describe("render - GtkConstraintLayout vfl", () => {
-    it("adds the constraints a VFL description expands to", async () => {
+    it("allocates equal buttons with the gaps described by VFL", async () => {
         const boxRef = createRef<Gtk.Box>();
-        await render(<VflBox boxRef={boxRef} lines={VFL_LINES} />);
-        expect(collectConstraints(layoutFrom(boxRef)).length).toBeGreaterThanOrEqual(5);
+        await render(<VflBox boxRef={boxRef} lines={WIDER_VFL_LINES} />);
+        const box = boxRef.current;
+        const a = screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "A" });
+        const b = screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "B" });
+
+        if (box === null) {
+            throw new Error("VFL layout was not mounted");
+        }
+
+        await waitFor(() => {
+            const [aComputed, aBounds] = a.computeBounds(box);
+            const [bComputed, bBounds] = b.computeBounds(box);
+            expect(aComputed && bComputed).toBe(true);
+            expect(aBounds.getWidth()).toBeGreaterThan(0);
+            expect(aBounds.getWidth()).toBe(bBounds.getWidth());
+            expect(aBounds.getX()).toBe(8);
+            expect(bBounds.getX() - aBounds.getX() - aBounds.getWidth()).toBe(12);
+            expect(bBounds.getX() + bBounds.getWidth()).toBe(box.getWidth() - 8);
+        });
     });
 
     it("re-parses the description when the lines change", async () => {
@@ -564,13 +660,46 @@ describe("render - GtkConstraintLayout vfl", () => {
         expect(collectConstraints(layoutFrom(boxRef)).length).toBeGreaterThan(initial);
     });
 
+    it("removes only its described constraints when the prop goes away", async () => {
+        const boxRef = createRef<Gtk.Box>();
+        const constraintRef = createRef<Gtk.Constraint>();
+        const constraints = (
+            <GtkConstraint
+                ref={constraintRef}
+                targetAttribute={A.WIDTH}
+                relation={R.GE}
+                constant={0}
+                strength={S.REQUIRED}
+            />
+        );
+        const { rerender } = await render(<VflBox boxRef={boxRef} lines={VFL_LINES} constraints={constraints} />);
+        const layout = layoutFrom(boxRef);
+        const independent = constraintRef.current;
+        expect(independent?.isAttached()).toBe(true);
+        expect(collectConstraints(layout).length).toBeGreaterThan(1);
+        expect(collectConstraints(layout)).toContain(independent);
+        await rerender(<VflBox boxRef={boxRef} lines={VFL_LINES} constraints={constraints} hasDescription={false} />);
+        const remaining = onlyConstraint(boxRef);
+        expect(remaining).toBe(independent);
+        expect(remaining.isAttached()).toBe(true);
+    });
+
+    it("releases described constraints when the entire layout subtree unmounts", async () => {
+        const boxRef = createRef<Gtk.Box>();
+        const { unmount } = await render(<VflBox boxRef={boxRef} lines={VFL_LINES} />);
+        const layout = layoutFrom(boxRef);
+        expect(collectConstraints(layout).length).toBeGreaterThan(0);
+        await unmount();
+        expect(collectConstraints(layout)).toEqual([]);
+    });
+
     it("rejects a description that names an unknown view", async () => {
         const boxRef = createRef<Gtk.Box>();
         await expect(render(<VflBox boxRef={boxRef} lines={["H:|-[ghost]-|"]} />)).rejects.toThrow();
     });
 });
 
-describe("render - GtkGridLayoutChild (1)", () => {
+describe("render - GtkGridLayoutChild", () => {
     it("attaches children at their cells", async () => {
         const gridRef = createRef<Gtk.Grid>();
 
@@ -607,9 +736,7 @@ describe("render - GtkGridLayoutChild (1)", () => {
         expect(label).toHaveTextContent(/^wide$/);
         expect(grid.getChildAt(1, 1)).toBe(label);
     });
-});
 
-describe("render - GtkGridLayoutChild (2)", () => {
     it("moves a child in place when its cell changes", async () => {
         const gridRef = createRef<Gtk.Grid>();
         const { rerender } = await render(<MovableCellApp gridRef={gridRef} column={0} />);
@@ -690,7 +817,7 @@ describe("render - GtkFixedLayoutChild", () => {
     });
 });
 
-describe("render - GtkOverlayLayoutChild (1)", () => {
+describe("render - GtkOverlayLayoutChild", () => {
     it("keeps the main child and stacks overlays on top", async () => {
         const overlayRef = createRef<Gtk.Overlay>();
         const mainRef = createRef<Gtk.Label>();
@@ -698,7 +825,7 @@ describe("render - GtkOverlayLayoutChild (1)", () => {
         await render(
             <GtkOverlay
                 ref={overlayRef}
-                overlays={[
+                overlay={[
                     <GtkOverlayLayoutChild key="a" measure>
                         <GtkButton label="Overlay Button" />
                     </GtkOverlayLayoutChild>,
@@ -715,20 +842,20 @@ describe("render - GtkOverlayLayoutChild (1)", () => {
         expect(button).toHaveObjectProperty("parent", overlay);
     });
 
-    it("toggles clipOverlay in place", async () => {
+    it("toggles clipOverlay while preserving the button and its parent", async () => {
         const overlayRef = createRef<Gtk.Overlay>();
         const { rerender } = await render(<ClippedOverlayApp overlayRef={overlayRef} shouldClip={false} />);
         const overlay = overlayRef.current as Gtk.Overlay;
         const button = screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Clipped" });
-        const addOverlay = vi.spyOn(overlay, "addOverlay");
+        expect(button).toHaveObjectProperty("parent", overlay);
         expect(overlay.getClipOverlay(button)).toBe(false);
         await rerender(<ClippedOverlayApp overlayRef={overlayRef} shouldClip={true} />);
+        expect(overlayRef.current).toBe(overlay);
+        expect(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Clipped" })).toBe(button);
+        expect(button).toHaveObjectProperty("parent", overlay);
         expect(overlay.getClipOverlay(button)).toBe(true);
-        expect(addOverlay).not.toHaveBeenCalled();
     });
-});
 
-describe("render - GtkOverlayLayoutChild (2)", () => {
     it("keeps the main child mounted when an overlay appears and disappears", async () => {
         const labelRef = createRef<Gtk.Label>();
         const { rerender } = await render(<TransientOverlayApp labelRef={labelRef} shouldShow={false} />);
@@ -811,11 +938,15 @@ describe("render - AdwMultiLayoutView", () => {
     it("fills each AdwLayout with the content declared as its children", async () => {
         const { view } = await renderView("wide");
 
-        expect(view.getLayoutByName("wide")?.getContent())
-            .toHaveObjectProperty("orientation", Gtk.Orientation.HORIZONTAL);
+        expect(view.getLayoutByName("wide")?.getContent()).toHaveObjectProperty(
+            "orientation",
+            Gtk.Orientation.HORIZONTAL,
+        );
 
-        expect(view.getLayoutByName("narrow")?.getContent())
-            .toHaveObjectProperty("orientation", Gtk.Orientation.VERTICAL);
+        expect(view.getLayoutByName("narrow")?.getContent()).toHaveObjectProperty(
+            "orientation",
+            Gtk.Orientation.VERTICAL,
+        );
     });
 
     it("places named slot children through the view", async () => {
@@ -853,6 +984,34 @@ describe("render - AdwMultiLayoutView", () => {
 });
 
 describe("render - SizeGroup widgets", () => {
+    it("replaces equally configured widget instances in a group", async () => {
+        const first = createRef<Gtk.Label>();
+        const second = createRef<Gtk.Label>();
+        const group = createRef<Gtk.SizeGroup>();
+        const view = (widgets: Gtk.Widget[]): ReactElement => (
+            <GtkBox>
+                <GtkSizeGroup ref={group} widgets={widgets} />
+                <GtkLabel ref={first} label="Same" />
+                <GtkLabel ref={second} label="Same" />
+            </GtkBox>
+        );
+        const { rerender } = await render(view([]));
+        const firstWidget = first.current;
+        const secondWidget = second.current;
+
+        if (firstWidget === null || secondWidget === null) {
+            throw new Error("Labels did not mount");
+        }
+
+        for (const widget of [firstWidget, firstWidget, secondWidget]) {
+            await rerender(view([widget]));
+            expect(group.current?.getWidgets()).toHaveLength(1);
+            expect(group.current?.getWidgets()[0]).toBe(widget);
+        }
+        await rerender(view([]));
+        expect(group.current?.getWidgets()).toEqual([]);
+    });
+
     it("stretches every member to the widest member's natural size", async () => {
         await expectGroupOfTwoIsWide();
     });

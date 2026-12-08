@@ -1,4 +1,10 @@
-import type { EventListenerCallback, NavigationAction, NavigationContainerEventMap } from "@gtkx/navigation";
+import type {
+    EventListenerCallback,
+    NavigationAction,
+    NavigationContainerEventMap,
+    NavigationContainerRefWithCurrent,
+    NavigationState,
+} from "@gtkx/navigation";
 import type { ReactNode } from "react";
 import * as Gtk from "@gtkx/gi/gtk";
 import { GtkBox, GtkButton, GtkLabel } from "@gtkx/jsx/gtk";
@@ -10,9 +16,10 @@ import {
     useNavigation,
     useNavigationContainerRef,
     useNavigationState,
+    useRootNavigationState,
 } from "@gtkx/navigation";
 import { act, render, screen, userEvent } from "@gtkx/testing";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import {
     Details,
     Home,
@@ -34,6 +41,38 @@ const nestedInitialState = {
         { name: "Second" },
     ],
 };
+
+type FocusedRouteProps = { navigationRef: NavigationContainerRefWithCurrent<RootParams> };
+
+const FocusedRoute = ({ navigationRef }: FocusedRouteProps): ReactNode => {
+    const name = useRootNavigationState(navigationRef, (state) => state.routes[state.index]?.name);
+
+    return <GtkLabel label={`Focused: ${name ?? "none"}`} />;
+};
+
+const OpenDetails = ({ navigationRef }: FocusedRouteProps): ReactNode => {
+    const id = useRootNavigationState(navigationRef, (state) => {
+        const route = state.routes[state.index];
+
+        return route?.name === "Details" ? route.params?.id : undefined;
+    });
+    expectTypeOf(id).toEqualTypeOf<string | undefined>();
+
+    return <GtkLabel label={`Open: ${id ?? "none"}`} />;
+};
+
+type KeyedContainerProps = FocusedRouteProps & { containerKey: string | null };
+
+const KeyedContainer = ({ navigationRef, containerKey }: KeyedContainerProps): ReactNode => (
+    <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+        <FocusedRoute navigationRef={navigationRef} />
+        {containerKey !== null && (
+            <NavigationContainer key={containerKey} ref={navigationRef}>
+                <RootStack />
+            </NavigationContainer>
+        )}
+    </GtkBox>
+);
 
 const ImperativeApp = (): ReactNode => {
     const ref = useNavigationContainerRef<RootParams>();
@@ -79,39 +118,47 @@ const StateReader = (): ReactNode => {
     return <GtkLabel>{`Index ${String(index)}`}</GtkLabel>;
 };
 
-describe("container - callbacks (1)", () => {
+describe("container - callbacks", () => {
     it("calls onReady once after mount and not again on navigation", async () => {
-        const onReady = vi.fn();
+        let readyEvents = 0;
 
         await render(
-            <NavigationContainer onReady={onReady}>
+            <NavigationContainer
+                onReady={() => {
+                    readyEvents += 1;
+                }}
+            >
                 <RootStack />
             </NavigationContainer>,
         );
 
         await screen.findByText("Home Content");
-        expect(onReady).toHaveBeenCalledTimes(1);
+        expect(readyEvents).toBe(1);
         await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Go to details" }));
         await screen.findByText("Details 42");
-        expect(onReady).toHaveBeenCalledTimes(1);
+        expect(readyEvents).toBe(1);
     });
 
     it("calls onStateChange with the root state on navigation but not on mount", async () => {
-        const onStateChange = vi.fn();
+        const states: (NavigationState | undefined)[] = [];
 
         await render(
-            <NavigationContainer onStateChange={onStateChange}>
+            <NavigationContainer
+                onStateChange={(state) => {
+                    states.push(state);
+                }}
+            >
                 <RootStack />
             </NavigationContainer>,
         );
 
         await screen.findByText("Home Content");
-        expect(onStateChange).not.toHaveBeenCalled();
+        expect(states).toEqual([]);
         await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Go to details" }));
         await screen.findByText("Details 42");
-        expect(onStateChange).toHaveBeenCalledTimes(1);
+        expect(states).toHaveLength(1);
 
-        expect(onStateChange).toHaveBeenCalledWith(
+        expect(states[0]).toEqual(
             expect.objectContaining({
                 type: "stack",
                 index: 1,
@@ -122,9 +169,7 @@ describe("container - callbacks (1)", () => {
             }),
         );
     });
-});
 
-describe("container - callbacks (2)", () => {
     it("restores a nested stack inside a tab from initialState", async () => {
         await render(
             <NavigationContainer initialState={nestedInitialState}>
@@ -141,7 +186,7 @@ describe("container - callbacks (2)", () => {
     });
 });
 
-describe("container - ref (1)", () => {
+describe("container - ref", () => {
     it("drives navigation through a created ref", async () => {
         const ref = createNavigationContainerRef<RootParams>();
         expect(ref.isReady()).toBe(false);
@@ -181,12 +226,129 @@ describe("container - ref (1)", () => {
         await screen.findByText("Details 9");
         expect(screen.queryByText("Home Content")).toBeNull();
     });
-});
 
-describe("container - ref (2)", () => {
+    it("reads the root state outside the navigators and follows navigation", async () => {
+        const ref = createNavigationContainerRef<RootParams>();
+
+        await render(
+            <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                <FocusedRoute navigationRef={ref} />
+                <NavigationContainer ref={ref}>
+                    <RootStack />
+                </NavigationContainer>
+            </GtkBox>,
+        );
+
+        expect(await screen.findByText("Focused: Home")).toBeVisible();
+
+        await act(() => {
+            ref.navigate("Details", { id: "3" });
+        });
+
+        expect(await screen.findByText("Focused: Details")).toBeVisible();
+    });
+
+    it("reads no root state before a container takes the ref", async () => {
+        const ref = createNavigationContainerRef<RootParams>();
+        await render(<FocusedRoute navigationRef={ref} />);
+        expect(screen.getByText("Focused: none")).toBeVisible();
+    });
+
+    it("types the root state by the ref's param list", async () => {
+        const ref = createNavigationContainerRef<RootParams>();
+
+        await render(
+            <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                <OpenDetails navigationRef={ref} />
+                <NavigationContainer ref={ref}>
+                    <RootStack />
+                </NavigationContainer>
+            </GtkBox>,
+        );
+
+        await act(() => {
+            ref.navigate("Details", { id: "3" });
+        });
+
+        expect(await screen.findByText("Open: 3")).toBeVisible();
+    });
+
+    it("follows a container that replaces the one holding the ref", async () => {
+        const ref = createNavigationContainerRef<RootParams>();
+        const { rerender } = await render(<KeyedContainer navigationRef={ref} containerKey="first" />);
+
+        await act(() => {
+            ref.navigate("Details", { id: "3" });
+        });
+
+        expect(await screen.findByText("Focused: Details")).toBeVisible();
+        await rerender(<KeyedContainer navigationRef={ref} containerKey="second" />);
+        expect(await screen.findByText("Focused: Home")).toBeVisible();
+
+        await act(() => {
+            ref.navigate("Details", { id: "4" });
+        });
+
+        expect(await screen.findByText("Focused: Details")).toBeVisible();
+    });
+
+    it("follows a ref the container receives after it is ready", async () => {
+        const first = createNavigationContainerRef<RootParams>();
+        const second = createNavigationContainerRef<RootParams>();
+        const draw = (ref: NavigationContainerRefWithCurrent<RootParams>): ReactNode => (
+            <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                <FocusedRoute navigationRef={second} />
+                <NavigationContainer ref={ref}>
+                    <RootStack />
+                </NavigationContainer>
+            </GtkBox>
+        );
+        const { rerender } = await render(draw(first));
+        expect(await screen.findByText("Home Content")).toBeVisible();
+        expect(screen.getByText("Focused: none")).toBeVisible();
+        await rerender(draw(second));
+        expect(await screen.findByText("Focused: Home")).toBeVisible();
+    });
+
+    it("reads no root state once the container is removed", async () => {
+        const ref = createNavigationContainerRef<RootParams>();
+        const { rerender } = await render(<KeyedContainer navigationRef={ref} containerKey="first" />);
+        expect(await screen.findByText("Focused: Home")).toBeVisible();
+        await rerender(<KeyedContainer navigationRef={ref} containerKey={null} />);
+        expect(await screen.findByText("Focused: none")).toBeVisible();
+    });
+
+    it("reads a root state restored with a nested state in a tab that is not loaded", async () => {
+        const ref = createNavigationContainerRef<RootParams>();
+        const restored = {
+            index: 1,
+            routes: [
+                {
+                    name: "First",
+                    state: { index: 1, routes: [{ name: "Home" }, { name: "Details", params: { id: "7" } }] },
+                },
+                { name: "Second" },
+            ],
+        };
+
+        await render(
+            <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                <FocusedRoute navigationRef={ref} />
+                <NavigationContainer ref={ref} initialState={restored}>
+                    <TabsWithStack />
+                </NavigationContainer>
+            </GtkBox>,
+        );
+
+        expect(await screen.findByText("Focused: Second")).toBeVisible();
+    });
+
     it("notifies state listeners until they unsubscribe", async () => {
         const ref = createNavigationContainerRef<RootParams>();
-        const listener = vi.fn<EventListenerCallback<NavigationContainerEventMap, "state">>();
+        const stateEvents: Parameters<EventListenerCallback<NavigationContainerEventMap, "state">>[0][] = [];
+        const listener: EventListenerCallback<NavigationContainerEventMap, "state"> = (event) => {
+            stateEvents.push(event);
+        };
 
         await render(
             <NavigationContainer ref={ref}>
@@ -202,8 +364,8 @@ describe("container - ref (2)", () => {
         });
 
         await screen.findByText("Details 1");
-        expect(listener).toHaveBeenCalledTimes(1);
-        expect(listener.mock.calls[0]?.[0].data.state).toMatchObject({ type: "stack", index: 1 });
+        expect(stateEvents).toHaveLength(1);
+        expect(stateEvents[0]?.data.state).toMatchObject({ type: "stack", index: 1 });
         unsubscribe();
 
         await act(() => {
@@ -211,7 +373,7 @@ describe("container - ref (2)", () => {
         });
 
         await screen.findByText("Home Content");
-        expect(listener).toHaveBeenCalledTimes(1);
+        expect(stateEvents).toHaveLength(1);
     });
 
     it("reports not ready again after unmount", async () => {
@@ -232,11 +394,16 @@ describe("container - ref (2)", () => {
 
 describe("container - unhandled actions", () => {
     it("calls onUnhandledAction when no navigator handles the action", async () => {
-        const onUnhandledAction = vi.fn<(action: NavigationAction) => void>();
+        const unhandledActions: NavigationAction[] = [];
         const ref = createNavigationContainerRef();
 
         await render(
-            <NavigationContainer ref={ref} onUnhandledAction={onUnhandledAction}>
+            <NavigationContainer
+                ref={ref}
+                onUnhandledAction={(action) => {
+                    unhandledActions.push(action);
+                }}
+            >
                 <RootStack />
             </NavigationContainer>,
         );
@@ -247,32 +414,40 @@ describe("container - unhandled actions", () => {
             ref.dispatch(CommonActions.navigate("Missing"));
         });
 
-        expect(onUnhandledAction).toHaveBeenCalledTimes(1);
-        expect(onUnhandledAction.mock.calls[0]?.[0]).toMatchObject({ type: "NAVIGATE", payload: { name: "Missing" } });
+        expect(unhandledActions).toHaveLength(1);
+        expect(unhandledActions[0]).toMatchObject({ type: "NAVIGATE", payload: { name: "Missing" } });
         await screen.findByText("Home Content");
     });
 
     it("does not call onUnhandledAction for handled actions", async () => {
-        const onUnhandledAction = vi.fn();
+        let unhandledActions = 0;
 
         await render(
-            <NavigationContainer onUnhandledAction={onUnhandledAction}>
+            <NavigationContainer
+                onUnhandledAction={() => {
+                    unhandledActions += 1;
+                }}
+            >
                 <RootStack />
             </NavigationContainer>,
         );
 
         await userEvent.click(await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Go to details" }));
         await screen.findByText("Details 42");
-        expect(onUnhandledAction).not.toHaveBeenCalled();
+        expect(unhandledActions).toBe(0);
     });
 });
 
 describe("container - independent trees", () => {
     it("hosts an independent container inside a screen", async () => {
-        const onStateChange = vi.fn();
+        let stateChanges = 0;
 
         await render(
-            <NavigationContainer onStateChange={onStateChange}>
+            <NavigationContainer
+                onStateChange={() => {
+                    stateChanges += 1;
+                }}
+            >
                 <Stack.Navigator>
                     <Stack.Screen name="Home" component={IndependentScreen} />
                     <Stack.Screen name="Details" component={Details} />
@@ -283,7 +458,7 @@ describe("container - independent trees", () => {
         await screen.findByText("Parent: none");
         await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Go to details" }));
         await screen.findByText("Details 42");
-        expect(onStateChange).not.toHaveBeenCalled();
+        expect(stateChanges).toBe(0);
         await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Back" }));
         await screen.findByText("Home Content");
     });

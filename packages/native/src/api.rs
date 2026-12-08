@@ -1,43 +1,61 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 
-use crate::handle::{Handle, INVALIDATED_HANDLE, NULL_HANDLE};
+use crate::handle::{Handle, NULL_HANDLE};
 
+pub mod add_wrapper_handler;
 pub mod alloc;
 pub mod bind;
-pub mod bind_field;
 pub mod call;
-pub mod copy;
-pub mod get_fundamental_wrapper;
+pub mod closure;
+pub mod defer_finalization;
+pub mod descriptor;
+pub mod external_memory;
+pub mod field;
+pub mod function;
+pub mod fundamental_identity;
 pub mod get_type;
 pub mod get_wrapper;
 pub mod init;
-pub mod keep_alive;
 pub mod new_object;
 pub mod quit;
 pub mod read;
+pub mod reference;
 pub mod register_class;
-pub mod resolve_type;
-pub mod set_fundamental_wrapper;
+pub mod release;
+pub mod retain_wrapper;
 pub mod set_wrapper;
+pub mod set_wrapper_borrow;
+pub mod signal;
 pub mod type_class;
+pub mod value_pointer;
 pub mod vtable;
 pub mod write;
 
 macro_rules! handle_newtype {
-    ($name:ident, $ptr:ty) => {
-        pub struct $name($ptr);
+    ($name:ident, $ptr:ty, $size:expr) => {
+        pub struct $name {
+            ptr: $ptr,
+            _lease: Option<glib::Object>,
+        }
 
         impl ::napi::bindgen_prelude::FromNapiValue for $name {
             unsafe fn from_napi_value(
                 env: ::napi::sys::napi_env,
                 napi_val: ::napi::sys::napi_value,
             ) -> ::napi::Result<Self> {
-                let external = unsafe {
-                    <&::napi::bindgen_prelude::External<$crate::handle::Handle>>::from_napi_value(
-                        env, napi_val,
-                    )?
-                };
-                Ok(Self(external.as_ptr().cast()))
+                let external = $crate::value::read_handle(unsafe {
+                    ::napi::bindgen_prelude::Unknown::from_napi_value(env, napi_val)?
+                })?;
+                let _scope = $crate::handle::LeaseScope::open();
+                let lease =
+                    $crate::api::native_result(stringify!($name), external.acquire_lease())?;
+                Ok(Self {
+                    ptr: $crate::api::handle_memory_range(external, 0, $size, stringify!($name))?
+                        .cast(),
+                    _lease: lease,
+                })
             }
         }
     };
@@ -56,10 +74,20 @@ pub(crate) fn native_result<T>(context: &str, result: anyhow::Result<T>) -> napi
 /// The address of the memory a handle stands for, rejecting both a handle whose borrow has ended
 /// and one that points at nothing, so that neither is turned into an address to read or write.
 pub(crate) fn handle_memory_ptr(handle: &Handle, label: &str) -> napi::Result<*mut c_void> {
+    native_result(label, handle.retain_lease())?;
+    if handle.class() == crate::handle::HandleClass::Function {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{label}: a native function is not data memory"),
+        ));
+    }
     if handle.is_invalidated() {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
-            format!("{label}: the handle refers to nothing, {INVALIDATED_HANDLE}"),
+            format!(
+                "{label}: the handle refers to nothing, {}",
+                handle.ended_reason()
+            ),
         ));
     }
 
@@ -73,6 +101,30 @@ pub(crate) fn handle_memory_ptr(handle: &Handle, label: &str) -> napi::Result<*m
     }
 
     Ok(ptr)
+}
+
+/// The bytes a field of `codec` occupies, rejecting a field stored inline whose size its descriptor
+/// does not declare, since nothing then bounds the memory the field spans.
+pub(crate) fn field_size(codec: &crate::ffi::codec::Codec, label: &str) -> napi::Result<usize> {
+    codec.field_size().ok_or_else(|| {
+        napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{label}: the descriptor of a field stored inline must declare its size"),
+        )
+    })
+}
+
+pub(crate) fn handle_memory_range(
+    handle: &Handle,
+    offset: usize,
+    size: usize,
+    label: &str,
+) -> napi::Result<*mut c_void> {
+    handle
+        .check_range(offset, size)
+        .map_err(|error| napi::Error::new(napi::Status::InvalidArg, format!("{label}: {error}")))?;
+
+    Ok(handle_memory_ptr(handle, label)?.wrapping_byte_add(offset))
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -115,57 +167,70 @@ pub(crate) fn type_from_bigint(
             format!("{label} type must be non-zero"),
         ));
     }
+    if !names_registered_type(gtype) {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!("{label} type {type_value} names no registered type"),
+        ));
+    }
     Ok(type_)
 }
 
-#[cfg(test)]
-mod tests {
-    use glib::prelude::StaticType as _;
-    use glib::translate::IntoGlib as _;
-    use napi::bindgen_prelude::BigInt;
+const FUNDAMENTAL_SHIFT: glib::ffi::GType = 2;
+const FUNDAMENTAL_MAX: glib::ffi::GType = 255 << FUNDAMENTAL_SHIFT;
+const TYPE_ID_MASK: glib::ffi::GType = (1 << FUNDAMENTAL_SHIFT) - 1;
 
-    use super::{Handle, handle_memory_ptr, type_from_bigint};
+/// The types `GLib` lists below its fundamentals, as of the type registration serial they were
+/// gathered at.
+#[derive(Default)]
+struct DerivedTypes {
+    serial: Option<u32>,
+    types: HashSet<glib::ffi::GType>,
+}
 
-    #[test]
-    fn handle_memory_ptr_rejects_a_handle_whose_borrow_has_ended() {
-        test_support::run(|| {
-            let (obj, obj_ptr, _) = test_support::fresh_gobject();
-            let handle = Handle::borrowed_gobject(obj_ptr);
-            assert!(handle_memory_ptr(&handle, "field read").is_ok());
+thread_local! {
+    static DERIVED_TYPES: RefCell<DerivedTypes> = RefCell::default();
+}
 
-            handle.invalidate();
-            let error = handle_memory_ptr(&handle, "field read")
-                .expect_err("a handle whose borrow has ended should be rejected");
-
-            assert!(
-                error
-                    .reason
-                    .contains("only valid until the override returns")
-            );
-
-            drop(obj);
-        });
+impl DerivedTypes {
+    fn contains(&mut self, node: glib::ffi::GType) -> bool {
+        if self.types.contains(&node) {
+            return true;
+        }
+        let serial = unsafe { glib::gobject_ffi::g_type_get_type_registration_serial() };
+        if self.serial == Some(serial) {
+            return false;
+        }
+        self.serial = Some(serial);
+        self.gather();
+        self.types.contains(&node)
     }
 
-    #[test]
-    fn handle_memory_ptr_rejects_a_handle_that_points_at_nothing() {
-        test_support::run(|| {
-            let handle = Handle::owned_struct(std::ptr::null_mut());
-            let error = handle_memory_ptr(&handle, "field read")
-                .expect_err("a handle that points at nothing should be rejected");
+    fn gather(&mut self) {
+        use glib::translate::{FromGlib as _, IntoGlib as _};
 
-            assert!(error.reason.contains("no memory to reach through it"));
-        });
+        let mut pending: Vec<glib::Type> = (1..=FUNDAMENTAL_MAX >> FUNDAMENTAL_SHIFT)
+            .map(|id| unsafe { glib::Type::from_glib(id << FUNDAMENTAL_SHIFT) })
+            .collect();
+        while let Some(type_) = pending.pop() {
+            for child in &type_.children() {
+                self.types.insert(child.into_glib());
+                pending.push(*child);
+            }
+        }
     }
+}
 
-    #[test]
-    fn type_from_bigint_accepts_a_valid_type() {
-        let value = BigInt::from(glib::Object::static_type().into_glib() as u64);
-        assert!(type_from_bigint(&value, "test:").is_ok());
+/// Whether `gtype` is the id of a type `GLib` has registered, ignoring the two low bits `GLib`
+/// itself ignores. `GLib` reads a value in the fundamental range from a static table, so asking for
+/// its name is safe and answers null for a slot nothing claimed. Above that range a `GType` is the
+/// address of a type node, which `GLib` reads without checking, so such a value is only compared
+/// with the types `GLib` lists below its fundamentals. `GLib` never frees a type node, so that set
+/// only grows: it is gathered again when a value is missing from it and a type has been registered
+/// since.
+pub(crate) fn names_registered_type(gtype: glib::ffi::GType) -> bool {
+    if gtype <= FUNDAMENTAL_MAX {
+        return !unsafe { glib::gobject_ffi::g_type_name(gtype) }.is_null();
     }
-
-    #[test]
-    fn type_from_bigint_rejects_zero() {
-        assert!(type_from_bigint(&BigInt::from(0u64), "test:").is_err());
-    }
+    DERIVED_TYPES.with_borrow_mut(|derived| derived.contains(gtype & !TYPE_ID_MASK))
 }

@@ -1,4 +1,4 @@
-import type { SyncExpectationResult } from "@vitest/expect";
+import type { SyncMatcherResult } from "vitest";
 import * as GObject from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
 import type { ByRoleOptions, Matcher, MatcherOptions } from "./types.js";
@@ -22,6 +22,7 @@ import { formatRole } from "./role-helpers.js";
 import { type Container, descendants } from "./traversal.js";
 import {
     type CheckedState,
+    findHiddenCause,
     getWidgetAccessibleName,
     getWidgetCheckedState,
     getWidgetDescribedByText,
@@ -37,7 +38,6 @@ import {
     hasDisplayValue,
     isWidgetDisabled,
     isWidgetValueMatch,
-    isWidgetVisible,
 } from "./widget-accessible-properties.js";
 import { getTypeTag } from "./widget-getters.js";
 import { isWindowActivated } from "./window-state.js";
@@ -57,7 +57,7 @@ type TextContentOptions = {
 /** The expected value for a style class: an exact class name or a regular expression. */
 type ClassExpectation = string | RegExp;
 /** The outcome of a matcher: whether it passed, and the failure text built on demand. */
-type MatcherResult = Pick<SyncExpectationResult, "message" | "pass">;
+type MatcherResult = Pick<SyncMatcherResult, "message" | "pass">;
 
 /** The matcher state bound as `this`, supplying the test runner's deep equality check. */
 type MatcherContext = {
@@ -77,40 +77,40 @@ type TextQueryArgs = [text: Matcher, options?: MatcherOptions];
 type ContainmentMatcher<Args extends unknown[]> = (received: unknown, ...args: Args) => MatcherResult;
 type TextMatcherContext = { matcherName: string; widget: Gtk.Widget; actual: string | null };
 type ClassArguments = { expected: ClassExpectation[]; isExact: boolean };
-type QueryAll<Args extends unknown[]> = (container: Container, ...args: Args) => Gtk.Widget[];
+type QueryAll<Args extends unknown[]> = (container: Container, ...args: Args) => object[];
 
 type BooleanAccessibleState =
-    Gtk.AccessibleState.BUSY |
-    Gtk.AccessibleState.DISABLED |
-    Gtk.AccessibleState.EXPANDED |
-    Gtk.AccessibleState.HIDDEN |
-    Gtk.AccessibleState.SELECTED |
-    Gtk.AccessibleState.VISITED;
+    | Gtk.AccessibleState.BUSY
+    | Gtk.AccessibleState.DISABLED
+    | Gtk.AccessibleState.EXPANDED
+    | Gtk.AccessibleState.HIDDEN
+    | Gtk.AccessibleState.SELECTED
+    | Gtk.AccessibleState.VISITED;
 
 type TristateAccessibleState = Gtk.AccessibleState.CHECKED | Gtk.AccessibleState.PRESSED;
 
 type StringAccessibleProperty =
-    Gtk.AccessibleProperty.DESCRIPTION |
-    Gtk.AccessibleProperty.HELP_TEXT |
-    Gtk.AccessibleProperty.KEY_SHORTCUTS |
-    Gtk.AccessibleProperty.LABEL |
-    Gtk.AccessibleProperty.PLACEHOLDER |
-    Gtk.AccessibleProperty.ROLE_DESCRIPTION |
-    Gtk.AccessibleProperty.VALUE_TEXT;
+    | Gtk.AccessibleProperty.DESCRIPTION
+    | Gtk.AccessibleProperty.HELP_TEXT
+    | Gtk.AccessibleProperty.KEY_SHORTCUTS
+    | Gtk.AccessibleProperty.LABEL
+    | Gtk.AccessibleProperty.PLACEHOLDER
+    | Gtk.AccessibleProperty.ROLE_DESCRIPTION
+    | Gtk.AccessibleProperty.VALUE_TEXT;
 
 type BooleanAccessibleProperty =
-    Gtk.AccessibleProperty.HAS_POPUP |
-    Gtk.AccessibleProperty.MODAL |
-    Gtk.AccessibleProperty.MULTI_LINE |
-    Gtk.AccessibleProperty.MULTI_SELECTABLE |
-    Gtk.AccessibleProperty.READ_ONLY |
-    Gtk.AccessibleProperty.REQUIRED;
+    | Gtk.AccessibleProperty.HAS_POPUP
+    | Gtk.AccessibleProperty.MODAL
+    | Gtk.AccessibleProperty.MULTI_LINE
+    | Gtk.AccessibleProperty.MULTI_SELECTABLE
+    | Gtk.AccessibleProperty.READ_ONLY
+    | Gtk.AccessibleProperty.REQUIRED;
 
 type NumberAccessibleProperty =
-    Gtk.AccessibleProperty.LEVEL |
-    Gtk.AccessibleProperty.VALUE_MAX |
-    Gtk.AccessibleProperty.VALUE_MIN |
-    Gtk.AccessibleProperty.VALUE_NOW;
+    | Gtk.AccessibleProperty.LEVEL
+    | Gtk.AccessibleProperty.VALUE_MAX
+    | Gtk.AccessibleProperty.VALUE_MIN
+    | Gtk.AccessibleProperty.VALUE_NOW;
 
 /** A text matcher that also takes normalization options for the text it reads. */
 type TextContentMatcher = (
@@ -167,7 +167,10 @@ type MatcherImplementations = {
     toBeDisabled: StateMatcher;
     /** Asserts the widget and all of its ancestors are sensitive. */
     toBeEnabled: StateMatcher;
-    /** Asserts the widget and its ancestors are all visible, and that none of them is fully transparent. */
+    /**
+     * Asserts the widget and its ancestors are all visible and shown by their containers, as a collapsed
+     * revealer or an inactive stack page does not show its child, and that none of them is fully transparent.
+     */
     toBeVisible: StateMatcher;
     /** Asserts the widget's root is a window that is still in the toplevel list. */
     toBeRooted: StateMatcher;
@@ -184,22 +187,20 @@ type MatcherImplementations = {
     /**
      * Asserts a widget's numeric value, or its display value when a string is given.
      *
-     * Numbers come from the accessibility tree, which GTK keeps to a resolution of 0.001: it drops an
-     * update whose value is nearer than that to the one already published, so a widget that moves by
-     * less keeps its previous value. Numbers therefore match within 0.001, the same tolerance the
-     * `value` option of the `ByRole` queries and `toHaveAccessibleProperty` apply. That option reads
-     * the same tree, where the maximum of a paged widget such as a scrollbar is the last value it can
-     * reach, its adjustment's upper bound less one page.
+     * Numeric values come from GTK's accessibility tree, which ignores updates smaller than 0.001.
+     * Comparisons use that tolerance, matching `ByRole`'s `value` option and
+     * `toHaveAccessibleProperty`. For paged widgets such as scrollbars, the accessible maximum is
+     * the adjustment's upper bound minus its page size.
      */
     toHaveValue: (received: unknown, expected?: number | string) => MatcherResult;
     /** Asserts the widget's accessible role. */
     toHaveRole: (received: unknown, expected: Gtk.AccessibleRole) => MatcherResult;
     /** Asserts the widget is, or is an ancestor of, the given widget. */
-    toContainElement: (received: unknown, descendant: Gtk.Widget | null) => MatcherResult;
+    toContainElement: (received: unknown, descendant: Gtk.Accessible | null) => MatcherResult;
     /** Asserts the widget comes before the given widget in the widget tree, neither containing the other. */
-    toAppearBefore: (received: unknown, other: Gtk.Widget) => MatcherResult;
+    toAppearBefore: (received: unknown, other: Gtk.Accessible) => MatcherResult;
     /** Asserts the widget comes after the given widget in the widget tree, neither containing the other. */
-    toAppearAfter: (received: unknown, other: Gtk.Widget) => MatcherResult;
+    toAppearAfter: (received: unknown, other: Gtk.Accessible) => MatcherResult;
     /** Asserts at least one widget under the received one matches the `ByRole` query. */
     toContainAnyByRole: ContainmentMatcher<RoleQueryArgs>;
     /** Asserts exactly one widget under the received one matches the `ByRole` query. */
@@ -262,7 +263,12 @@ const toHaveAccessibleErrorMessage: TextMatcher = textMatcher(
 );
 
 const toHaveSelection: TextMatcher = textMatcher("toHaveSelection", getWidgetSelection, "exact");
-const toBePressed: StateMatcher = booleanStateMatcher("toBePressed", "pressed", getWidgetPressedState);
+const toBePressed: StateMatcher = booleanStateMatcher(
+    "toBePressed",
+    "pressed",
+    getWidgetPressedState,
+    checkedInsteadHint,
+);
 const toBeRequired: StateMatcher = booleanStateMatcher("toBeRequired", "required", getWidgetRequiredState);
 
 const toContainAnyByRole: ContainmentMatcher<RoleQueryArgs> = containmentMatcher(
@@ -525,9 +531,6 @@ const isAppearingBefore = (first: Gtk.Widget, second: Gtk.Widget): boolean => {
     return isSeparateWidget(first, second) && root === getTreeRoot(second) && isPrecedingWidget(root, first, second);
 };
 
-const camelCase = (name: string): string =>
-    name.replaceAll(/-([a-z])/g, (_match, letter: string) => letter.toUpperCase());
-
 const isAsymmetricMatcher = (value: unknown): boolean =>
     typeof value === "object" && value !== null && typeof Reflect.get(value, "asymmetricMatch") === "function";
 
@@ -544,7 +547,7 @@ const isEqualValue = (context: MatcherContext, actual: unknown, expected: unknow
 };
 
 const isClassMatch = (actual: string[], expected: ClassExpectation): boolean =>
-    expected instanceof RegExp ? actual.some((name) => expected.test(name)) : actual.includes(expected);
+    actual.some((name) => isTextMatch(name, expected, "exact"));
 
 const isWidgetRooted = (widget: Gtk.Widget): boolean => {
     const root = widget.getRoot();
@@ -583,31 +586,13 @@ function readErrorMessageText(widget: Gtk.Widget): string | null {
         return null;
     }
 
-    const texts = targets.map((target) => getWidgetAccessibleName(target)).filter((text) => text !== null);
+    const texts = targets.map(getWidgetAccessibleName).filter((text) => text !== null);
 
     return texts.length > 0 ? texts.join(" ") : null;
 }
 
-function assertReadableProperty(object: GObject.Object, name: string, property: string, value: unknown): void {
-    if (typeof value === "function") {
-        throw new TypeError(
-            `toHaveObjectProperty: "${name}" is shadowed by a method of the same name; ` +
-            `call ${property}() and assert on its result instead`,
-        );
-    }
-
-    if (value === undefined && !Reflect.has(object, property)) {
-        throw new TypeError(
-            `toHaveObjectProperty: no readable property "${name}" on ${describeObject(object)}; ` +
-            "construct-only and write-only properties cannot be read back",
-        );
-    }
-}
-
 function readObjectProperty(object: GObject.Object, name: string): unknown {
-    const property = camelCase(name);
-    const value: unknown = Reflect.get(object, property);
-    assertReadableProperty(object, name, property, value);
+    const value: unknown = Reflect.apply(GObject.getProperty, undefined, [object, name]);
 
     return value;
 }
@@ -622,7 +607,7 @@ function parseClassArguments(args: unknown[]): ClassArguments {
     const isExact = isOptions && Reflect.get(last, "exact") === true;
     const entries = isOptions ? args.slice(0, -1) : args;
 
-    return { expected: entries.flatMap((entry) => classEntries(entry)), isExact };
+    return { expected: entries.flatMap(classEntries), isExact };
 }
 
 function exactClassResult(widget: Gtk.Widget, actual: string[], expected: ClassExpectation[]): MatcherResult {
@@ -673,34 +658,39 @@ function readTextContent(widget: Gtk.Widget, options?: TextContentOptions): stri
     return text === null ? null : normalizeTextContent(text, options);
 }
 
-function toHaveTextContent(
-    received: unknown,
-    expected?: TextExpectation,
-    options?: TextContentOptions,
-): MatcherResult {
+function toHaveTextContent(received: unknown, expected?: TextExpectation, options?: TextContentOptions): MatcherResult {
     const read = (widget: Gtk.Widget): string | null => readTextContent(widget, options);
 
     return textMatcher("toHaveTextContent", read, "substring")(received, expected);
 }
 
-function notApplicable(matcherName: string, stateName: string, widget: Gtk.Widget): Error {
+function notApplicable(matcherName: string, stateName: string, widget: Gtk.Widget, hint = ""): Error {
     return new Error(
         `${matcherName}: widget does not expose a ${stateName} ` +
-        `(role ${Gtk.AccessibleRole[widget.getAccessibleRole()]})\n${describeWidget(widget)}`,
+            `(role ${Gtk.AccessibleRole[widget.getAccessibleRole()]})${hint}\n${describeWidget(widget)}`,
     );
+}
+
+function pressedInsteadHint(widget: Gtk.Widget): string {
+    return getWidgetPressedState(widget) === null ? "" : "; it exposes a pressed state instead; use toBePressed";
+}
+
+function checkedInsteadHint(widget: Gtk.Widget): string {
+    return getWidgetCheckedState(widget) === null ? "" : "; it exposes a checked state instead; use toBeChecked";
 }
 
 function booleanStateMatcher(
     matcherName: string,
     stateName: string,
     read: (widget: Gtk.Widget) => boolean | null,
+    hint: (widget: Gtk.Widget) => string = () => "",
 ): StateMatcher {
     return (received: unknown): MatcherResult => {
         const widget = asWidget(received, matcherName);
         const state = read(widget);
 
         if (state === null) {
-            throw notApplicable(matcherName, `${stateName} state`, widget);
+            throw notApplicable(matcherName, `${stateName} state`, widget, hint(widget));
         }
 
         return stateResult(widget, stateName, state);
@@ -798,20 +788,20 @@ function toBePartiallyPressed(received: unknown): MatcherResult {
     const state = readAccessibleState(widget, Gtk.AccessibleState.PRESSED);
 
     if (state === null) {
-        throw notApplicable("toBePartiallyPressed", "pressed state", widget);
+        throw notApplicable("toBePartiallyPressed", "pressed state", widget, checkedInsteadHint(widget));
     }
 
     return stateResult(widget, "partially pressed", state === MIXED_TRISTATE);
 }
 
-function toAppearBefore(received: unknown, other: Gtk.Widget): MatcherResult {
+function toAppearBefore(received: unknown, other: Gtk.Accessible): MatcherResult {
     const widget = asWidget(received, "toAppearBefore");
     const target = asWidget(other, "toAppearBefore");
 
     return orderResult(widget, target, "before", isAppearingBefore(widget, target));
 }
 
-function toAppearAfter(received: unknown, other: Gtk.Widget): MatcherResult {
+function toAppearAfter(received: unknown, other: Gtk.Accessible): MatcherResult {
     const widget = asWidget(received, "toAppearAfter");
     const target = asWidget(other, "toAppearAfter");
 
@@ -822,7 +812,7 @@ function readCheckedState(widget: Gtk.Widget, matcherName: string): CheckedState
     const state = getWidgetCheckedState(widget);
 
     if (state === null) {
-        throw notApplicable(matcherName, "checked state", widget);
+        throw notApplicable(matcherName, "checked state", widget, pressedInsteadHint(widget));
     }
 
     return state;
@@ -888,10 +878,27 @@ function toBeEnabled(received: unknown): MatcherResult {
     return stateResult(widget, "enabled", !isWidgetDisabled(widget));
 }
 
+const HIDDEN_REASONS = {
+    hidden: "is hidden",
+    unshown: "is not shown by its parent",
+    transparent: "has opacity 0",
+} as const;
+
 function toBeVisible(received: unknown): MatcherResult {
     const widget = asWidget(received, "toBeVisible");
+    const hidden = findHiddenCause(widget);
 
-    return stateResult(widget, "visible", isWidgetVisible(widget));
+    if (!hidden) {
+        return stateResult(widget, "visible", true);
+    }
+
+    const subject = hidden.widget === widget ? "it" : `its ancestor ${describeWidget(hidden.widget)}`;
+    const reason = HIDDEN_REASONS[hidden.cause];
+
+    return {
+        pass: false,
+        message: () => `expected widget to be visible, but ${subject} ${reason}\n${describeWidget(widget)}`,
+    };
 }
 
 function toBeRooted(received: unknown): MatcherResult {
@@ -907,7 +914,7 @@ function toBeRooted(received: unknown): MatcherResult {
 function toBeEmptyWidget(received: unknown): MatcherResult {
     const widget = asWidget(received, "toBeEmptyWidget");
 
-    return stateResult(widget, "empty", widget.getFirstChild() === null && getWidgetLabelText(widget) === null);
+    return stateResult(widget, "empty", widget.getFirstChild() === null && !getWidgetLabelText(widget));
 }
 
 function toBeInvalid(received: unknown): MatcherResult {
@@ -943,15 +950,16 @@ function toHaveRole(received: unknown, expected: Gtk.AccessibleRole): MatcherRes
     };
 }
 
-function toContainElement(received: unknown, descendant: Gtk.Widget | null): MatcherResult {
+function toContainElement(received: unknown, descendant: Gtk.Accessible | null): MatcherResult {
     const widget = asWidget(received, "toContainElement");
-    const isPass = descendant !== null && (descendant === widget || descendant.isAncestor(widget));
+    const target = descendant === null ? null : asWidget(descendant, "toContainElement");
+    const isPass = target !== null && (target === widget || target.isAncestor(widget));
 
     return {
         pass: isPass,
         message: () =>
             `expected widget ${negationPrefix(isPass)}to contain ` +
-            `${descendant === null ? "null" : describeWidget(descendant)}\n${describeWidget(widget)}`,
+            `${target === null ? "null" : describeWidget(target)}\n${describeWidget(widget)}`,
     };
 }
 
@@ -1020,64 +1028,67 @@ const registerMatchers = (): void => {
     registration.isRegistered = true;
 };
 
-declare module "@vitest/expect" {
-    /* eslint-disable @typescript-eslint/consistent-type-definitions -- declaration merging requires interfaces */
-    interface WidgetMatchers {
-        toHaveDisplayValue(expected?: TextExpectation): void;
-        toHaveTextContent(expected?: TextExpectation, options?: TextContentOptions): void;
-        toHaveAccessibleName(expected?: TextExpectation): void;
-        toHaveAccessibleDescription(expected?: TextExpectation): void;
-        toHaveAccessibleErrorMessage(expected?: TextExpectation): void;
-        toHaveSelection(expected?: TextExpectation): void;
-        /* eslint-disable-next-line unicorn/consistent-boolean-name -- expected is the jest-dom matcher argument name */
-        toHaveAccessibleState(state: BooleanAccessibleState, expected?: boolean): void;
-        toHaveAccessibleState(state: TristateAccessibleState, expected?: Gtk.AccessibleTristate): void;
-        toHaveAccessibleState(state: Gtk.AccessibleState.INVALID, expected?: Gtk.AccessibleInvalidState): void;
-        toHaveAccessibleProperty(property: StringAccessibleProperty, expected?: string): void;
-        /* eslint-disable-next-line unicorn/consistent-boolean-name -- expected is the jest-dom matcher argument name */
-        toHaveAccessibleProperty(property: BooleanAccessibleProperty, expected?: boolean): void;
-        toHaveAccessibleProperty(property: NumberAccessibleProperty, expected?: number): void;
+declare module "vitest" {
+    /* oxlint-disable @typescript-eslint/no-unused-vars --
+       declaration merging requires vitest's exact type parameters */
+    interface Matchers<R extends void | Promise<void> = void | Promise<void>, T = unknown> {
+        toHaveDisplayValue(expected?: TextExpectation): R;
+        toHaveTextContent(expected?: TextExpectation, options?: TextContentOptions): R;
+        toHaveAccessibleName(expected?: TextExpectation): R;
+        toHaveAccessibleDescription(expected?: TextExpectation): R;
+        toHaveAccessibleErrorMessage(expected?: TextExpectation): R;
+        toHaveSelection(expected?: TextExpectation): R;
+        toHaveAccessibleState(state: BooleanAccessibleState, expected?: boolean): R;
+        toHaveAccessibleState(state: TristateAccessibleState, expected?: Gtk.AccessibleTristate): R;
+        toHaveAccessibleState(state: Gtk.AccessibleState.INVALID, expected?: Gtk.AccessibleInvalidState): R;
+        toHaveAccessibleProperty(property: StringAccessibleProperty, expected?: string): R;
+        toHaveAccessibleProperty(property: BooleanAccessibleProperty, expected?: boolean): R;
+        toHaveAccessibleProperty(property: NumberAccessibleProperty, expected?: number): R;
         toHaveAccessibleProperty(
             property: Gtk.AccessibleProperty.AUTOCOMPLETE,
             expected?: Gtk.AccessibleAutocomplete,
-        ): void;
-        toHaveAccessibleProperty(property: Gtk.AccessibleProperty.ORIENTATION, expected?: Gtk.Orientation): void;
-        toHaveAccessibleProperty(property: Gtk.AccessibleProperty.SORT, expected?: Gtk.AccessibleSort): void;
-        toBeChecked(): void;
-        toBePartiallyChecked(): void;
-        toBePressed(): void;
-        toBePartiallyPressed(): void;
-        toBeDisabled(): void;
-        toBeEnabled(): void;
-        toBeVisible(): void;
-        toBeRooted(): void;
-        toBeEmptyWidget(): void;
-        toBeInvalid(): void;
-        toBeValid(): void;
-        toBeRequired(): void;
-        toHaveFocus(): void;
-        toHaveValue(expected?: number | string): void;
-        toHaveRole(expected: Gtk.AccessibleRole): void;
-        toContainElement(descendant: Gtk.Widget | null): void;
-        toAppearBefore(other: Gtk.Widget): void;
-        toAppearAfter(other: Gtk.Widget): void;
-        toContainAnyByRole(...args: RoleQueryArgs): void;
-        toContainOneByRole(...args: RoleQueryArgs): void;
-        toContainAnyByText(...args: TextQueryArgs): void;
-        toContainOneByText(...args: TextQueryArgs): void;
-        toContainAnyByLabelText(...args: TextQueryArgs): void;
-        toContainOneByLabelText(...args: TextQueryArgs): void;
-        toContainAnyByPlaceholderText(...args: TextQueryArgs): void;
-        toContainOneByPlaceholderText(...args: TextQueryArgs): void;
-        toContainAnyByDisplayValue(...args: TextQueryArgs): void;
-        toContainOneByDisplayValue(...args: TextQueryArgs): void;
-        toHaveClass(...args: (ClassExpectation | { exact: boolean })[]): void;
-        toHaveObjectProperty(name: string, expected?: unknown): void;
+        ): R;
+        toHaveAccessibleProperty(property: Gtk.AccessibleProperty.ORIENTATION, expected?: Gtk.Orientation): R;
+        toHaveAccessibleProperty(property: Gtk.AccessibleProperty.SORT, expected?: Gtk.AccessibleSort): R;
+        toBeChecked(): R;
+        toBePartiallyChecked(): R;
+        toBePressed(): R;
+        toBePartiallyPressed(): R;
+        toBeDisabled(): R;
+        toBeEnabled(): R;
+        toBeVisible(): R;
+        toBeRooted(): R;
+        toBeEmptyWidget(): R;
+        toBeInvalid(): R;
+        toBeValid(): R;
+        toBeRequired(): R;
+        toHaveFocus(): R;
+        toHaveValue(expected?: number | string): R;
+        toHaveRole(expected: Gtk.AccessibleRole): R;
+        toContainElement(descendant: Gtk.Accessible | null): R;
+        toAppearBefore(other: Gtk.Accessible): R;
+        toAppearAfter(other: Gtk.Accessible): R;
+        toContainAnyByRole(...args: RoleQueryArgs): R;
+        toContainOneByRole(...args: RoleQueryArgs): R;
+        toContainAnyByText(...args: TextQueryArgs): R;
+        toContainOneByText(...args: TextQueryArgs): R;
+        toContainAnyByLabelText(...args: TextQueryArgs): R;
+        toContainOneByLabelText(...args: TextQueryArgs): R;
+        toContainAnyByPlaceholderText(...args: TextQueryArgs): R;
+        toContainOneByPlaceholderText(...args: TextQueryArgs): R;
+        toContainAnyByDisplayValue(...args: TextQueryArgs): R;
+        toContainOneByDisplayValue(...args: TextQueryArgs): R;
+        toHaveClass(...args: (ClassExpectation | { exact: boolean })[]): R;
+        toHaveObjectProperty(name: string, expected?: unknown): R;
     }
-
-    interface Assertion extends WidgetMatchers {}
-    interface AsymmetricMatchersContaining extends WidgetMatchers {}
-    /* eslint-enable @typescript-eslint/consistent-type-definitions */
+    /* oxlint-enable @typescript-eslint/no-unused-vars */
 }
 
-export { matchers, registerMatchers, type ClassExpectation, type TextContentOptions, type TextExpectation };
+export {
+    matchers,
+    registerMatchers,
+    type ClassExpectation,
+    type MatcherImplementations,
+    type TextContentOptions,
+    type TextExpectation,
+};

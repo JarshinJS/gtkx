@@ -1,433 +1,85 @@
 ---
-description: "Make deletion recoverable with an Undo toast, a confirmation dialog, and a Trash you can empty."
+description: "Rename notes in a validating dialog and move them to the trash with an undo toast."
 ---
 
-# Deleting Without Fear
+# Rename, Trash, and Undo
 
-Delete is one of the commands you wired up in [Menus, Accelerators, and Shortcuts](/tutorial/actions-menus-shortcuts). Right now the trash button on a row, the one in the open task's header, and the Delete key all move a task out of sight with no warning and no way back, and the editor stays open over a task that is no longer in any list.
+Rename the open note in a dialog that checks the new name, and move notes to the desktop trash with an Undo toast.
 
-Here you make deletion recoverable. A task moves to Trash with a toast offering Undo, deleting it again asks first, and either one closes the editor that was showing it. Along the way you build the dialog for creating a list.
+## Rename a note
 
-## Toasts and dialogs
+A note menu joins the preview toggle at the end of the note's header bar. `src/components/note-menu.tsx` holds both buttons, and the menu's items run two new window actions, `win.rename-note` and `win.trash-note`:
 
-A toast is an event: it reports something that already happened, then slides away on its own. You push one imperatively, by calling a function.
+<<< @/figures/tutorial/trash-and-toasts/src/components/note-menu.tsx [src/components/note-menu.tsx]
 
-A dialog is a state. The app waits until you answer, so it is declarative: a field in your store says a dialog is showing, and mounting the component presents it, as [Menus, Accelerators, and Shortcuts](/tutorial/actions-menus-shortcuts) set up for the About and Shortcuts dialogs.
+- `PreviewToggle` is the toggle button from [Add Menus and Shortcuts](/tutorial/actions-menus-shortcuts#menus), moved out of `src/components/window.tsx` unchanged.
 
-Soft-deleting is a toast. Permanent deletion is a dialog.
+F2 renames the open note, and the shortcuts dialog lists the key:
 
-## The undo toast
+<<< @/figures/tutorial/trash-and-toasts/src/app.tsx{10} [src/app.tsx]
 
-Adwaita shows toasts through an `AdwToastOverlay`, which wraps the widgets they appear over: in your window, everything the navigator draws.
+<<< @/figures/tutorial/trash-and-toasts/src/dialogs/shortcuts.tsx{29-32} [src/dialogs/shortcuts.tsx]
 
-A task is deleted from a row, from the open task's header, and from the Delete key, all far from the overlay. Threading a callback down through the sidebar, the screens, and every row is the prop-drilling the store exists to avoid. Reach the overlay through React context instead: `useToast` returns a controller that shows one.
+Both actions need the open note's name and are disabled while no note is open. In `src/navigation.ts`, `useOpenNoteName` switches to `useRootNavigationState`, and two new functions read the route through the container ref:
 
-The overlay is a widget, so it can only wrap what is on screen. The Delete shortcut is not on screen: it sits in the window's `controllers` slot, outside the navigator and outside the overlay, and it deletes tasks too. So the context that carries the overlay has to sit higher than the overlay widget does. `@gtkx/components/adw` ships that split as `ToastProvider` and `useToast`: you hand the provider a ref, give the same ref to an `AdwToastOverlay` mounted wherever the toasts should appear, and every `useToast` below the provider shows toasts on that overlay.
+<<< @/figures/tutorial/trash-and-toasts/src/navigation.ts{4,22-39,41,45} [src/navigation.ts]
 
-The scaffolder did not install that package. From `tasks/`:
+- `useRootNavigationState` re-renders its component after every navigation, wherever it renders ([`useRootNavigationState`](/reference/@gtkx/navigation/functions/useRootNavigationState)). `openNoteName` reads the name when a command runs, through the container's [ref methods](https://reactnavigation.org/docs/navigation-container/#methods-on-the-ref). Both give `null` while no note is open or before the container is ready, and `closeNoteIfOpen` goes back to the list when the given note is open.
 
-::: code-group
+The note screen's `headerEnd` holds both buttons from `note-menu.tsx`:
 
-```bash [npm]
-npm install @gtkx/components
-```
+<<< @/figures/tutorial/trash-and-toasts/src/components/window.tsx{4,16,101-104} [src/components/window.tsx]
 
-```bash [pnpm]
-pnpm add @gtkx/components
-```
+Rename shows `RenameDialog`, an `AdwAlertDialog` with an entry for the new name:
 
-:::
+<<< @/figures/tutorial/trash-and-toasts/src/dialogs/rename-dialog.tsx [src/dialogs/rename-dialog.tsx]
 
-Like zustand, it belongs in `dependencies`: the toast helpers it supplies run in the shipped application.
+- `draft` holds the entry's text and starts as the current name. `onChanged` updates it on every keystroke.
+- `canRename` enables the Rename response only for a name that is new, valid and not taken by another note. `isTaken` selects from the store whether a note already has the draft name, and `isValidName` is in [Move to the trash](#move-to-the-trash).
+- Picking Rename calls the `renameNote` command from `useNoteCommands`, which [Undo from a toast](#undo-from-a-toast) shows.
+- `defaultResponse` with the entry's `activatesDefault` makes Enter pick Rename, and `closeResponse` makes Escape pick Cancel. Either way `onResponse` runs and calls `onClose`, which unmounts the dialog. See [Dialogs](/guide/modals-and-portals#dialogs).
 
-Wire both in `src/components/window.tsx`. Hold the overlay in a ref, wrap the window in `ToastProvider`, and mount the overlay around the navigator:
+The `Dialog` union gains a `rename` kind that carries the note's name, and `Dialogs` renders `RenameDialog` for it:
 
-```tsx
-import { ToastProvider } from "@gtkx/components/adw";
-import { AdwApplicationWindow, AdwBreakpoint, AdwStatusPage, AdwToastOverlay } from "@gtkx/jsx/adw";
-import { useRef } from "react";
+<<< @/figures/tutorial/trash-and-toasts/src/dialogs/dialogs.tsx{2,8-9,24-26} [src/dialogs/dialogs.tsx]
 
-// ...
+## Move to the trash
 
-const toastOverlayRef = useRef<Adw.ToastOverlay | null>(null);
+`src/notes/files.ts` gains the file operations:
 
-// ...
+<<< @/figures/tutorial/trash-and-toasts/src/notes/files.ts{1,3-11,86-126} [src/notes/files.ts]
 
-<ToastProvider overlayRef={toastOverlayRef}>
-    <AdwApplicationWindow
-        title="Tasks"
-        // ...
-    >
-        <AdwToastOverlay ref={toastOverlayRef}>
-            <NavigationContainer ref={navigationRef}>
-                {/* ... */}
-            </NavigationContainer>
-        </AdwToastOverlay>
-        <Dialogs />
-    </AdwApplicationWindow>
-</ToastProvider>
-```
+- Node's [`rename`](https://nodejs.org/api/fs.html#fspromisesrenameoldpath-newpath) replaces a file that already has the new name, so `renameNote` checks for one first and fails instead. Unlike the `wx` flag in [Window actions](/tutorial/actions-menus-shortcuts#window-actions), the check and the rename are separate steps: a file that another program creates between them is still replaced.
+- `trashNote` moves the file to the desktop trash with [`Gio.File.trashAsync`](https://docs.gtk.org/gio/method.File.trash_async.html), so a mistaken trash can also be undone from the Trash in Files. GTKX turns GIO's async and finish pair into one method that returns a promise and rejects on failure. See [Async Operations](/guide/calling-native-apis#async-operations).
+- `isValidName` rejects an empty name, a name with whitespace at either end, a `/`, which would point into another folder, and a leading `.`, which hides the file from the note list.
 
-`ToastProvider` shares the ref through context, and the `AdwToastOverlay` fills it: every GTKX element accepts a `ref`, and the value you get is the widget itself, an `Adw.ToastOverlay` with every method the Adwaita documentation lists. The provider wraps the window while the overlay wraps only what the navigator draws, so the Delete shortcut and the dialogs sit inside the provider even though toasts appear over the content alone.
+The store's `rename` and `trash` actions run these operations and update the list:
 
-Putting the overlay outside `NavigationContainer` costs nothing, because the container is providers and no widgets. The first widget under the overlay is the split view the navigator builds, which is what you want the toasts to float over.
+<<< @/figures/tutorial/trash-and-toasts/src/notes/notes-store.ts{12-13,26,42-43,73,78,92,103-106,177-181,206-232} [src/notes/notes-store.ts]
 
-`useToast` returns `show`, which builds a toast and hands it to the overlay, and `dismiss`, which removes a single one; its companion `useToastOverlay` returns `dismissAll`. Calling any of them outside a `ToastProvider` throws, so a missing provider is a loud error rather than a silent no-op.
+- `settle` runs a save still waiting out its delay from [Save and Watch Files](/tutorial/saving-and-watching) at once, then waits for the note's latest write, which `write` now keeps in `writes`. Without it, that save would write the old name after the rename or trash and bring the file back.
+- `saved.delete` drops the text the app last wrote under the old name. Otherwise a note restored from the Trash in Files would match that text, and the watcher would skip it as the app's own write.
+- `rename` moves the note to its new key in the list and keeps its text and modification time.
+- `trash` keeps the note's text and resolves to a function that restores the note by writing the text back with `create`. [Undo from a toast](#undo-from-a-toast) calls it.
 
-## Restoring
+## Undo from a toast
 
-`moveToTrash` from [Completing, Starring, and Deleting](/tutorial/completing-and-deleting) only flips the `deleted` flag, so the task is still in the array, still in the file on disk, and already showing in the Trash view you added in [Smart Views, Filters, and Search](/tutorial/smart-views-and-search). Add the moves that flag implies: put the task back, or remove it for good.
+`useNoteCommands` gains the commands that the dialog and the actions run:
 
-In `src/store/tasks.ts`, add to the slice type and to the creator:
+<<< @/figures/tutorial/trash-and-toasts/src/components/window-actions.tsx{5,11,14-15,26-42,46-48,63-64,69-86} [src/components/window-actions.tsx]
 
-```diff
-     moveToTrash: (id: string) => void;
-+    restore: (id: string) => void;
-+    deleteForever: (id: string) => void;
-```
-
-```diff
-     moveToTrash: (id) => set((state) => ({ tasks: patch(state.tasks, id, { deleted: true }) })),
-+    restore: (id) => set((state) => ({ tasks: patch(state.tasks, id, { deleted: false }) })),
-+    deleteForever: (id) => set((state) => ({ tasks: state.tasks.filter((task) => task.id !== id) })),
-```
-
-`restore` is all the Undo button calls. `deleteForever` is the only place in the app that removes a task from the array, which is why it is worth a confirmation.
-
-The Undo callback is not inside a component, so it has no hooks and never re-renders. It does not need them: your store is a plain object with a `getState` method, and any module can read it or call an action on it. [Reminders That Reach the Desktop](/tutorial/reminders) uses that again from a background sweep.
-
-## Confirming a permanent delete
-
-A task already in Trash has nothing left to soft-delete. Pressing its trash button means permanent deletion, so this case gets a dialog.
-
-The store needs to know which task the dialog is asking about. In `src/store/ui.ts`, add the field and its action:
-
-```diff
-     dialog: DialogKind;
-+    taskToDelete: string | null;
-```
-
-```diff
-     showDialog: (dialog: DialogKind) => void;
-+    askDeleteTask: (taskToDelete: string | null) => void;
-```
-
-```diff
-     dialog: "none",
-+    taskToDelete: null,
-```
-
-```diff
-     showDialog: (dialog) => set({ dialog }),
-+    askDeleteTask: (taskToDelete) => set({ taskToDelete, dialog: taskToDelete === null ? "none" : "delete-task" }),
-```
-
-`askDeleteTask` sets both fields at once, so a delete dialog is never showing without a task behind it. Passing `null` dismisses it.
-
-Add the new kinds to `src/types.ts`. `delete-task` is the confirmation you build next, and `new-list` is the form dialog later on this page:
-
-```diff
--export type DialogKind = "none" | "about" | "shortcuts";
-+export type DialogKind = "none" | "about" | "shortcuts" | "new-list" | "delete-task";
-```
-
-Removing a task from the array has a consequence flipping a flag does not. `TaskScreen` looks its task up by id and renders nothing when the lookup misses, which is the gap [Opening a Task](/tutorial/the-task-editor) left open: the page stays on the stack, empty, with the back button as the only way off it. A page is not data, so deleting the task does not take it away. Something has to pop it.
-
-Add the last helper to `src/navigation.ts`:
-
-```ts
-// ...
-
-export const closeTaskIfOpen = (id: string): void => {
-    if (openTaskId() === id) navigationRef.goBack();
-};
-```
-
-It asks the question `openTaskId` already answers and pops only when the answer names the task on its way out, so deleting a task you are not looking at leaves the navigation state alone. `goBack` here is the same pop the back button performs, dispatched through the ref instead of pressed.
-
-Now the dialog. Create `src/components/delete-confirmation.tsx`:
-
-```tsx
-import * as Adw from "@gtkx/gi/adw";
-import { AdwAlertDialog } from "@gtkx/jsx/adw";
-import { closeTaskIfOpen } from "../navigation.js";
-import { useStore } from "../store/index.js";
-
-export const DeleteConfirmation = () => {
-    const taskToDelete = useStore((state) => state.taskToDelete);
-    const tasks = useStore((state) => state.tasks);
-    const deleteForever = useStore((state) => state.deleteForever);
-    const askDeleteTask = useStore((state) => state.askDeleteTask);
-    const title = tasks.find((task) => task.id === taskToDelete)?.title ?? "";
-
-    return (
-        <AdwAlertDialog
-            heading="Delete Task?"
-            body={`“${title}” will be permanently deleted. This cannot be undone.`}
-            defaultResponse="cancel"
-            closeResponse="cancel"
-            responses={[
-                { id: "cancel", label: "Cancel" },
-                { id: "delete", label: "Delete", appearance: Adw.ResponseAppearance.DESTRUCTIVE },
-            ]}
-            onResponse={(id) => {
-                if (id === "delete" && taskToDelete !== null) {
-                    closeTaskIfOpen(taskToDelete);
-                    deleteForever(taskToDelete);
-                }
-                askDeleteTask(null);
-            }}
-        />
-    );
-};
-```
-
-`AdwAlertDialog` declares its buttons as data. The `id` of each entry in `responses` comes back to `onResponse`, so the handler is one branch on a string rather than a callback per button. `Adw.ResponseAppearance.DESTRUCTIVE` paints Delete red, the standard GNOME signal for an action you cannot take back.
-
-`defaultResponse` and `closeResponse` are the keyboard's answers: Return picks the default, while Escape and the window manager's close button pick the close response. On a destructive dialog both should point at the safe response, and both point at `cancel` here, so neither key deletes the task.
-
-Both calls in the delete branch sit behind the same `taskToDelete !== null` check, so a dialog with no task behind it can neither pop a page nor remove one. `onResponse` fires for every answer, including the close response, so clearing `taskToDelete` at the end covers cancel, Escape, and delete alike.
-
-Mount it from `src/components/dialogs.tsx`:
-
-```diff
-+import { DeleteConfirmation } from "./delete-confirmation.js";
-+
-         case "shortcuts":
-             return <Shortcuts onClose={close} />;
-+        case "delete-task":
-+            return <DeleteConfirmation />;
-         case "none":
-             return null;
-```
-
-## One place that decides
-
-The trash button on a row, the trash button in the open task's header, and the Delete key all need the same branch, and none of them should carry it. `dialogs.tsx` already owns which dialog is showing, so give it this decision too.
-
-Because that branch raises a toast, it reads the overlay from context, which makes it a hook. Add to `src/components/dialogs.tsx`:
-
-```tsx
-import { useToast } from "@gtkx/components/adw";
-import { closeTaskIfOpen } from "../navigation.js";
-import type { Task } from "../types.js";
-
-// ...
-
-export const useRequestDeleteTask = (): ((task: Task) => void) => {
-    const { show } = useToast();
-
-    return (task) => {
-        const { moveToTrash, restore, askDeleteTask } = useStore.getState();
-        if (task.deleted) {
-            askDeleteTask(task.id);
-            return;
-        }
-        closeTaskIfOpen(task.id);
-        moveToTrash(task.id);
-        show({
-            title: `“${task.title}” moved to Trash`,
-            buttonLabel: "Undo",
-            onButtonClicked: () => restore(task.id),
-        });
-    };
-};
-```
-
-`useRequestDeleteTask` runs `useToast` once and returns the handler the buttons call. The handler reads the store with `useStore.getState()` at the moment it runs, so its values are always current, while the toast overlay comes from the context above it.
-
-Closing the editor goes through the module helper for the same reason the store does. This one handler is called from a row inside a screen, from a button in a screen's header options, and from the Delete shortcut mounted on the window, outside the navigation container altogether. There is no single `useNavigation` that answers in all three places. The ref answers everywhere, so `closeTaskIfOpen` works wherever the handler ends up.
-
-A task already in Trash raises the dialog. Anything else pops the editor when that task is the one on it, moves the task to Trash, and shows a toast whose Undo calls `restore`. Undo puts the flag back and nothing else: a task returning to its list should not pull you into an editor you had already left.
-
-Point the call sites at it. Each calls `useRequestDeleteTask` at the top of the component and hands the result to its button. In `src/components/task-row.tsx`:
-
-```diff
-+import { useRequestDeleteTask } from "./dialogs.js";
-+
- export const TaskRow = ({ task }: { task: Task }) => {
-+    const requestDeleteTask = useRequestDeleteTask();
-     const navigation = useNavigation();
-     const setDone = useStore((state) => state.setDone);
-```
-
-```diff
--                        onClicked={() => moveToTrash(task.id)}
-+                        onClicked={() => requestDeleteTask(task)}
-```
-
-The open task's header does the same in `src/components/task-buttons.tsx`:
-
-```diff
-+import { useRequestDeleteTask } from "./dialogs.js";
-+
- export const TaskButtons = ({ id }: { id: string }) => {
-+    const requestDeleteTask = useRequestDeleteTask();
-     const setImportant = useStore((state) => state.setImportant);
--    const moveToTrash = useStore((state) => state.moveToTrash);
-```
-
-```diff
--                onClicked={() => moveToTrash(task.id)}
-+                onClicked={() => requestDeleteTask(task)}
-```
-
-And in `src/components/app-shortcuts.tsx`, where the Delete key lands, take the handler from the hook:
-
-```diff
-+import { useRequestDeleteTask } from "./dialogs.js";
-+
- export const AppShortcuts = () => {
-+    const requestDeleteTask = useRequestDeleteTask();
-+
-     const toggleSearch = (): boolean => {
-```
-
-```diff
-     const deleteOpenTask = (): boolean => {
--        const id = openTaskId();
--        if (id === null) return false;
--        useStore.getState().moveToTrash(id);
-+        const task = useStore.getState().tasks.find((candidate) => candidate.id === openTaskId());
-+        if (!task) return false;
-+        requestDeleteTask(task);
-         return true;
-     };
-```
-
-Each site calls `useRequestDeleteTask` and drops its own `moveToTrash` selection, so each button just reports what the user asked for and leaves the decision to the hook. The shortcut still returns `false` when it finds nothing, so Delete keeps travelling on every route but `Task`, and it now looks the task up rather than only its id, because the hook decides from the task's own `deleted` flag which of the two deletions this is.
-
-## A dialog that is a form
-
-Lists have been in the sidebar since [Lists and a Sidebar](/tutorial/lists-and-the-sidebar), seeded and fixed. Creating one needs a name and a color, and an alert dialog can carry that form: its children become the dialog's extra child, laid out below the heading and body text and above the response buttons, so the heading and the buttons stay exactly where they are.
-
-Create `src/components/new-list-dialog.tsx`:
-
-```tsx
-import * as Adw from "@gtkx/gi/adw";
-import * as Gtk from "@gtkx/gi/gtk";
-import { AdwAlertDialog } from "@gtkx/jsx/adw";
-import { GtkBox, GtkEntry, GtkToggleButton } from "@gtkx/jsx/gtk";
-import { useState } from "react";
-import { useStore } from "../store/index.js";
-import { listDot } from "../styles.js";
-
-const PALETTE = ["#3584e4", "#2ec27e", "#e66100", "#9141ac", "#e01b24", "#f5c211"];
-
-export const NewListDialog = () => {
-    const addList = useStore((state) => state.addList);
-    const showDialog = useStore((state) => state.showDialog);
-    const [name, setName] = useState("");
-    const [color, setColor] = useState("#3584e4");
-    const [firstSwatch, setFirstSwatch] = useState<Gtk.ToggleButton | null>(null);
-
-    return (
-        <AdwAlertDialog
-            heading="New List"
-            defaultResponse="add"
-            closeResponse="cancel"
-            responses={[
-                { id: "cancel", label: "Cancel" },
-                { id: "add", label: "Add", appearance: Adw.ResponseAppearance.SUGGESTED },
-            ]}
-            onResponse={(id) => {
-                if (id === "add") addList(name, color);
-                showDialog("none");
-            }}
-        >
-            <GtkBox orientation={Gtk.Orientation.VERTICAL} spacing={16} marginTop={8}>
-                <GtkEntry placeholderText="List name" activatesDefault onChanged={(self) => setName(self.text)} />
-                <GtkBox spacing={6} halign={Gtk.Align.CENTER}>
-                    {PALETTE.map((swatch, index) => (
-                        <GtkToggleButton
-                            key={swatch}
-                            ref={index === 0 ? setFirstSwatch : undefined}
-                            group={index === 0 ? undefined : firstSwatch}
-                            active={color === swatch}
-                            cssClasses={["flat"]}
-                            accessibleLabel={`Color ${swatch}`}
-                            onClicked={() => setColor(swatch)}
-                        >
-                            <GtkBox
-                                widthRequest={22}
-                                heightRequest={22}
-                                cssClasses={[listDot(swatch)]}
-                                accessibleRole={Gtk.AccessibleRole.PRESENTATION}
-                            />
-                        </GtkToggleButton>
-                    ))}
-                </GtkBox>
-            </GtkBox>
-        </AdwAlertDialog>
-    );
-};
-```
-
-Here `defaultResponse` is `add`: nothing is destroyed, so the safe answer and the expected answer are the same. `SUGGESTED` is the counterpart to `DESTRUCTIVE`, painting Add as the accent-colored button the dialog steers you toward.
-
-`activatesDefault` on the entry makes Return in the text field trigger the default response, so you can type a name and press Return without reaching for the mouse.
-
-The name and chosen color are transient form state that disappears when the dialog closes, so they live in `useState` rather than the store. Only the finished list, handed to `addList`, needs to persist.
-
-The swatches are one radio group: each `GtkToggleButton` past the first joins the first through the `group` prop, so GTK keeps exactly one active and never lets a click clear the selection. `active={color === swatch}` seeds that from the current color, and the `ref` on the first button captures it so the others can group onto it. The dot inside uses `listDot` from `src/styles.ts`, the same helper the sidebar uses, so a color reads identically in the picker and in the list it names. A dot carries no text, so the button gets an `accessibleLabel` and the dot is marked `PRESENTATION` to keep it out of the accessibility tree.
-
-Mount it alongside the other dialogs in `src/components/dialogs.tsx`:
-
-```diff
-+import { NewListDialog } from "./new-list-dialog.js";
-+
-+        case "new-list":
-+            return <NewListDialog />;
-         case "delete-task":
-             return <DeleteConfirmation />;
-```
-
-Give the sidebar's header bar a button to raise it. The sidebar is a screen, so its header bar is described by its `options`, and `headerStart` is where a button goes. In `src/components/window.tsx`:
-
-```diff
- const collapsed = useStore((state) => state.collapsed);
- const setCollapsed = useStore((state) => state.setCollapsed);
-+const showDialog = useStore((state) => state.showDialog);
-```
-
-```diff
- <Split.Screen
-     name="Lists"
-     component={Sidebar}
--    options={{ title: "Tasks" }}
-+    options={{
-+        title: "Tasks",
-+        headerStart: (
-+            <GtkButton
-+                iconName="list-add-symbolic"
-+                tooltipText="New List"
-+                onClicked={() => showDialog("new-list")}
-+            />
-+        ),
-+    }}
- />
-```
-
-Reading the store from inside a screen's options is what [Smart Views, Filters, and Search](/tutorial/smart-views-and-search) sent the filter and the search button out of the options to avoid. This one is safe: `showDialog` is an action, and an action's identity is fixed for the life of the store, so `Window` has subscribed to something that never changes and never re-renders for it.
+- `WindowActions` calls `useOpenNoteName`, so opening and closing a note enables and disables `rename-note` and `trash-note`, and their menu items with them.
+- `renameNote` opens the note under its new name once the file is renamed. A failure, such as a name another program took after the dialog checked it, shows in a toast.
+- The `trashNote` command closes the note if it is open, so the editor can't save into a file that is gone, and moves the file to the trash.
+- The toast that follows has an Undo button, the [GNOME HIG](https://developer.gnome.org/hig/patterns/feedback/toasts.html)'s common use for a toast after a destructive action. See [Toasts](/guide/components#toasts).
+- Undo calls the function that `trash` returned, which writes the kept text back with `create`, and opens the note. GIO doesn't say where in the trash the file went, so Undo makes a new file rather than restoring the old one, which stays in the trash. The new file has a new modification time, so the note returns at the top of the list. If another note took the name in the meantime, `create` picks the next free one, and `openNote` opens whichever name it used.
 
 ## Run it
 
-Save your files and go back to the window.
+Open a note and press F2. Rename stays disabled until the name is new, valid and unused, and Enter renames the note. Open the note menu and choose Move to Trash: the note leaves the list, the sidebar title counts one fewer note, and a toast offers Undo. Click Undo and the note comes back and opens.
 
-Delete a task from any list: the row leaves immediately and a toast slides up saying it moved to Trash. Click **Undo** and the task returns to its list with its notes, star, and due date intact. Let a second toast expire on its own and the task stays in Trash, and the sidebar's Trash count goes up.
-
-Open a task and delete it from its own header, or with the `Delete` key. The editor closes on the way out and the toast appears over the list you land back on. Click **Undo**: the task returns to the list, and the editor stays closed.
-
-Select **Trash** in the sidebar and press the trash button on a row there. A dialog appears naming the task and offering Cancel and a red Delete. Press **Escape** and the dialog closes with the task still in Trash. Press Delete instead and it is gone from the list, from Trash, and from `tasks.json` after the next write. Do the same with that task's editor open, and the editor goes with it rather than sitting on a task that no longer exists.
-
-Click the **+** button in the sidebar header. Type a name, click a color swatch, and press Return. The dialog closes and the new list appears in the sidebar under Important, with a dot in the color you picked. Select it and add a task. A list you created goes to disk through the same `persist` path the seed does, and you can read it back without leaving the session:
-
-```bash
-jq '.state.lists[-1]' ~/.local/share/com.gtkx.tutorial/tasks.json
-```
-
-The name and the color you picked are both there.
-
-## Next
-
-Continue to [Preferences and the System Theme](/tutorial/preferences-and-theming), where the app gains settings that outlive the window and follows the desktop's light or dark scheme.
+<figure class="result">
+    <img class="result-light" src="/figures/tutorial-trash-and-toasts-light.png" width="720" height="480" loading="lazy" alt="The Notes window after Recipes was moved to the trash: the sidebar lists four notes, the content pane reads No Note Selected, and a toast at the bottom reads “Recipes” moved to Trash with an Undo button." />
+    <img class="result-dark" src="/figures/tutorial-trash-and-toasts-dark.png" width="720" height="480" loading="lazy" alt="The Notes window after Recipes was moved to the trash: the sidebar lists four notes, the content pane reads No Note Selected, and a toast at the bottom reads “Recipes” moved to Trash with an Undo button." />
+    <figcaption>Captured from <a href="#undo-from-a-toast"><code>src/components/window-actions.tsx</code></a> above, after Move to Trash on Recipes.</figcaption>
+</figure>

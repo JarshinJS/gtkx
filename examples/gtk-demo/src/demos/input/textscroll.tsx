@@ -35,12 +35,7 @@ function buildScrollLine(count: number, isScrollToEnd: boolean) {
     return `\n${spaces}${text}`;
 }
 
-function scrollMarkOnscreen(
-    textView: Gtk.TextView,
-    buffer: Gtk.TextBuffer,
-    markName: string,
-    isScrollToEnd: boolean,
-) {
+function scrollMarkOnscreen(textView: Gtk.TextView, buffer: Gtk.TextBuffer, markName: string, isScrollToEnd: boolean) {
     const mark = buffer.getMark(markName);
 
     if (!mark) {
@@ -71,18 +66,14 @@ function tickAutoScroll({ textView, buffer, markName, countRef, isScrollToEnd }:
     }
 }
 
-function startAutoScroll(
-    textView: Gtk.TextView | null,
-    countRef: React.RefObject<number>,
-    isScrollToEnd: boolean,
-) {
+function startAutoScroll(textView: Gtk.TextView | null, countRef: React.RefObject<number>, isScrollToEnd: boolean) {
     if (!textView) {
         return;
     }
 
     const buffer = textView.getBuffer();
     const markName = isScrollToEnd ? "end" : "scroll";
-    buffer.createMark(markName, buffer.getEndIter(), isScrollToEnd);
+    buffer.createMark(markName, buffer.getEndIter(), !isScrollToEnd);
 
     const timeoutId = setInterval(
         () => {
@@ -103,7 +94,11 @@ function AutoScrollTextView({ isScrollToEnd }: { isScrollToEnd: boolean }) {
 
     return (
         <GtkScrolledWindow hexpand>
-            <GtkTextView ref={textViewRef} name={isScrollToEnd ? "text-view-end" : "text-view-scroll"} />
+            <GtkTextView
+                ref={textViewRef}
+                name={isScrollToEnd ? "text-view-end" : "text-view-scroll"}
+                accessibleLabel={isScrollToEnd ? "Scroll to end" : "Scroll to bottom"}
+            />
         </GtkScrolledWindow>
     );
 }

@@ -1,8 +1,14 @@
-import { error } from "@gtkx/utils";
+import { ensureStoreLinks } from "@gtkx/codegen/internal";
+import { createConfigLoader, LIBRARY_APPLICATION_ID } from "@gtkx/config/internal";
 import { resolve } from "node:path";
-import { resolveDataDir } from "../internal/data-dir.js";
-import { DEV_ENTRY_ENV } from "./entry-env.js";
+import { createProjectStaging } from "../internal/project-staging.js";
+import { storeGeneration, storeLinkDirs } from "../internal/store-generation.js";
+import { storybookApplicationId } from "../storybook/entry.js";
+import { receiveDevRunnerBootstrap } from "./bootstrap.js";
+import { connectDevTools } from "./devtools.js";
+import { prepareDevFontDir } from "./font-dir.js";
 import { prepareDevIconDir } from "./icon-dir.js";
+import { prepareDevLocaleDir } from "./locale-dir.js";
 import { createDevRunner } from "./runner.js";
 import { prepareDevSchemaDir } from "./schema-dir.js";
 
@@ -14,19 +20,48 @@ const main = async (): Promise<void> => {
     }
 
     const cwd = process.cwd();
-    const entryArg = process.env[DEV_ENTRY_ENV];
+    const {
+        entryPath: entryArg,
+        configFile,
+        storybookConfig,
+        mcpSocketPath,
+        devtools,
+    } = await receiveDevRunnerBootstrap();
+    const loadConfig = createConfigLoader({
+        mode: "development",
+        configFile,
+        shouldWarnGraduatedFuture: false,
+        defaultApplicationId: storybookConfig === undefined ? undefined : LIBRARY_APPLICATION_ID,
+    });
+    const { config, root, translationDomain } = await loadConfig.load(cwd);
+    const staging = createProjectStaging();
+    const localeDir = await prepareDevLocaleDir(root, translationDomain);
+    prepareDevSchemaDir(root, staging.schemas);
+    prepareDevIconDir(root, config.applicationId, config.applicationIcon);
+    prepareDevFontDir(root, staging.fonts);
+    const entryPath = resolve(cwd, entryArg);
+    ensureStoreLinks(root);
+    const linkDirs = storeLinkDirs(root);
+    const generation = storeGeneration(linkDirs);
 
-    if (!entryArg) {
-        error(`Missing ${DEV_ENTRY_ENV}`);
-        process.exit(1);
+    if (devtools) {
+        await connectDevTools();
     }
 
-    const dataDir = resolveDataDir(cwd);
-    prepareDevSchemaDir(cwd, dataDir);
-    prepareDevIconDir(cwd, dataDir);
-    const entryPath = resolve(cwd, entryArg);
     const { defaultDevRunnerDeps } = await import("./runner-deps.js");
-    const runner = createDevRunner(defaultDevRunnerDeps());
+    const runner = createDevRunner(
+        defaultDevRunnerDeps(configFile, config.deploy?.outDir, {
+            translationDomain,
+            mcpApplicationId:
+                storybookConfig === undefined ? config.applicationId : storybookApplicationId(config.applicationId),
+            loadConfig,
+            mcpSocketPath,
+            staging,
+            localeDir,
+            hasStoreChanged: () => storeGeneration(linkDirs) !== generation,
+        }),
+        { storybookConfig },
+    );
     await runner.run(entryPath);
 };
 

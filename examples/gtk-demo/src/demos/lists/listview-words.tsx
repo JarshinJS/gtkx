@@ -1,60 +1,60 @@
-import type { ListItem } from "@gtkx/components";
-import { ListView } from "@gtkx/components";
+import { ListItemFactory, type ListItemRenderer } from "@gtkx/components";
+import * as Gio from "@gtkx/gi/gio";
 import * as Gtk from "@gtkx/gi/gtk";
+import { AdwAlertDialog } from "@gtkx/jsx/adw";
 import {
     GtkBox,
     GtkButton,
+    GtkFileDialog,
+    GtkFilterListModel,
     GtkHeaderBar,
     GtkInscription,
+    GtkListView,
+    GtkNoSelection,
     GtkOverlay,
     GtkOverlayLayoutChild,
     GtkProgressBar,
     GtkScrolledWindow,
     GtkSearchEntry,
+    GtkStringFilter,
+    GtkStringList,
 } from "@gtkx/jsx/gtk";
-import { existsSync, readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { createContext, type RefObject, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal, rootElement, useProperty } from "@gtkx/react";
+import { getClassType } from "@gtkx/runtime";
+import { errorMessage } from "@gtkx/utils";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import type { Demo, DemoProviderProps } from "../types.js";
 import { useDemo } from "../../context/demo-context.js";
+import { isCancellation } from "../../is-cancellation.js";
+import { useCancellable } from "../../use-cancellable.js";
 import sourceCode from "./listview-words.tsx?raw";
 
-type FilterState = {
-    wasCanceled: boolean;
-};
-
-type WordScan = {
-    items: ListItem<string>[];
-    lower: string[];
-};
-
-type FilterStep = {
-    ctx: FilterState;
-    scan: WordScan;
-    needle: string;
-    matched: WordScan;
-    offset: number;
-    onChunk: (matched: WordScan, progress: number) => void;
-};
-
-type FilterResult = {
-    words: WordScan;
-    search: string;
-    scan: WordScan;
-    progress: number;
-};
-
 type WordsContextValue = {
+    words: string[];
     searchText: string;
     setSearchText: (value: string) => void;
-    filteredItems: ListItem<string>[];
-    filterProgress: number;
     handleOpen: () => void;
+    isLoading: boolean;
+    loadError: string | null;
+    dismissLoadError: () => void;
 };
 
 type WordsListProps = {
-    filteredItems: ListItem<string>[];
+    words: string[];
+    searchText: string;
+};
+
+type WordsModelProps = {
+    expression: Gtk.PropertyExpression;
+    isIncremental: boolean;
+    onFiltered: (model: Gtk.FilterListModel | null) => void;
+    onSource: (model: Gtk.StringList | null) => void;
+    searchText: string;
+};
+
+type WordsViewProps = WordsModelProps & {
     filterProgress: number;
+    pending: number;
 };
 
 const DICT_FILE = "/usr/share/dict/words";
@@ -64,17 +64,15 @@ const LOREM_IPSUM =
     "magna aliqua ut enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquid ex ea " +
     "commodi consequat";
 
-const FILTER_CHUNK_SIZE = 50_000;
-const NO_MATCHES: ListItem<string>[] = [];
-const initialWords = loadInitialWords();
+const INCREMENTAL_FILTER_MIN_WORDS = 10_000;
 const WordsContext = createContext<WordsContextValue | null>(null);
 
 const listviewWordsDemo: Demo = {
     id: "listview-words",
     title: "Lists/Words",
     description:
-        "This demo shows filtering a long list - of words.\n\nYou should have the file " +
-        "`/usr/share/dict/words` installed for this demo to work.",
+        "Filter a large word list while GTKX reports progress. The demo loads `/usr/share/dict/words` when " +
+        "available and uses a small built-in list otherwise.",
     keywords: ["GtkListView", "GtkFilterListModel", "GtkInscription"],
     component: ListViewWordsDemo,
     titlebar: ListViewWordsTitlebar,
@@ -84,12 +82,6 @@ const listviewWordsDemo: Demo = {
     defaultHeight: 600,
 };
 
-function logError(error: unknown) {
-    if (error instanceof Error) {
-        console.error(error.message);
-    }
-}
-
 function splitWords(text: string): string[] {
     return text
         .split("\n")
@@ -97,152 +89,77 @@ function splitWords(text: string): string[] {
         .filter((word) => word.length > 0);
 }
 
-function readDictionaryWords(): string[] | null {
-    try {
-        return splitWords(readFileSync(DICT_FILE, "utf8"));
-    } catch (error) {
-        logError(error);
+async function readWords(file: Gio.File, cancellable: Gio.Cancellable): Promise<string[]> {
+    const [contents] = await file.loadContentsAsync(cancellable);
 
-        return null;
-    }
+    return splitWords(new TextDecoder().decode(contents));
 }
 
-function loadInitialWords(): string[] {
-    const words = existsSync(DICT_FILE) ? readDictionaryWords() : null;
-
-    return words ?? LOREM_IPSUM.split(" ");
-}
-
-async function loadWordsFromFile(
-    filePath: string,
-    setWords: (words: string[]) => void,
-    setSearchText: (text: string) => void,
-) {
-    try {
-        const text = await readFile(filePath, "utf8");
-        setWords(splitWords(text));
-        setSearchText("");
-    } catch (error) {
-        const dialog = new Gtk.AlertDialog();
-        dialog.setMessage(`Failure reading words from '${filePath}': ${String(error)}`);
-        dialog.show(null);
-    }
-}
-
-async function openWordsFile(
-    window: RefObject<Gtk.Window | null>,
-    loadFile: (filePath: string) => Promise<void>,
-) {
-    const dialog = new Gtk.FileDialog();
-    dialog.setTitle("Open file");
-
-    try {
-        const file = await dialog.open(window.current, null);
-        const path = file.getPath();
-
-        if (path) {
-            await loadFile(path);
-        }
-    } catch (error) {
-        logError(error);
-    }
-}
-
-function scanWords(words: string[]): WordScan {
-    const scan: WordScan = { items: [], lower: [] };
-
-    for (const word of words) {
-        scan.items.push({ id: word, value: word });
-        scan.lower.push(word.toLowerCase());
-    }
-
-    return scan;
-}
-
-function collectMatches(step: FilterStep, end: number) {
-    for (let index = step.offset; index < end; index++) {
-        const item = step.scan.items[index];
-        const lower = step.scan.lower[index];
-
-        if (item !== undefined && lower?.includes(step.needle)) {
-            step.matched.items.push(item);
-            step.matched.lower.push(lower);
-        }
-    }
-}
-
-function runFilterStep(step: FilterStep) {
-    if (step.ctx.wasCanceled) {
-        return;
-    }
-
-    const total = step.scan.items.length;
-    const end = Math.min(step.offset + FILTER_CHUNK_SIZE, total);
-    collectMatches(step, end);
-    step.onChunk({ items: [...step.matched.items], lower: [...step.matched.lower] }, total > 0 ? end / total : 1);
-
-    if (end < total) {
-        setTimeout(() => {
-            runFilterStep({ ...step, offset: end });
-        }, 0);
-    }
-}
-
-function canNarrow(previous: FilterResult | null, words: WordScan, searchText: string): previous is FilterResult {
-    return previous?.words === words && previous.progress === 1 && searchText.startsWith(previous.search);
-}
-
-function selectFilteredWords(words: WordScan, searchText: string, result: FilterResult | null) {
-    if (searchText === "") {
-        return { filteredItems: words.items, filterProgress: 1 };
-    }
-
-    if (result?.words !== words || result.search !== searchText) {
-        return { filteredItems: NO_MATCHES, filterProgress: 0 };
-    }
-
-    return { filteredItems: result.scan.items, filterProgress: result.progress };
-}
-
-function startFilter(step: Omit<FilterStep, "matched" | "offset">) {
-    setTimeout(() => {
-        runFilterStep({ ...step, matched: { items: [], lower: [] }, offset: 0 });
-    }, 0);
-}
-
-function useFilteredWords(words: WordScan, searchText: string) {
-    const [result, setResult] = useState<FilterResult | null>(null);
-    const filterRef = useRef<FilterState>({ wasCanceled: false });
-    const lastRef = useRef<FilterResult | null>(null);
+function useInitialWords(onLoaded: (words: string[]) => void, onError: (message: string) => void) {
+    const { cancellable, element } = useCancellable();
 
     useEffect(() => {
-        filterRef.current.wasCanceled = true;
-        lastRef.current = canNarrow(lastRef.current, words, searchText) ? lastRef.current : null;
-
-        if (searchText === "") {
+        if (cancellable === null) {
             return;
         }
 
-        const ctx: FilterState = { wasCanceled: false };
-        filterRef.current = ctx;
+        void readWords(Gio.File.newForPath(DICT_FILE), cancellable)
+            .then(onLoaded)
+            .catch((error: unknown) => {
+                if (isCancellation(error)) {
+                    return;
+                }
 
-        startFilter({
-            ctx,
-            scan: lastRef.current?.scan ?? words,
-            needle: searchText.toLowerCase(),
-            onChunk: (matched, progress) => {
-                const next: FilterResult = { words, search: searchText, scan: matched, progress };
-                lastRef.current = next;
-                setResult(next);
-            },
-        });
+                onLoaded(LOREM_IPSUM.split(" "));
 
-        return () => {
-            ctx.wasCanceled = true;
-        };
-    }, [words, searchText]);
+                if (!(error instanceof Gio.IOErrorEnum && error.code === Gio.IOErrorEnum.NOT_FOUND)) {
+                    onError(errorMessage(error));
+                }
+            });
+    }, [cancellable, onLoaded, onError]);
 
-    return selectFilteredWords(words, searchText, result);
+    return createPortal(element, rootElement);
+}
+
+function useWordsFileDialog(
+    window: Gtk.Window | null,
+    onLoaded: (words: string[]) => void,
+    onError: (message: string) => void,
+) {
+    const [dialog, setDialog] = useState<Gtk.FileDialog | null>(null);
+    const [isOpening, setIsOpening] = useState(false);
+    const cancellable = useCancellable();
+    const handleOpen = async () => {
+        if (dialog === null || cancellable.cancellable === null) {
+            return;
+        }
+
+        setIsOpening(true);
+
+        try {
+            const file = await dialog.open(window, cancellable.cancellable);
+            onLoaded(await readWords(file, cancellable.cancellable));
+        } catch (error) {
+            if (!isCancellation(error)) {
+                onError(errorMessage(error));
+            }
+        }
+
+        setIsOpening(false);
+        cancellable.renew();
+    };
+
+    return {
+        isOpening,
+        handleOpen: () => void handleOpen(),
+        portal: createPortal(
+            <>
+                <GtkFileDialog ref={setDialog} title="Open file" />
+                {cancellable.element}
+            </>,
+            rootElement,
+        ),
+    };
 }
 
 function useWordsContext(): WordsContextValue {
@@ -255,100 +172,194 @@ function useWordsContext(): WordsContextValue {
     return ctx;
 }
 
-function renderWord({ item: word }: { item: string }) {
+const renderWord: ListItemRenderer<Gtk.StringObject> = ({ item }) => {
     return (
         <GtkInscription
-            text={word}
+            text={item.getString()}
             xalign={0}
             natChars={20}
             textOverflow={Gtk.InscriptionOverflow.ELLIPSIZE_END}
         />
     );
+};
+
+function filterMode(searchText: string, isIncremental: boolean): string {
+    if (searchText === "") {
+        return "unfiltered";
+    }
+
+    return isIncremental ? "incremental" : "synchronous";
 }
 
-const WordsList = ({ filteredItems, filterProgress }: WordsListProps) => (
-    <GtkOverlay
-        vexpand
-        hexpand
-        overlays={
-            filterProgress < 1 && (
-                <GtkOverlayLayoutChild>
-                    <GtkProgressBar
-                        fraction={filterProgress}
-                        halign={Gtk.Align.FILL}
-                        valign={Gtk.Align.START}
-                        hexpand
-                    />
-                </GtkOverlayLayoutChild>
-            )
-        }
-    >
-        <GtkScrolledWindow vexpand hexpand>
-            <ListView
-                name="list-view"
-                vexpand
-                hexpand
-                estimatedItemHeight={32}
-                selectionMode={Gtk.SelectionMode.NONE}
-                items={filteredItems}
-                renderItem={renderWord}
+function WordsModel({ expression, isIncremental, onFiltered, onSource, searchText }: WordsModelProps) {
+    const filter =
+        searchText === "" ? null : (
+            <GtkStringFilter
+                expression={expression}
+                ignoreCase
+                matchMode={Gtk.StringFilterMatchMode.SUBSTRING}
+                search={searchText}
             />
-        </GtkScrolledWindow>
-    </GtkOverlay>
-);
+        );
 
-function ListViewWordsProvider({ window, children }: DemoProviderProps) {
-    const [words, setWords] = useState(initialWords);
-    const [searchText, setSearchText] = useState("");
-    const scan = useMemo(() => scanWords(words), [words]);
-    const { filteredItems, filterProgress } = useFilteredWords(scan, searchText);
-
-    const handleOpen = () => {
-        void openWordsFile(window, (filePath) => loadWordsFromFile(filePath, setWords, setSearchText));
-    };
-
-    const value = {
-        searchText,
-        setSearchText,
-        filteredItems,
-        filterProgress,
-        handleOpen,
-    };
-
-    return <WordsContext.Provider value={value}>{children}</WordsContext.Provider>;
+    /* TODO: Keep mode-keyed remounts until GTK safely disables incremental filtering without a pending bitset.
+     * https://github.com/gtkx-org/gtkx/issues/738
+     */
+    return (
+        <GtkNoSelection
+            model={
+                <GtkFilterListModel
+                    key={filterMode(searchText, isIncremental)}
+                    ref={onFiltered}
+                    filter={filter}
+                    incremental={isIncremental}
+                    model={<GtkStringList ref={onSource} />}
+                />
+            }
+        />
+    );
 }
 
-function ListViewWordsTitlebar() {
-    const { handleOpen } = useWordsContext();
+const progressOverlay = (pending: number, fraction: number) =>
+    pending > 0 && (
+        <GtkOverlayLayoutChild>
+            <GtkProgressBar
+                accessibleLabel="Filtering words"
+                fraction={fraction}
+                halign={Gtk.Align.FILL}
+                valign={Gtk.Align.START}
+                hexpand
+            />
+        </GtkOverlayLayoutChild>
+    );
 
-    return <GtkHeaderBar start={<GtkButton label="_Open" useUnderline onClicked={handleOpen} />} />;
+function WordsView(props: WordsViewProps) {
+    const { pending, filterProgress, ...model } = props;
+
+    return (
+        <GtkOverlay vexpand hexpand overlay={progressOverlay(pending, filterProgress)}>
+            <GtkScrolledWindow vexpand hexpand>
+                <GtkListView
+                    name="list-view"
+                    vexpand
+                    hexpand
+                    model={<WordsModel {...model} />}
+                    factory={<ListItemFactory<Gtk.StringObject> renderItem={renderWord} />}
+                />
+            </GtkScrolledWindow>
+        </GtkOverlay>
+    );
 }
 
-function ListViewWordsDemo() {
-    const { searchText, setSearchText, filteredItems, filterProgress } = useWordsContext();
+function WordsList({ words, searchText }: WordsListProps) {
+    const [source, setSource] = useState<Gtk.StringList | null>(null);
+    const [filtered, setFiltered] = useState<Gtk.FilterListModel | null>(null);
+    const [expression] = useState(() => Gtk.PropertyExpression.new(getClassType(Gtk.StringObject), null, "string"));
+    const pending = useProperty(filtered, "pending") ?? 0;
+    const visibleCount = useProperty(filtered, "nItems") ?? 0;
+    const filterProgress = words.length === 0 ? 1 : 1 - pending / words.length;
+    const isIncremental = searchText !== "" && words.length >= INCREMENTAL_FILTER_MIN_WORDS;
     const { setWindowTitle } = useDemo();
 
     useEffect(() => {
-        setWindowTitle(`${String(filteredItems.length)} lines`);
+        if (source === null) {
+            return;
+        }
+
+        source.splice(0, source.getNItems(), words);
+    }, [source, words]);
+
+    useEffect(() => {
+        const suffix = visibleCount === 1 ? "line" : "lines";
+        setWindowTitle(`${String(visibleCount)} ${suffix}`);
 
         return () => {
             setWindowTitle(null);
         };
-    }, [filteredItems.length, setWindowTitle]);
+    }, [setWindowTitle, visibleCount]);
 
     return (
-        <GtkBox orientation={Gtk.Orientation.VERTICAL} spacing={0} vexpand hexpand>
-            <GtkSearchEntry
-                name="search-entry"
-                text={searchText}
-                placeholderText="Search words..."
-                onSearchChanged={(entry: Gtk.SearchEntry) => {
-                    setSearchText(entry.getText());
-                }}
-                hexpand
-            />
-            <WordsList filteredItems={filteredItems} filterProgress={filterProgress} />
-        </GtkBox>
+        <WordsView
+            expression={expression}
+            filterProgress={filterProgress}
+            isIncremental={isIncremental}
+            onFiltered={setFiltered}
+            onSource={setSource}
+            pending={pending}
+            searchText={searchText}
+        />
+    );
+}
+
+function ListViewWordsProvider({ window, children }: DemoProviderProps) {
+    const [words, setWords] = useState<string[] | null>(null);
+    const [searchText, setSearchText] = useState("");
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const initialWords = useInitialWords(setWords, setLoadError);
+    const handleLoaded = useCallback((loaded: string[]) => {
+        setWords(loaded);
+        setSearchText("");
+    }, []);
+    const { handleOpen, isOpening, portal } = useWordsFileDialog(window, handleLoaded, setLoadError);
+
+    const value = {
+        words: words ?? [],
+        searchText,
+        setSearchText,
+        handleOpen,
+        isLoading: words === null || isOpening,
+        loadError,
+        dismissLoadError: () => {
+            setLoadError(null);
+        },
+    };
+
+    return (
+        <>
+            {initialWords}
+            {portal}
+            <WordsContext.Provider value={value}>{children}</WordsContext.Provider>
+        </>
+    );
+}
+
+function ListViewWordsTitlebar() {
+    const { handleOpen, isLoading } = useWordsContext();
+
+    return (
+        <GtkHeaderBar start={<GtkButton label="_Open" useUnderline sensitive={!isLoading} onClicked={handleOpen} />} />
+    );
+}
+
+function ListViewWordsDemo() {
+    const { words, searchText, setSearchText, loadError, dismissLoadError } = useWordsContext();
+
+    return (
+        <>
+            <GtkBox orientation={Gtk.Orientation.VERTICAL} spacing={0} vexpand hexpand>
+                <GtkSearchEntry
+                    name="search-entry"
+                    accessibleLabel="Search words"
+                    text={searchText}
+                    placeholderText="Search words…"
+                    onSearchChanged={(entry: Gtk.SearchEntry) => {
+                        setSearchText(entry.getText());
+                    }}
+                    hexpand
+                />
+                <WordsList words={words} searchText={searchText} />
+            </GtkBox>
+            {loadError !== null && (
+                <AdwAlertDialog
+                    heading="Could not load words"
+                    body={loadError}
+                    responses={[{ id: "ok", label: "_OK" }]}
+                    defaultResponse="ok"
+                    closeResponse="ok"
+                    onClosed={dismissLoadError}
+                />
+            )}
+        </>
     );
 }
 

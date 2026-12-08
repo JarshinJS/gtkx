@@ -1,35 +1,33 @@
 import type { ListItem, ListSection } from "../types.js";
 import { decodePartAt, encodePart } from "./keys.js";
 
+type SectionIdentity = Pick<ListSection, "id" | "value">;
+
 type Level = {
     path: string;
     items: ListItem[];
     expandableFlags: boolean[];
+    section?: SectionIdentity | undefined;
 };
 
 type CollectionIndex = {
     isTree: boolean;
     groups: Level[];
     childLevel: (level: Level, slot: number) => Level | undefined;
-    levelFor: (levelPath: string) => Level | undefined;
-    itemAt: (levelPath: string, slot: number) => ListItem | undefined;
-    sectionFor: (levelPath: string) => unknown;
 };
 
 type IndexState = {
     isTree: boolean;
     groups: Level[];
     levels: Map<string, Level>;
-    sectionValues: Map<string, unknown>;
 };
 
 type ParentItem = ListItem & { children: ListItem[] };
 
-const emptyLevel = (): Level => ({ path: "", items: [], expandableFlags: [] });
 const hasChildren = (item: ListItem): item is ParentItem => item.children !== undefined && item.children.length > 0;
 
 function newLevel(state: IndexState, path: string, items: ListItem[]): Level {
-    const expandableFlags = state.isTree ? items.map((item) => hasChildren(item)) : [];
+    const expandableFlags = state.isTree ? items.map(hasChildren) : [];
     const level: Level = { path, items, expandableFlags };
     state.levels.set(path, level);
 
@@ -96,10 +94,10 @@ function buildGroups(state: IndexState, source: ListItem[], sections: ListSectio
     }
 
     return sections.map((section, group) => {
-        const path = encodePart(String(group));
-        state.sectionValues.set(path, section.value);
+        const level = newLevel(state, encodePart(String(group)), section.data);
+        level.section = { id: section.id, value: section.value };
 
-        return newLevel(state, path, section.data);
+        return level;
     });
 }
 
@@ -109,10 +107,10 @@ function isTreeSource(source: ListItem[], sections: ListSection[] | undefined, i
     }
 
     if (sections === undefined) {
-        return source.some((item) => hasChildren(item));
+        return source.some(hasChildren);
     }
 
-    return sections.some((section) => section.data.some((item) => hasChildren(item)));
+    return sections.some((section) => section.data.some(hasChildren));
 }
 
 function createCollectionIndex(
@@ -126,7 +124,6 @@ function createCollectionIndex(
         isTree: isTreeSource(source, sections, isFlat),
         groups: [],
         levels: new Map(),
-        sectionValues: new Map(),
     };
 
     state.groups = buildGroups(state, source, sections);
@@ -135,10 +132,7 @@ function createCollectionIndex(
         isTree: state.isTree,
         groups: state.groups,
         childLevel: (level, slot) => childLevel(state, level, slot),
-        levelFor: (levelPath) => levelFor(state, levelPath),
-        itemAt: (levelPath, slot) => levelFor(state, levelPath)?.items[slot],
-        sectionFor: (levelPath) => state.sectionValues.get(levelPath),
     };
 }
 
-export { createCollectionIndex, emptyLevel, type CollectionIndex, type Level };
+export { createCollectionIndex, type CollectionIndex, type Level };

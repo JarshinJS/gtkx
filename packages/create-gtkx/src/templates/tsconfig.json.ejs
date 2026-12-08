@@ -7,6 +7,7 @@
         "strict": true,
         "skipLibCheck": true,
         "resolveJsonModule": true,
+        "allowArbitraryExtensions": true,
         "lib": ["esnext"],
         "types": ["node", "react"],
         "noEmit": true,
@@ -15,9 +16,10 @@
             "@gtkx/jsx/*": ["./node_modules/.gtkx/jsx/*/index.d.ts", "./node_modules/.gtkx/jsx/*.d.ts"]
         }
     },
+    "files": ["node_modules/.gtkx/env.d.ts"],
 <% if (shouldIncludeTesting) { -%>
-    "include": ["src/**/*", "tests/**/*"]
+    "include": ["src/**/*", "tests/**/*", "gtkx.config.ts", "vitest.config.ts"]
 <% } else { -%>
-    "include": ["src/**/*"]
+    "include": ["src/**/*", "gtkx.config.ts"]
 <% } -%>
 }

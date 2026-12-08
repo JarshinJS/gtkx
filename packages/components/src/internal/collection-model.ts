@@ -1,18 +1,36 @@
+import type { ReactNode, Ref } from "react";
 import * as Gio from "@gtkx/gi/gio";
 import * as GObject from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
+import { createElementComponent } from "@gtkx/react";
 import { registerClass } from "@gtkx/runtime";
 import type { CollectionIndex, Level } from "./collection-index.js";
 import type { TreeExpansion } from "./tree-expansion.js";
-import { createCollectionIndex, emptyLevel } from "./collection-index.js";
+import { createCollectionIndex } from "./collection-index.js";
+import type { LevelKeys, Relocate, Splice } from "./level-splice.js";
 import { encodePart } from "./keys.js";
-import { adoptIndex, createTreeExpansion, pruneSlots } from "./tree-expansion.js";
+import {
+    findSplice,
+    hasSplice,
+    matchMoves,
+    NO_SPLICE,
+    relocateEntries,
+    relocateSlot,
+    searchableSplice,
+} from "./level-splice.js";
+import { adoptIndex, createTreeExpansion, pruneSlots, relocateSlots } from "./tree-expansion.js";
 
 type LevelStore = Gio.ListModel & LazyLevelStore;
 
 type SlotRef = {
-    store: LevelStore;
+    key: string;
+    store: LazyLevelStore;
     slot: number;
+};
+
+type SlotItem = {
+    ref: SlotRef;
+    object: Gtk.StringObject;
 };
 
 type SyncContext = {
@@ -25,35 +43,42 @@ type SlotRun = {
     length: number;
 };
 
-type LevelSync = {
-    store: LevelStore;
-    level: Level;
+type Serial = {
+    value: number;
 };
 
 type ModelState = {
-    root: Gio.ListStore;
-    rootModels: GObject.Object[];
-    model: Gtk.FlattenListModel;
-    groupStores: LevelStore[];
+    version: number;
+    listeners: Set<() => void>;
+    root: CollectionRootStore | null;
+    groupStores: Map<number, LevelStore>;
     trees: Map<LevelStore, Gtk.TreeListModel>;
-    treeModels: Gtk.TreeListModel[];
     expansion: TreeExpansion;
     index: CollectionIndex;
 };
 
 type CollectionModel = {
-    model: Gtk.FlattenListModel;
     expansion: TreeExpansion;
-    rowAt: (position: number) => Gtk.TreeListRow | null;
-    sync: (index: CollectionIndex) => void;
+    subscribe: (onChange: () => void) => () => void;
+    getVersion: () => number;
+    isPending: (index: CollectionIndex) => boolean;
+    bind: (root: CollectionRootStore) => void;
+    sync: (index: CollectionIndex, onSectionsFilled: () => void) => void;
 };
 
-const STORE_CLASS_KEY = Symbol.for("gtkx.components.lazy-level-store");
-const SLOTS_KEY = Symbol.for("gtkx.components.lazy-level-store.slots");
-const EMPTY_INDEX = createCollectionIndex(undefined, undefined, true);
-const SLOTS = sharedSlots();
+type CollectionRootProps = { ref: Ref<CollectionRootStore> };
 
-const newRootStore = (): Gio.ListStore => new Gio.ListStore({ itemType: GObject.TYPE_OBJECT });
+const STORE_CLASS_KEY = Symbol.for("gtkx.components.lazy-level-store");
+const ROOT_CLASS_KEY = Symbol.for("gtkx.components.collection-root-store");
+const SLOTS_KEY = Symbol.for("gtkx.components.lazy-level-store.slots");
+const EMPTY_INDEX = createCollectionIndex(undefined, [], true);
+const serial: Serial = { value: 0 };
+
+function nextKey(): string {
+    serial.value += 1;
+
+    return String(serial.value);
+}
 
 function sharedSlots(): WeakMap<GObject.Object, SlotRef> {
     const cached: unknown = Reflect.get(globalThis, SLOTS_KEY);
@@ -81,48 +106,106 @@ function registeredStoreClass(): typeof LazyLevelStore {
     return LazyLevelStore;
 }
 
-function slotRefFor(value: GObject.Object | null): SlotRef | null {
+function registeredRootClass(): unknown {
+    const cached: unknown = Reflect.get(globalThis, ROOT_CLASS_KEY);
+
+    if (typeof cached === "function") {
+        return cached;
+    }
+
+    registerClass(CollectionRootStore, { typeName: "GtkxCollectionRootStore", implements: [Gio.ListModel] });
+    Reflect.set(globalThis, ROOT_CLASS_KEY, CollectionRootStore);
+
+    return CollectionRootStore;
+}
+
+function anySlotRefFor(value: GObject.Object | null): SlotRef | null {
     const item = value instanceof Gtk.TreeListRow ? value.getItem() : value;
 
-    if (item === null) {
-        return null;
-    }
-
-    const ref = SLOTS.get(item);
-
-    return ref === undefined || ref.slot === -1 ? null : ref;
+    return item === null ? null : (sharedSlots().get(item) ?? null);
 }
 
-function slotPathAt(store: LevelStore, slot: number): string {
+function slotRefFor(value: GObject.Object | null): SlotRef | null {
+    const ref = anySlotRefFor(value);
+
+    return ref === null || ref.slot === -1 ? null : ref;
+}
+
+function levelStoreFor(value: GObject.Object | null): LazyLevelStore | null {
+    return anySlotRefFor(value)?.store ?? null;
+}
+
+function slotPathAt(store: LazyLevelStore, slot: number): string {
     return store.level.path + encodePart(String(slot));
-}
-
-function growStore(store: LevelStore): void {
-    for (let slot = store.refs.length; slot < store.level.items.length; slot++) {
-        store.refs.push({ store, slot });
-        store.objects.push(null);
-        store.childStores.push(null);
-    }
 }
 
 function newLevelStore(level: Level): LevelStore {
     const store = new (registeredStoreClass())() as LevelStore;
     store.level = level;
-    growStore(store);
 
     return store;
 }
 
-function collectFlips(previous: Level, next: Level, overlap: number): Set<number> {
+function itemKeys(previous: Level, next: Level): LevelKeys {
+    return {
+        previousLength: previous.items.length,
+        nextLength: next.items.length,
+        previousKey: (slot) => previous.items[slot]?.id ?? "",
+        nextKey: (slot) => next.items[slot]?.id ?? "",
+    };
+}
+
+function groupKey(index: CollectionIndex, group: number): string {
+    const level = index.groups[group];
+
+    return level?.section?.id ?? "";
+}
+
+function groupKeys(previous: CollectionIndex, next: CollectionIndex): LevelKeys {
+    return {
+        previousLength: previous.groups.length,
+        nextLength: next.groups.length,
+        previousKey: (group) => groupKey(previous, group),
+        nextKey: (group) => groupKey(next, group),
+    };
+}
+
+function isExpandableAt(level: Level, slot: number): boolean {
+    return level.expandableFlags[slot] ?? false;
+}
+
+function collectFlips(previous: Level, next: Level, splice: Splice): Set<number> {
     const flipped: Set<number> = new Set();
 
-    for (let slot = 0; slot < overlap; slot++) {
-        if ((previous.expandableFlags[slot] ?? false) !== (next.expandableFlags[slot] ?? false)) {
+    if (previous.expandableFlags.length === 0 && next.expandableFlags.length === 0) {
+        return flipped;
+    }
+
+    for (let slot = 0; slot < splice.start; slot++) {
+        if (isExpandableAt(previous, slot) !== isExpandableAt(next, slot)) {
             flipped.add(slot);
         }
     }
 
+    const shift = splice.added - splice.removed;
+
+    for (let slot = splice.start + splice.removed; slot < previous.items.length; slot++) {
+        if (isExpandableAt(previous, slot) !== isExpandableAt(next, slot + shift)) {
+            flipped.add(slot + shift);
+        }
+    }
+
     return flipped;
+}
+
+function detachStore(store: LevelStore): void {
+    for (const { ref } of store.slots.values()) {
+        ref.slot = -1;
+    }
+
+    for (const child of store.childStores.values()) {
+        detachStore(child);
+    }
 }
 
 function pruneFlips(context: SyncContext, store: LevelStore, flipped: Set<number>): void {
@@ -133,42 +216,45 @@ function pruneFlips(context: SyncContext, store: LevelStore, flipped: Set<number
     pruneSlots(context.expansion, store.level.path, (slot) => flipped.has(slot));
 
     for (const slot of flipped) {
-        store.childStores[slot] = null;
-    }
-}
+        const child = store.childStores.get(slot);
 
-function detachRefs(store: LevelStore, nextLength: number): void {
-    for (let slot = nextLength; slot < store.refs.length; slot++) {
-        const ref = store.refs[slot];
-
-        if (ref !== undefined) {
-            ref.slot = -1;
+        if (child !== undefined) {
+            detachStore(child);
+            store.childStores.delete(slot);
         }
     }
 }
 
-function shrinkStore(context: SyncContext, store: LevelStore, nextLength: number): void {
-    if (store.refs.length <= nextLength) {
+function renewKeys(store: LevelStore, previous: Level, from: number, to: number): void {
+    if (from === to) {
         return;
     }
 
-    detachRefs(store, nextLength);
-    pruneSlots(context.expansion, store.level.path, (slot) => slot >= nextLength);
-    store.refs.length = nextLength;
-    store.objects.length = nextLength;
-    store.childStores.length = nextLength;
+    for (const [slot, { ref }] of store.slots) {
+        if (slot >= from && slot < to && previous.items[slot]?.id !== store.level.items[slot]?.id) {
+            ref.key = nextKey();
+        }
+    }
 }
 
-function emitTailSplice(store: LevelStore, previousLength: number, nextLength: number): void {
-    if (nextLength < previousLength) {
-        store.itemsChanged(nextLength, previousLength - nextLength, 0);
+function relocateStore(context: SyncContext, store: LevelStore, keys: LevelKeys, splice: Splice): void {
+    const moves = matchMoves(keys, splice, store.slots.keys());
+    const shift: Relocate = (slot) => relocateSlot(splice, slot);
 
-        return;
+    store.slots = relocateEntries(
+        store.slots,
+        (slot) => relocateSlot(splice, slot, moves),
+        ({ ref }) => {
+            ref.slot = -1;
+        },
+    );
+
+    for (const [slot, { ref }] of store.slots) {
+        ref.slot = slot;
     }
 
-    if (nextLength > previousLength) {
-        store.itemsChanged(previousLength, 0, nextLength - previousLength);
-    }
+    store.childStores = relocateEntries(store.childStores, shift, detachStore);
+    relocateSlots(context.expansion, store.level.path, shift);
 }
 
 function extendRuns(runs: SlotRun[], slot: number): void {
@@ -199,74 +285,40 @@ function emitFlips(store: LevelStore, flipped: Set<number>): void {
     }
 }
 
-function childSync(
-    context: SyncContext,
-    store: LevelStore,
-    slot: number,
-    flipped: Set<number>,
-): LevelSync | undefined {
-    const child = store.childStores[slot] ?? null;
-
-    if (child === null || flipped.has(slot)) {
-        return undefined;
-    }
-
-    const level = context.index.childLevel(store.level, slot);
-
-    return level === undefined ? undefined : { store: child, level };
-}
-
-function childSyncs(context: SyncContext, store: LevelStore, overlap: number, flipped: Set<number>): LevelSync[] {
-    const syncs: LevelSync[] = [];
-
-    for (let slot = 0; slot < overlap; slot++) {
-        const sync = childSync(context, store, slot, flipped);
-
-        if (sync !== undefined) {
-            syncs.push(sync);
-        }
-    }
-
-    return syncs;
-}
-
-function syncEntry(context: SyncContext, entry: LevelSync): LevelSync[] {
-    const { store, level } = entry;
-    const previousLength = store.refs.length;
-    const overlap = Math.min(previousLength, level.items.length);
-    const flipped = collectFlips(store.level, level, overlap);
+function syncLevel(context: SyncContext, store: LevelStore, level: Level): void {
+    const previous = store.level;
+    const keys = itemKeys(previous, level);
+    const found = previous.items === level.items ? NO_SPLICE : findSplice(keys);
+    const splice = searchableSplice(found, found.added);
     store.level = level;
+    renewKeys(store, previous, found.start, splice.start);
+
+    if (hasSplice(splice)) {
+        relocateStore(context, store, keys, splice);
+    }
+
+    const flipped = collectFlips(previous, level, splice);
     pruneFlips(context, store, flipped);
-    shrinkStore(context, store, level.items.length);
-    growStore(store);
-    emitTailSplice(store, previousLength, level.items.length);
+
+    if (hasSplice(splice)) {
+        store.itemsChanged(splice.start, splice.removed, splice.added);
+    }
+
     emitFlips(store, flipped);
 
-    return childSyncs(context, store, overlap, flipped);
-}
+    for (const [slot, child] of store.childStores) {
+        const childLevel = context.index.childLevel(level, slot);
 
-function pushSyncs(pending: LevelSync[], syncs: LevelSync[]): void {
-    for (const sync of syncs) {
-        pending.push(sync);
-    }
-}
-
-function syncLevel(context: SyncContext, store: LevelStore, level: Level): void {
-    const pending: LevelSync[] = [{ store, level }];
-
-    while (pending.length > 0) {
-        const entry = pending.pop();
-
-        if (entry !== undefined) {
-            pushSyncs(pending, syncEntry(context, entry).toReversed());
+        if (childLevel !== undefined) {
+            syncLevel(context, child, childLevel);
         }
     }
 }
 
-function ensureChildStore(index: CollectionIndex, store: LevelStore, slot: number): LevelStore | null {
-    const existing = store.childStores[slot] ?? null;
+function ensureChildStore(index: CollectionIndex, store: LazyLevelStore, slot: number): LevelStore | null {
+    const existing = store.childStores.get(slot) ?? null;
 
-    if (existing !== null || !(store.level.expandableFlags[slot] ?? false)) {
+    if (existing !== null || !isExpandableAt(store.level, slot)) {
         return existing;
     }
 
@@ -277,163 +329,249 @@ function ensureChildStore(index: CollectionIndex, store: LevelStore, slot: numbe
     }
 
     const created = newLevelStore(level);
-    store.childStores[slot] = created;
+    store.childStores.set(slot, created);
 
     return created;
 }
 
-function childStoreFor(state: ModelState, object: GObject.Object): Gio.ListModel | null {
+function childStoreFor(state: ModelState | undefined, object: GObject.Object): Gio.ListModel | null {
     const ref = slotRefFor(object);
 
-    if (ref === null) {
+    if (state === undefined || ref === null) {
         return null;
     }
 
     return ensureChildStore(state.index, ref.store, ref.slot);
 }
 
+/**
+ * The tree model that expands `store`'s rows. GTK keeps the function that creates a row's children for as long as the
+ * tree model lives, and `state` keeps the tree model, so the function reaches `state` only weakly: a strong reference
+ * would keep both alive after the view unmounts.
+ */
 function treeFor(state: ModelState, store: LevelStore): Gtk.TreeListModel {
-    return (
-        state.trees.get(store) ?? Gtk.TreeListModel.new(store, false, false, (object) => childStoreFor(state, object))
-    );
-}
+    const existing = state.trees.get(store);
 
-function nextTrees(state: ModelState, index: CollectionIndex): Map<LevelStore, Gtk.TreeListModel> {
-    if (!index.isTree) {
-        return new Map();
+    if (existing !== undefined) {
+        return existing;
     }
 
-    return new Map(state.groupStores.map((store) => [store, treeFor(state, store)]));
+    const owner = new WeakRef(state);
+    const created = Gtk.TreeListModel.new(store, false, false, (object) => childStoreFor(owner.deref(), object));
+    state.trees.set(store, created);
+
+    return created;
 }
 
-function pruneRebuiltLevels(state: ModelState, next: Map<LevelStore, Gtk.TreeListModel>): void {
-    const stores: Set<LevelStore> = new Set([...state.trees.keys(), ...next.keys()]);
+function rowAt(model: Gtk.FlattenListModel | null, position: number): Gtk.TreeListRow | null {
+    const item = model?.getItem(position);
 
-    for (const store of stores) {
-        if (state.trees.get(store) !== next.get(store)) {
-            pruneSlots(state.expansion, store.level.path, () => true);
-        }
-    }
+    return item instanceof Gtk.TreeListRow ? item : null;
 }
 
-function adoptTrees(state: ModelState, index: CollectionIndex): void {
-    const next = nextTrees(state, index);
-    pruneRebuiltLevels(state, next);
-    state.trees = next;
-    state.treeModels = next.values().toArray();
+function dropGroup(state: ModelState, store: LevelStore): void {
+    detachStore(store);
+    state.trees.delete(store);
 }
 
-function desiredRootModels(state: ModelState, index: CollectionIndex): GObject.Object[] {
-    adoptTrees(state, index);
-
-    return index.isTree ? [...state.treeModels] : [...state.groupStores];
-}
-
-function rowAt(state: ModelState, position: number): Gtk.TreeListRow | null {
-    let offset = position;
-
-    for (const tree of state.treeModels) {
-        const count = tree.getNItems();
-
-        if (offset < count) {
-            return tree.getRow(offset);
-        }
-
-        offset -= count;
+function replaceGroups(state: ModelState, before: number): void {
+    for (const store of state.groupStores.values()) {
+        dropGroup(state, store);
     }
 
-    return null;
+    state.groupStores.clear();
+    state.expansion.expanded.clear();
+    state.expansion.slots.clear();
+    state.root?.itemsChanged(0, before, state.index.groups.length);
 }
 
-function hasSameModels(previous: GObject.Object[], next: GObject.Object[]): boolean {
-    return previous.length === next.length && next.every((model, index) => previous[index] === model);
+function addedRows(index: CollectionIndex, splice: Splice): number {
+    return index.groups
+        .slice(splice.start, splice.start + splice.added)
+        .reduce((rows, level) => rows + level.items.length, 0);
 }
 
-function syncRoot(state: ModelState, index: CollectionIndex): void {
-    const next = desiredRootModels(state, index);
+function syncRoot(state: ModelState, previous: CollectionIndex): void {
+    if (previous.isTree !== state.index.isTree) {
+        replaceGroups(state, previous.groups.length);
 
-    if (hasSameModels(state.rootModels, next)) {
         return;
     }
 
-    state.root.splice(0, state.rootModels.length, next);
-    state.rootModels = next;
-}
+    const keys = groupKeys(previous, state.index);
+    const found = findSplice(keys);
+    const splice = searchableSplice(found, addedRows(state.index, found));
 
-function adjustGroupStores(state: ModelState, context: SyncContext): void {
-    const { groups } = context.index;
-    state.groupStores.length = Math.min(state.groupStores.length, groups.length);
-
-    for (const level of groups.slice(state.groupStores.length)) {
-        state.groupStores.push(newLevelStore(level));
+    if (!hasSplice(splice)) {
+        return;
     }
+
+    const moves = matchMoves(keys, splice, state.groupStores.keys());
+    const relocate: Relocate = (group) => relocateSlot(splice, group, moves);
+    state.groupStores = relocateEntries(state.groupStores, relocate, (store) => {
+        dropGroup(state, store);
+    });
+    relocateSlots(state.expansion, "", relocate);
+
+    state.root?.itemsChanged(splice.start, splice.removed, splice.added);
 }
 
-function stepGroupStores(state: ModelState, context: SyncContext, surviving: number): void {
-    for (const [group, level] of context.index.groups.entries()) {
-        const store = state.groupStores[group];
+function stepGroupStores(state: ModelState, context: SyncContext): void {
+    for (const [group, store] of state.groupStores) {
+        const level = context.index.groups[group];
 
-        if (store !== undefined && group < surviving) {
+        if (level !== undefined && store.level !== level) {
             syncLevel(context, store, level);
         }
     }
 }
 
-function syncModel(state: ModelState, index: CollectionIndex): void {
+function rowCount(index: CollectionIndex): number {
+    return index.groups.reduce((rows, level) => rows + level.items.length, 0);
+}
+
+function hasFilledSections(previous: CollectionIndex, index: CollectionIndex): boolean {
+    return (
+        rowCount(previous) === 0 && index.groups.some((level) => level.section !== undefined && level.items.length > 0)
+    );
+}
+
+function syncModel(state: ModelState, index: CollectionIndex, onSectionsFilled: () => void): void {
+    if (state.root === null) {
+        return;
+    }
+
     const context: SyncContext = { index, expansion: state.expansion };
-    const surviving = Math.min(state.groupStores.length, index.groups.length);
+    const previous = state.index;
     state.index = index;
     state.expansion.isSyncing = true;
 
     try {
-        adjustGroupStores(state, context);
-        syncRoot(state, index);
-        stepGroupStores(state, context, surviving);
+        syncRoot(state, previous);
+        stepGroupStores(state, context);
+
+        if (hasFilledSections(previous, index)) {
+            onSectionsFilled();
+        }
     } finally {
         state.expansion.isSyncing = false;
     }
 
     adoptIndex(state.expansion, index);
+    state.version += 1;
+
+    for (const listener of state.listeners) {
+        listener();
+    }
+}
+
+function clearModel(state: ModelState): void {
+    const root = state.root;
+    const previousLength = state.index.groups.length;
+    state.expansion.isSyncing = true;
+
+    try {
+        if (root !== null) {
+            root.state = null;
+        }
+
+        state.root = null;
+        state.index = EMPTY_INDEX;
+        state.groupStores.clear();
+        state.trees.clear();
+        state.expansion.expanded.clear();
+        state.expansion.slots.clear();
+        adoptIndex(state.expansion, EMPTY_INDEX);
+
+        if (previousLength > 0) {
+            root?.itemsChanged(0, previousLength, 0);
+        }
+    } finally {
+        state.expansion.isSyncing = false;
+    }
 }
 
 function createCollectionModel(): CollectionModel {
-    registeredStoreClass();
-    const root = newRootStore();
-
     const state: ModelState = {
-        root,
-        rootModels: [],
-        model: Gtk.FlattenListModel.new(root),
-        groupStores: [],
+        version: 0,
+        listeners: new Set(),
+        root: null,
+        groupStores: new Map(),
         trees: new Map(),
-        treeModels: [],
         expansion: createTreeExpansion(EMPTY_INDEX),
         index: EMPTY_INDEX,
     };
 
     return {
-        model: state.model,
         expansion: state.expansion,
-        rowAt: (position) => rowAt(state, position),
-        sync: (index) => {
-            syncModel(state, index);
+        subscribe: (onChange) => {
+            state.listeners.add(onChange);
+
+            return () => {
+                state.listeners.delete(onChange);
+            };
+        },
+        getVersion: () => state.version,
+        isPending: (index) => state.root !== null && state.index !== index,
+        bind: (root) => {
+            if (root !== state.root) {
+                clearModel(state);
+            }
+
+            root.state = state;
+            state.root = root;
+        },
+        sync: (index, onSectionsFilled) => {
+            syncModel(state, index, onSectionsFilled);
         },
     };
 }
 
+class CollectionRootStore extends GObject.Object implements Gio.ListModelImpl {
+    declare itemsChanged: Gio.ListModel["itemsChanged"];
+    state: ModelState | null = null;
+
+    vfuncGetItemType(): bigint {
+        return GObject.TYPE_OBJECT;
+    }
+
+    vfuncGetNItems(): number {
+        return this.state?.index.groups.length ?? 0;
+    }
+
+    vfuncGetItem(position: number): GObject.Object | null {
+        const state = this.state;
+        const level = state?.index.groups[position];
+
+        if (state === null || level === undefined) {
+            return null;
+        }
+
+        let store = state.groupStores.get(position);
+
+        if (store === undefined) {
+            store = newLevelStore(level);
+            state.groupStores.set(position, store);
+        }
+
+        return state.index.isTree ? treeFor(state, store) : store;
+    }
+}
+
 class LazyLevelStore extends GObject.Object implements Gio.ListModelImpl {
     declare itemsChanged: Gio.ListModel["itemsChanged"];
-    level: Level = emptyLevel();
-    refs: SlotRef[] = [];
-    objects: (Gtk.StringObject | null)[] = [];
-    childStores: (LevelStore | null)[] = [];
+    key: string = nextKey();
+    level: Level = { path: "", items: [], expandableFlags: [] };
+    slots: Map<number, SlotItem> = new Map();
+    childStores: Map<number, LevelStore> = new Map();
 
-    private createItem(position: number, ref: SlotRef): Gtk.StringObject {
-        const created = Gtk.StringObject.new("");
-        this.objects[position] = created;
-        SLOTS.set(created, ref);
+    private createItem(position: number): Gtk.StringObject {
+        const ref = { key: nextKey(), store: this, slot: position };
+        const object = Gtk.StringObject.new("");
+        this.slots.set(position, { ref, object });
+        sharedSlots().set(object, ref);
 
-        return created;
+        return object;
     }
 
     vfuncGetItemType(): bigint {
@@ -441,18 +579,32 @@ class LazyLevelStore extends GObject.Object implements Gio.ListModelImpl {
     }
 
     vfuncGetNItems(): number {
-        return this.refs.length;
+        return this.level.items.length;
     }
 
     vfuncGetItem(position: number): GObject.Object | null {
-        const ref = this.refs[position];
-
-        if (ref === undefined) {
+        if (position < 0 || position >= this.level.items.length) {
             return null;
         }
 
-        return this.objects[position] ?? this.createItem(position, ref);
+        return this.slots.get(position)?.object ?? this.createItem(position);
     }
 }
 
-export { createCollectionModel, slotPathAt, slotRefFor, type CollectionModel, type SlotRef };
+const CollectionRoot: (props: CollectionRootProps) => ReactNode = createElementComponent<CollectionRootProps>(
+    "GtkxCollectionRootStore",
+    registeredRootClass(),
+);
+
+export {
+    CollectionRoot,
+    createCollectionModel,
+    levelStoreFor,
+    rowAt,
+    slotPathAt,
+    slotRefFor,
+    type CollectionModel,
+    type CollectionRootStore,
+    type LazyLevelStore,
+    type SlotRef,
+};

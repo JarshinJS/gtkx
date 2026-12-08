@@ -1,52 +1,43 @@
 import "./exit-hook.js";
 
-/** @public */
-export { type ApplicationClass, type CommandLineApplication, createApplication } from "./application-class.js";
-/** @public */
+export { CallbackMarshalError } from "./callback.js";
 export { type ClosureCallback, ClosureMarshalError, toClosure, tryToClosure } from "./closure.js";
-/** @public */
+export type { Descriptor } from "./descriptor-types.js";
 export { createErrorDomain, type ErrorDomain } from "./error.js";
-/** @public */
 export { type Field, type StridedField } from "./field.js";
-/** @public */
-export { onExit, quit, quitApplication, runApplication, type RunApplicationResult } from "./lifecycle.js";
-/** @public */
+export { read, write } from "./field.js";
+export { onExit, quit } from "./lifecycle.js";
+export { toHashTableEntries } from "./hash-table.js";
+export { keepAlive } from "./keep-alive.js";
 export { offSignal, onceSignal, onSignal } from "./listeners.js";
-/** @public */
 export { installMixins, type Mixin } from "./mixin.js";
-/** @public */
 export { fromNative, toNative } from "./native-value.js";
-/** @public */
+export type { OpaquePointer } from "./opaque-pointer.js";
 export {
     type ConstructBinding,
     type ConstructBindings,
-    getObjectProperty,
     newObjectWithProperties,
     registerConstructProperties,
-    setObjectProperty,
 } from "./object.js";
-/** @public */
-export { getParamSpecFlags, getParamSpecOwnerType, getParamSpecValueType } from "./param-spec.js";
-/** @public */
 export { promisify, trimFinish } from "./promisify.js";
-/** @public */
+export { coerceObjectProperty, getDeclaredPropertyName, isReadableProperty } from "./properties.js";
 export {
-    coerceObjectProperty,
-    getDeclaredPropertyName,
-    isReadableProperty,
-    newParamSpecOverride,
-} from "./properties.js";
-/** @public */
-export { matchAllRegex, matchRegex } from "./regex.js";
-/** @public */
-export { type Interface, registerClass, type SignalGType, type SignalSpec } from "./register-class.js";
-/** @public */
+    type Interface,
+    registerClass,
+    type RegisterClassOptions,
+    type RegisteredClass,
+    type SignalBaseClass,
+    type SignalGType,
+    type SignalSpec,
+    withSignals,
+} from "./register-class.js";
 export {
     getClassType,
     getHandle,
     getInstanceType,
     getWrapperClass,
-    peekTypeClass,
+    installInterfaces,
+    type InterfaceClass,
     registerClassStruct,
     registerInterface,
     registerWrapperClass,
@@ -54,20 +45,21 @@ export {
     type StaticBase,
     setHandle,
     wrapHandle,
+    type WrapperClass,
+    type NativeIdentity,
+    type NativeInstance,
     type WrapperClassResolver,
 } from "./registry.js";
-/** @public */
 export {
     connectSignal,
     disconnectSignal,
     emitSignal,
     getSignalBaseName,
     type SignalHandler,
+    type SignalHandlerId,
     signalForHandlerName,
 } from "./signal.js";
-/** @public */
 export { t } from "./t.js";
-/** @public */
 export {
     resolveType,
     TYPE_BOOLEAN,
@@ -95,6 +87,7 @@ export {
     TYPE_UNICHAR,
     TYPE_VARIANT,
     type TypedClass,
+    type TypedEnum,
     typeFromName,
     typeInterfaces,
     typeIsA,
@@ -102,30 +95,7 @@ export {
     typeParent,
     valueIsA,
 } from "./type.js";
-/** @public */
-export {
-    fromValue,
-    getBoxedValue,
-    type JsValue,
-    setBoxedValue,
-    toValueHandle,
-    tryToValueHandle,
-    ValueMarshalError,
-} from "./value.js";
-/** @public */
-export {
-    type ByteArray,
-    type FromVariantOptions,
-    fromVariant,
-    type RecursiveFromVariantOptions,
-    type RecursiveVariantValue,
-    toVariant,
-    type VariantInput,
-    type VariantValue,
-} from "./variant.js";
-/** @public */
+export { fromValue, type JsValue, toValueHandle, tryToValueHandle, ValueMarshalError } from "./value.js";
 export { callParent, callVfunc } from "./vfunc-call.js";
-/** @public */
-export { alloc, type ExternalObject, type Handle, read, write } from "@gtkx/native";
-/** @public */
+export { alloc, type ExternalObject, type Handle } from "./native.js";
 export { type AnyClass } from "@gtkx/utils";

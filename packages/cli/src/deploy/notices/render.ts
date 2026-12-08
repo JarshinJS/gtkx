@@ -27,8 +27,7 @@ const detailLines = (notice: Notice): string[] => [
     ...(notice.source === null ? [] : [`Source: ${notice.source}`]),
 ];
 
-const bodyLines = (notice: Notice): string[] =>
-    notice.text === null ? notice.copyright : ["", notice.text];
+const bodyLines = (notice: Notice): string[] => (notice.text === null ? notice.copyright : ["", notice.text]);
 
 const renderNotice = (notice: Notice): string[] => [
     NOTICE_RULE,
@@ -43,10 +42,12 @@ const renderSection = (section: NoticeSection): string[] => [
     ...headerFor(section),
     ...section.summary,
     "",
-    ...section.notices.flatMap((notice) => renderNotice(notice)),
+    ...section.notices.flatMap(renderNotice),
 ];
 
-const renderNotices = (settings: DeploySettings, sections: NoticeSection[]): string =>
-    [...introFor(settings), "", ...sections.flatMap((section) => renderSection(section)), ""].join("\n");
+const renderNoticeSections = (sections: NoticeSection[]): string => [...sections.flatMap(renderSection), ""].join("\n");
 
-export { renderNotices };
+const renderNotices = (settings: DeploySettings, sections: NoticeSection[]): string =>
+    [...introFor(settings), "", renderNoticeSections(sections)].join("\n");
+
+export { renderNotices, renderNoticeSections };

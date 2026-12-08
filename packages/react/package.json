@@ -1,11 +1,13 @@
 {
     "name": "@gtkx/react",
-    "version": "1.3.0",
-    "description": "React reconciler for GTK. Renders real GTK4 widget trees.",
+    "version": "2.1.0",
+    "description": "React renderer for native GTK and Adwaita apps.",
     "keywords": [
         "gtkx",
         "gtk",
         "gtk4",
+        "adwaita",
+        "gnome",
         "react",
         "typescript",
         "linux",
@@ -28,32 +30,43 @@
     "exports": {
         "./package.json": "./package.json",
         ".": {
-            "source": "./src/index.ts",
             "types": "./dist/index.d.ts",
+            "import": "./dist/index.js",
+            "require": null,
             "default": "./dist/index.js"
         },
         "./env": {
             "types": "./env.d.ts"
         },
         "./internal": {
-            "source": "./src/internal.ts",
             "types": "./dist/internal.d.ts",
+            "import": "./dist/internal.js",
+            "require": null,
             "default": "./dist/internal.js"
         },
-        "./adw": {
-            "source": "./src/adw/index.ts",
-            "types": "./dist/adw/index.d.ts",
-            "default": "./dist/adw/index.js"
-        },
-        "./adw/config": {
-            "source": "./src/adw/config.ts",
-            "types": "./dist/adw/config.d.ts",
-            "default": "./dist/adw/config.js"
-        },
         "./config": {
-            "source": "./src/config.ts",
             "types": "./dist/config.d.ts",
+            "import": "./dist/config.js",
+            "require": null,
             "default": "./dist/config.js"
+        },
+        "./program-name": {
+            "types": "./dist/program-name.d.ts",
+            "import": "./dist/program-name.js",
+            "require": null,
+            "default": "./dist/program-name.js"
+        },
+        "./register-elements": {
+            "types": "./dist/register-elements.d.ts",
+            "import": "./dist/register-elements.js",
+            "require": null,
+            "default": "./dist/register-elements.js"
+        },
+        "./register-icons": {
+            "types": "./dist/register-icons.d.ts",
+            "import": "./dist/register-icons.js",
+            "require": null,
+            "default": "./dist/register-icons.js"
         }
     },
     "sideEffects": [
@@ -63,12 +76,10 @@
         "./dist/internal.js",
         "./src/bootstrap.ts",
         "./dist/bootstrap.js",
+        "./src/program-name.ts",
+        "./dist/program-name.js",
         "./src/element-behaviors.ts",
-        "./dist/element-behaviors.js",
-        "./src/adw/index.ts",
-        "./dist/adw/index.js",
-        "./src/adw/element-behaviors.ts",
-        "./dist/adw/element-behaviors.js"
+        "./dist/element-behaviors.js"
     ],
     "files": [
         "dist",
@@ -77,34 +88,27 @@
         "env.d.ts"
     ],
     "scripts": {
-        "release": "tsx ../../scripts/release-package.ts"
-    },
-    "nx": {
-        "targets": {
-            "lint": {
-                "options": {
-                    "cwd": ".",
-                    "command": "eslint {projectRoot}"
-                }
-            }
-        }
+        "release": "node ../../scripts/release/publish-package.ts"
     },
     "engines": {
-        "node": ">=24"
+        "node": ">=26.7.0"
     },
     "dependencies": {
         "@gtkx/config": "workspace:*",
         "@gtkx/css": "workspace:*",
-        "@gtkx/runtime": "workspace:*",
         "@gtkx/utils": "workspace:*",
-        "react-reconciler": "^0.33.0"
+        "@types/react-reconciler": "^0.34.1",
+        "leven": "^4.1.0",
+        "react-merge-refs": "^3.0.2",
+        "react-reconciler": "^0.34.0"
     },
     "devDependencies": {
-        "@types/react": "catalog:",
-        "@types/react-reconciler": "^0.33.0"
+        "@gtkx/runtime": "workspace:*",
+        "@types/react": "catalog:"
     },
     "peerDependencies": {
-        "@types/react": "^19.2",
-        "react": "^19.2"
+        "@gtkx/runtime": "workspace:*",
+        "@types/react": "^19.3",
+        "react": "^19.3"
     }
 }

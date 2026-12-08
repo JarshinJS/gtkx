@@ -1,0 +1,2779 @@
+import { execFileSync } from "node:child_process";
+import {
+    closeSync,
+    constants,
+    cpSync,
+    existsSync,
+    mkdtempDisposableSync,
+    mkdirSync,
+    openSync,
+    readdirSync,
+    readFileSync,
+    realpathSync,
+    renameSync,
+    rmSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { CONTROLLED_PROPS, defaultPropName } from "@gtkx/config/elements";
+import { resolveExecutable, upperFirst } from "@gtkx/utils";
+import ts from "typescript";
+import { aroundAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+    loadApiReference,
+    readGeneratedElements,
+    readGeneratedLibraries,
+    resolveGirPath,
+    resolveStore,
+    runCodegen,
+} from "../src/index.js";
+import {
+    BASE_COMPILER_OPTIONS,
+    ensureStoreLinks,
+    generateBindings,
+    readBuiltinElementsForDocs,
+    writeDocs,
+} from "../src/internal.js";
+
+const workspace = fileURLToPath(new URL("../../..", import.meta.url));
+const installRenderer = (modules: string) => {
+    const source = join(workspace, "packages/react");
+    const sourceModules = join(source, "node_modules");
+    const siblings = join(modules, ".pnpm/@gtkx+react@0.0.0/node_modules");
+    const target = join(siblings, "@gtkx/react");
+    const { files } = JSON.parse(readFileSync(join(source, "package.json"), "utf8")) as { files: string[] };
+    mkdirSync(target, { recursive: true });
+    cpSync(join(source, "package.json"), join(target, "package.json"));
+    for (const entry of files.filter((file) => !file.startsWith("!"))) {
+        cpSync(join(source, entry), join(target, entry), { recursive: true });
+    }
+    const dependencies = readdirSync(sourceModules)
+        .filter((entry) => !entry.startsWith("."))
+        .flatMap((entry) =>
+            entry.startsWith("@") ? readdirSync(join(sourceModules, entry)).map((name) => `${entry}/${name}`) : [entry],
+        );
+    for (const name of dependencies) {
+        mkdirSync(dirname(join(siblings, name)), { recursive: true });
+        symlinkSync(realpathSync(join(sourceModules, name)), join(siblings, name), "dir");
+    }
+    symlinkSync(target, join(modules, "@gtkx/react"), "dir");
+};
+const createProject = () => {
+    const directory = mkdtempDisposableSync(join(tmpdir(), "gtkx-codegen-test-"));
+    const modules = join(directory.path, "node_modules");
+    mkdirSync(join(modules, "@gtkx"), { recursive: true });
+    for (const name of ["runtime", "cairo", "native"]) {
+        symlinkSync(join(workspace, "packages", name), join(modules, "@gtkx", name), "dir");
+    }
+    installRenderer(modules);
+    for (const name of ["@types", "react", "csstype"]) {
+        symlinkSync(join(workspace, "node_modules", name), join(modules, name), "dir");
+    }
+    writeFileSync(
+        join(directory.path, "package.json"),
+        '{"name":"codegen-consumer","version":"1.0.0","type":"module"}',
+    );
+    return directory;
+};
+
+const sourceDiagnostics = (giStoreDir: string, directory = "") => {
+    const storeDir = realpathSync(giStoreDir);
+    const sources = ts.sys.readDirectory(join(storeDir, directory), [".ts"]).filter((file) => !file.endsWith(".d.ts"));
+    const { options } = ts.convertCompilerOptionsFromJson(BASE_COMPILER_OPTIONS, storeDir);
+    const program = ts.createProgram(sources, { ...options, noEmit: true });
+    return sources
+        .flatMap((file) => ts.getPreEmitDiagnostics(program, program.getSourceFile(file)))
+        .map(
+            (diagnostic) =>
+                `${diagnostic.file?.fileName ?? ""}: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")}`,
+        );
+};
+
+const resolveFrom = (cwd: string, specifier: string) =>
+    realpathSync(
+        fileURLToPath(
+            execFileSync(
+                process.execPath,
+                ["--input-type=module", "-e", `console.log(import.meta.resolve(${JSON.stringify(specifier)}))`],
+                { cwd, encoding: "utf8", stdio: "pipe" },
+            ).trim(),
+        ),
+    );
+
+const diagnostics = (root: string, source: string, options: ts.CompilerOptions = {}) => {
+    const file = join(root, "consumer.ts");
+    writeFileSync(file, source);
+    const program = ts.createProgram([file], {
+        ...options,
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+        target: ts.ScriptTarget.ESNext,
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    });
+    return ts
+        .getPreEmitDiagnostics(program)
+        .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"));
+};
+
+const isCallbackUserData = (descriptor: ts.PropertyAccessExpression): boolean => {
+    const { parent } = descriptor;
+    const call = parent.parent;
+
+    if (!ts.isArrayLiteralExpression(parent) || !ts.isCallExpression(call) || call.arguments[0] !== parent) {
+        return false;
+    }
+
+    const options = call.arguments[2];
+    const userDataIndex =
+        options !== undefined && ts.isObjectLiteralExpression(options)
+            ? options.properties.find((property) => property.name?.getText() === "userDataIndex")
+            : undefined;
+
+    return (
+        call.expression.getText() === "t.callback" &&
+        userDataIndex !== undefined &&
+        ts.isPropertyAssignment(userDataIndex) &&
+        userDataIndex.initializer.getText() === String(parent.elements.indexOf(descriptor))
+    );
+};
+
+const addressDescriptors = (giStoreDir: string): string[] =>
+    ts.sys.readDirectory(realpathSync(giStoreDir), [".js"]).flatMap((file) => {
+        const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.ESNext, true);
+        const found: string[] = [];
+        const visit = (node: ts.Node): void => {
+            if (ts.isPropertyAccessExpression(node) && node.getText() === "t.buffer" && !isCallbackUserData(node)) {
+                const { line } = source.getLineAndCharacterOfPosition(node.getStart());
+                found.push(`${file}:${String(line + 1)}`);
+            }
+            ts.forEachChild(node, visit);
+        };
+        visit(source);
+        return found;
+    });
+
+const lengthCheckedSymbols = (giStoreDir: string): string[] =>
+    ts.sys.readDirectory(realpathSync(giStoreDir), [".js"]).flatMap((file) => {
+        const text = readFileSync(file, "utf8");
+        const source = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true);
+        const symbols = new Map(
+            text
+                .matchAll(/const (\$\w+) = \/\* @__PURE__ \*\/ t\.fn\("[^"]*", "(\w+)"/g)
+                .map(([, name, symbol]) => [name, symbol]),
+        );
+        const checked: string[] = [];
+        const visit = (node: ts.Node): void => {
+            const [guard, call] =
+                ts.isMethodDeclaration(node) || ts.isFunctionDeclaration(node) ? (node.body?.statements ?? []) : [];
+            if (
+                guard !== undefined &&
+                ts.isIfStatement(guard) &&
+                /^\{\s*throw new RangeError\(/.test(guard.thenStatement.getText())
+            ) {
+                checked.push(...(call?.getText().match(/\$\w+/g) ?? []).flatMap((name) => symbols.get(name) ?? []));
+            }
+            ts.forEachChild(node, visit);
+        };
+        visit(source);
+        return checked;
+    });
+
+const unboundGir = (attributes: string) => `<?xml version="1.0"?>
+    <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+      xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+      <include name="GObject" version="2.0"/>
+      <namespace name="Unbound" version="1.0" ${attributes} c:identifier-prefixes="G" c:symbol-prefixes="g">
+        <interface name="ListModel" c:type="GListModel" glib:type-name="GListModel" glib:get-type="g_list_model_get_type">
+          <prerequisite name="GObject.Object"/>
+          <method name="get_n_items" c:identifier="g_list_model_get_n_items">
+            <return-value transfer-ownership="none"><type name="guint" c:type="guint"/></return-value>
+            <parameters>
+              <instance-parameter name="list" transfer-ownership="none"><type name="ListModel" c:type="GListModel*"/></instance-parameter>
+            </parameters>
+          </method>
+        </interface>
+        <class name="ListStore" c:type="GListStore" parent="GObject.Object" glib:type-name="GListStore"
+          glib:get-type="g_list_store_get_type">
+          <implements name="ListModel"/>
+          <constructor name="new" c:identifier="g_list_store_new">
+            <return-value transfer-ownership="full"><type name="ListStore" c:type="GListStore*"/></return-value>
+            <parameters>
+              <parameter name="item_type" transfer-ownership="none"><type name="GType" c:type="GType"/></parameter>
+            </parameters>
+          </constructor>
+        </class>
+        <function name="dbus_is_name" c:identifier="g_dbus_is_name">
+          <return-value transfer-ownership="none"><type name="gboolean" c:type="gboolean"/></return-value>
+          <parameters>
+            <parameter name="string" transfer-ownership="none"><type name="utf8" c:type="const gchar*"/></parameter>
+          </parameters>
+        </function>
+      </namespace>
+    </repository>`;
+
+const writeUnboundGir = (directory: string, attributes = ""): string => {
+    const gir = join(directory, "share/gir-1.0/Unbound-1.0.gir");
+    mkdirSync(dirname(gir), { recursive: true });
+    writeFileSync(gir, unboundGir(attributes));
+    return gir;
+};
+
+const compileTypelib = (gir: string, directory: string, sharedLibrary?: string): string => {
+    const typelib = join(directory, basename(gir).replace(/\.gir$/, ".typelib"));
+    const library = sharedLibrary === undefined ? [] : ["--shared-library", sharedLibrary];
+    mkdirSync(directory, { recursive: true });
+    execFileSync(resolveExecutable("g-ir-compiler"), [gir, "-o", typelib, ...library], { stdio: "pipe" });
+    return typelib;
+};
+
+const runUnbound = (cwd: string): unknown =>
+    JSON.parse(
+        execFileSync(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                `import { Object as GObject } from "@gtkx/gi/gobject";
+                import { ListStore, dbusIsName } from "@gtkx/gi/unbound";
+                console.log(JSON.stringify([ListStore.new(GObject).getNItems(), dbusIsName("org.gtkx.Unbound")]));`,
+            ],
+            { cwd, encoding: "utf8", stdio: "pipe", timeout: 20_000 },
+        ),
+    );
+
+describe("generated bindings", () => {
+    it("generates MatchInfo consumers through regex methods and callbacks", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["GLib-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+
+        expect(
+            diagnostics(
+                directory.path,
+                `import { type MatchInfo, type Regex, RegexMatchFlags } from "@gtkx/gi/glib";
+                declare const regex: Regex;
+                const [matched, info]: [boolean, MatchInfo] = regex.match("hello", RegexMatchFlags.DEFAULT);
+                export const fetched: string | null = info.fetch(0);
+                export const replaced: string = regex.replaceEval(
+                    "hello", 0, RegexMatchFlags.DEFAULT,
+                    (match: MatchInfo, result) => {
+                        result.append(match.fetch(0) ?? "");
+                        return false;
+                    },
+                );
+                export { matched };`,
+            ),
+        ).toEqual([]);
+    });
+
+    it("omits closure and parameter reference sinking from generated consumers", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["GObject-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+
+        expect(
+            diagnostics(
+                directory.path,
+                `import { Closure, ParamSpec } from "@gtkx/gi/gobject";
+                declare const closure: Closure;
+                declare const spec: ParamSpec;
+                closure.sink();
+                spec.sink();`,
+            ),
+        ).toEqual([
+            expect.stringContaining("Property 'sink' does not exist on type 'Closure'"),
+            expect.stringContaining("Property 'sink' does not exist on type 'ParamSpec'"),
+        ]);
+    });
+
+    it("honors the requested store lock timeout and generates after the lock is released", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        const storeRoot = dirname(gi.storeDir);
+        mkdirSync(storeRoot, { recursive: true });
+        const lockFd = openSync(storeRoot, constants.O_RDONLY | constants.O_DIRECTORY);
+        const options = {
+            libraries: ["Gio-2.0"],
+            girPath: resolveGirPath(undefined, directory.path),
+            gi,
+            lockTimeoutMs: 25,
+        };
+
+        try {
+            execFileSync("flock", ["--exclusive", "3"], { stdio: ["ignore", "ignore", "ignore", lockFd] });
+            await expect(runCodegen(options)).rejects.toThrow("raise the 25ms limit");
+        } finally {
+            closeSync(lockFd);
+        }
+
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: true });
+        expect(readGeneratedLibraries(gi.storeDir)).toBeDefined();
+    });
+
+    it("generates upstream GIR declarations, checks consumers and reuses fresh output", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        const options = { libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi };
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: true });
+        expect(readGeneratedLibraries(gi.storeDir)).toBeDefined();
+        expect(
+            diagnostics(
+                directory.path,
+                `import {
+                Application,
+                ApplicationFlags,
+                Cancellable,
+                DBusError,
+                dbusErrorGetRemoteError,
+                File,
+                ListModel,
+                type ListModelImpl,
+                type Socket,
+                type SocketAddress,
+            } from "@gtkx/gi/gio";
+            import { Error as GLibError, Source, sourceRemove, UnicodeScript } from "@gtkx/gi/glib";
+            import { Object as GObject, TYPE_ENUM, TYPE_FLAGS, TYPE_INT, TYPE_OBJECT, typeIsA } from "@gtkx/gi/gobject";
+            import { registerClass, withSignals } from "@gtkx/runtime";
+            const file: File = File.newForPath("/tmp/example");
+            const path: string | null = file.getPath();
+            const cancellable: GObject = new Cancellable();
+            declare const someObject: GObject;
+            declare const address: SocketAddress;
+            const socket = someObject as Socket;
+            const connected: boolean = socket.connect(address, null);
+            // @ts-expect-error a socket connects to an address
+            socket.connect("localhost");
+            // @ts-expect-error a socket connects to an address
+            socket.connect();
+            class StoreBase extends GObject implements ListModelImpl {
+                vfuncGetItemType(): bigint { return TYPE_OBJECT; }
+                vfuncGetNItems(): number { return 0; }
+                vfuncGetItem(): GObject | null { return null; }
+            }
+            const Store = registerClass(StoreBase, { typeName: "ConsumerStore", implements: [ListModel] });
+            const model: ListModel = new Store();
+            model.connect("items-changed", (position: number, removed: number, added: number) => position + removed + added);
+            class ServiceBase extends Application {
+                declare count: number;
+                pulse(): boolean {
+                    this.emit("activate");
+                    this.emit("action-enabled-changed", "quit", true);
+                    this.emit("action-added::quit", "quit");
+                    const id: bigint = this.connect("shutdown", () => {});
+                    this.disconnect(id);
+                    const onStartup = (): void => {};
+                    this.on("startup", onStartup).once("activate", () => {}).off("startup", onStartup);
+                    this.connect("action-enabled-changed", (name, enabled) => name.length > 0 && enabled);
+                    this.connect("notify::application-id", (pspec) => pspec.getName());
+                    this.connect("notify::count", (pspec) => pspec.getName());
+                    // @ts-expect-error unknown signal
+                    this.emit("no-such-signal");
+                    // @ts-expect-error activate takes no arguments
+                    this.emit("activate", 1);
+                    // @ts-expect-error enabled is a boolean
+                    this.emit("action-enabled-changed", "quit", "yes");
+                    // @ts-expect-error activate has no details
+                    this.connect("activate::detail", () => {});
+                    // @ts-expect-error the action name is a string
+                    this.connect("action-added", (name: number) => name);
+                    // @ts-expect-error unknown signal
+                    this.on("no-such-signal", () => {});
+                    return this.emit("name-lost");
+                }
+            }
+            const Service = registerClass(ServiceBase, {
+                typeName: "ConsumerService",
+                signals: { bumped: { paramTypes: [TYPE_INT] } },
+            });
+            class CounterBase extends Service {
+                bump(): void {
+                    this.connect("bumped", () => {});
+                    this.emit("bumped", 1);
+                    // @ts-expect-error unknown signal
+                    this.emit("bumpd", 1);
+                }
+            }
+            export const Counter = registerClass(CounterBase, { typeName: "ConsumerCounter" });
+            new Counter().emit("bumped", 2);
+            declare const gerror: GLibError;
+            const remote: string | null = DBusError.getRemoteError(gerror);
+            const isFailed: boolean = gerror.matches(DBusError, DBusError.FAILED);
+            const created: GLibError = new GLibError(DBusError, DBusError.FAILED, "failed");
+            const flat: string | null = dbusErrorGetRemoteError(gerror);
+            const domain: number = DBusError.quark();
+            const failed: DBusError = DBusError.FAILED;
+            const script: UnicodeScript = UnicodeScript.fromIso15924(0x4c61746e);
+            const latin: UnicodeScript.LATIN = UnicodeScript.LATIN;
+            const tag: number = UnicodeScript.toIso15924(latin);
+            const latinName: string | undefined = UnicodeScript[latin];
+            const flagsType: bigint = ApplicationFlags.__type__;
+            const isFlags: boolean = typeIsA(ApplicationFlags, TYPE_FLAGS);
+            const isEnum: boolean = typeIsA(DBusError, TYPE_ENUM) && typeIsA(UnicodeScript, TYPE_ENUM);
+            // @ts-expect-error an object instance is not a GType
+            typeIsA(cancellable, TYPE_OBJECT);
+            const removed: boolean = Source.remove(1);
+            const removedFlat: boolean = sourceRemove(1);
+            class TickerBase extends withSignals(Application, { ticked: { paramTypes: [TYPE_INT] } }) {
+                tick(): void {
+                    this.emit("ticked", 1);
+                    queueMicrotask(() => this.emit("ticked", 2));
+                    this.connect("ticked", () => {});
+                    this.on("ticked", () => {});
+                    this.emit("activate");
+                    // @ts-expect-error unknown signal
+                    this.emit("tickd", 1);
+                }
+            }
+            export const Ticker = registerClass(TickerBase, {
+                typeName: "ConsumerTicker",
+                signals: { reset: { paramTypes: [ApplicationFlags] } },
+            });
+            const ticker = new Ticker();
+            ticker.on("ticked", () => {});
+            ticker.emit("reset", ApplicationFlags.DEFAULT_FLAGS);
+            declare const either: Application | ServiceBase;
+            either.emit("activate");
+            either.on("startup", () => {}).disconnect(either.connect("shutdown", () => {}));
+            export { cancellable, connected, created, domain, failed, flagsType, flat, isEnum, isFailed, isFlags, latinName, path, remote, removed, removedFlat, script, tag };`,
+            ),
+        ).toEqual([]);
+        expect(
+            diagnostics(
+                directory.path,
+                `import { File } from "@gtkx/gi/gio";
+            const file: number = File.newForPath("/tmp/example"); export { file };`,
+            ),
+        ).not.toEqual([]);
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: false });
+        writeFileSync(join(gi.storeDir, ".codegen-fingerprint.json"), "null");
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: true });
+        const legacyStore = join(directory.path, "legacy-gi");
+        cpSync(realpathSync(gi.storeDir), legacyStore, { recursive: true });
+        rmSync(gi.storeDir);
+        renameSync(legacyStore, gi.storeDir);
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: true });
+        expect(await runCodegen({ ...options, isForced: true })).toMatchObject({ isRegenerated: true });
+        expect(readFileSync(join(gi.linkDir, "package.json"), "utf8")).toContain("@gtkx/gi");
+    });
+
+    it("publishes unchanged bindings at the path they had and changed or damaged bindings afresh", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        const options = { libraries: ["GLib-2.0"], girPath: resolveGirPath(undefined, directory.path), gi };
+        await runCodegen(options);
+        const published = realpathSync(gi.linkDir);
+
+        expect(await runCodegen({ ...options, isForced: true })).toMatchObject({ isRegenerated: true });
+        expect(realpathSync(gi.linkDir)).toBe(published);
+
+        writeFileSync(join(gi.storeDir, ".codegen-fingerprint.json"), "{}");
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: true });
+        expect(realpathSync(gi.linkDir)).toBe(published);
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: false });
+
+        await runCodegen({ ...options, libraries: ["Gio-2.0"] });
+        expect(realpathSync(gi.linkDir)).not.toBe(published);
+    });
+
+    it("adds and removes JSX while preserving published bindings through failed generation", async () => {
+        using directory = createProject();
+        const { gi, jsx } = resolveStore(directory.path);
+        if (jsx === null) throw new Error("JSX store was not resolved");
+        const options = { libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi };
+        await runCodegen(options);
+        expect(existsSync(jsx.linkDir)).toBe(false);
+        await runCodegen({ ...options, jsx });
+        const previousJsx = realpathSync(join(jsx.linkDir, "gio", "index.d.ts"));
+        expect(readGeneratedElements(jsx.linkDir).length).toBeGreaterThan(0);
+
+        await expect(runCodegen({ ...options, libraries: ["Missing-1.0"], jsx })).rejects.toThrow();
+        expect(realpathSync(join(jsx.linkDir, "gio", "index.d.ts"))).toBe(previousJsx);
+        writeFileSync(join(jsx.storeDir, ".codegen-fingerprint.json"), "{}");
+        expect(await runCodegen({ ...options, jsx })).toMatchObject({ isRegenerated: true });
+
+        await runCodegen({ ...options, libraries: ["GLib-2.0"] });
+        expect(existsSync(jsx.linkDir)).toBe(false);
+        expect(readGeneratedLibraries(gi.linkDir)?.libraries).toEqual(["GLib-2.0"]);
+        const previousGi = dirname(createRequire(previousJsx).resolve("@gtkx/gi/package.json"));
+        expect(readGeneratedLibraries(previousGi)?.libraries).toContain("Gio-2.0");
+
+        await runCodegen({ ...options, jsx });
+        expect(readGeneratedElements(jsx.linkDir).length).toBeGreaterThan(0);
+        expect(await runCodegen({ ...options, jsx })).toMatchObject({ isRegenerated: false });
+    });
+
+    it("shares bindings for the union of projects' libraries and rejects incompatible projects", async () => {
+        using directory = createProject();
+        const { gi, jsx } = resolveStore(directory.path);
+        if (jsx === null) throw new Error("JSX store was not resolved");
+        const girPath = resolveGirPath(undefined, directory.path);
+        const options = { libraries: ["Gio-2.0"], girPath, gi, jsx };
+        await runCodegen(options);
+        const consumer = join(directory.path, "consumer");
+        mkdirSync(consumer);
+        const shared = resolveStore(consumer);
+        if (shared.jsx === null) throw new Error("Shared JSX store was not resolved");
+        const sharedOptions = { ...options, gi: shared.gi, jsx: shared.jsx };
+        await runCodegen({ ...sharedOptions, libraries: ["GLib-2.0"] });
+        expect(readGeneratedLibraries(gi.linkDir)?.libraries).toEqual(["Gio-2.0", "GLib-2.0"]);
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: false });
+        await expect(runCodegen({ ...sharedOptions, jsx: undefined })).rejects.toThrow();
+        await expect(runCodegen({ ...sharedOptions, userLazyElements: ["GtkLabel"] })).rejects.toThrow();
+        await expect(runCodegen({ ...sharedOptions, girPath: [consumer, ...girPath] })).rejects.toThrow();
+        await expect(runCodegen({ ...sharedOptions, future: { v3SignalHandlerArguments: true } })).rejects.toThrow();
+        await expect(runCodegen({ ...sharedOptions, future: { v3InterfaceMethodPrecedence: true } })).rejects.toThrow();
+        await expect(runCodegen({ ...sharedOptions, future: { v3NullArrayReturns: true } })).rejects.toThrow();
+        await expect(runCodegen({ ...sharedOptions, libraries: ["Gio-3.0"] })).rejects.toThrow();
+        expect(readGeneratedElements(jsx.linkDir).length).toBeGreaterThan(0);
+        await runCodegen({ ...sharedOptions, jsx: { ...shared.jsx, version: "0.0.0" } });
+        await runCodegen(options);
+        await runCodegen({ ...sharedOptions, userLazyElements: ["GtkLabel"], isSharingForced: true });
+        await expect(runCodegen(options)).rejects.toThrow();
+        await runCodegen({ ...options, isSharingForced: true });
+        expect(readGeneratedLibraries(gi.linkDir)?.libraries).toEqual(["Gio-2.0"]);
+        await runCodegen({ ...sharedOptions, libraries: ["GLib-2.0"] });
+
+        const ownPackages = join(consumer, "node_modules", "@gtkx");
+        mkdirSync(ownPackages, { recursive: true });
+        for (const name of ["runtime", "react"]) {
+            symlinkSync(join(workspace, "packages", name), join(ownPackages, name), "dir");
+        }
+        await runCodegen(options);
+        expect(readGeneratedLibraries(gi.linkDir)?.libraries).toEqual(["Gio-2.0"]);
+        rmSync(ownPackages, { recursive: true });
+
+        const otherReact = join(consumer, "node_modules", "react");
+        mkdirSync(otherReact, { recursive: true });
+        writeFileSync(join(otherReact, "package.json"), '{"name":"react","version":"19.0.0"}');
+        expect(() => resolveStore(consumer)).toThrow();
+        rmSync(consumer, { recursive: true });
+        await runCodegen(options);
+        expect(readGeneratedLibraries(gi.linkDir)?.libraries).toEqual(["Gio-2.0"]);
+
+        const customStore = (name: string) => ({
+            ...gi,
+            storeDir: join(dirname(gi.storeDir), name),
+            linkDir: join(directory.path, name, "node_modules", "@gtkx", "gi"),
+        });
+        const first = customStore("first");
+        const second = customStore("second");
+        const unrelated = join(dirname(first.linkDir), "jsx", "sentinel.txt");
+        mkdirSync(dirname(unrelated), { recursive: true });
+        writeFileSync(unrelated, "preserve");
+        await runCodegen({ ...options, gi: first, jsx: undefined, libraries: ["GLib-2.0"] });
+        await runCodegen({ ...options, gi: second, jsx: undefined, libraries: ["GObject-2.0"] });
+        expect(readGeneratedLibraries(first.linkDir)?.libraries).toEqual(["GLib-2.0"]);
+        expect(readGeneratedLibraries(second.linkDir)?.libraries).toContain("GObject-2.0");
+        expect(readGeneratedLibraries(gi.linkDir)?.libraries).toContain("Gio-2.0");
+        expect(readGeneratedElements(jsx.linkDir).length).toBeGreaterThan(0);
+        expect(readFileSync(unrelated, "utf8")).toBe("preserve");
+
+        const nestedCairo = join(directory.path, "nested-cairo");
+        mkdirSync(join(nestedCairo, "node_modules", "@gtkx"), { recursive: true });
+        rmSync(join(directory.path, "node_modules", "@gtkx", "cairo"));
+        symlinkSync(join(workspace, "packages", "cairo"), join(nestedCairo, "node_modules", "@gtkx", "cairo"), "dir");
+        const nested = resolveStore(nestedCairo);
+        await runCodegen({ ...options, gi: nested.gi, jsx: nested.jsx ?? undefined });
+        expect(createRequire(realpathSync(join(gi.linkDir, "package.json"))).resolve("@gtkx/cairo/package.json")).toBe(
+            realpathSync(join(workspace, "packages", "cairo", "package.json")),
+        );
+    });
+
+    it("limits each project sharing a store to the namespaces of its own libraries", async () => {
+        using directory = createProject();
+        const girPath = resolveGirPath(undefined, directory.path);
+        const root = resolveStore(directory.path);
+        if (root.jsx === null) throw new Error("JSX store was not resolved");
+        await runCodegen({ libraries: ["Gio-2.0"], girPath, gi: root.gi, jsx: root.jsx });
+        const app = join(directory.path, "apps", "app");
+        mkdirSync(app, { recursive: true });
+        const shared = resolveStore(app);
+        if (shared.jsx === null) throw new Error("Shared JSX store was not resolved");
+        await runCodegen({ libraries: ["GObject-2.0"], girPath, gi: shared.gi, jsx: shared.jsx });
+
+        expect(resolveFrom(app, "@gtkx/gi/gobject")).toBe(resolveFrom(directory.path, "@gtkx/gi/gobject"));
+        expect(resolveFrom(app, "@gtkx/gi/glib")).toBe(resolveFrom(directory.path, "@gtkx/gi/glib"));
+        expect(resolveFrom(app, "@gtkx/jsx/gobject")).toBe(resolveFrom(directory.path, "@gtkx/jsx/gobject"));
+        expect(() => resolveFrom(app, "@gtkx/gi/gio")).toThrow();
+        expect(() => resolveFrom(app, "@gtkx/jsx/gio")).toThrow();
+        expect(resolveFrom(directory.path, "@gtkx/gi/gio")).toBe(
+            realpathSync(join(root.gi.linkDir, "gio", "index.js")),
+        );
+        expect(
+            diagnostics(
+                app,
+                `import { typeFromName } from "@gtkx/gi/gobject";
+                export const type: bigint = typeFromName("GObject");`,
+            ),
+        ).toEqual([]);
+        expect(
+            diagnostics(app, `import { File } from "@gtkx/gi/gio"; export const file = File.newForPath("/tmp");`),
+        ).not.toEqual([]);
+        expect(
+            diagnostics(
+                directory.path,
+                `import { File } from "@gtkx/gi/gio"; export const file: File = File.newForPath("/tmp");`,
+            ),
+        ).toEqual([]);
+
+        for (const prunedRoot of [app, directory.path]) {
+            for (const kind of ["gi", "jsx"]) {
+                rmSync(join(prunedRoot, "node_modules", "@gtkx", kind), { recursive: true });
+            }
+        }
+        const viewPaths = (kind: string) => [
+            join(app, "node_modules", ".gtkx", kind, "*", "index.d.ts"),
+            join(app, "node_modules", ".gtkx", kind, "*.d.ts"),
+        ];
+        const scaffoldPaths = { paths: { "@gtkx/gi/*": viewPaths("gi"), "@gtkx/jsx/*": viewPaths("jsx") } };
+        expect(
+            diagnostics(
+                app,
+                `import { typeFromName } from "@gtkx/gi/gobject";
+                export const type: bigint = typeFromName("GObject");`,
+                scaffoldPaths,
+            ),
+        ).toEqual([]);
+        expect(
+            diagnostics(
+                app,
+                `import { File } from "@gtkx/gi/gio"; export const file = File.newForPath("/tmp");`,
+                scaffoldPaths,
+            ),
+        ).not.toEqual([]);
+        ensureStoreLinks(app);
+        expect(resolveFrom(app, "@gtkx/gi/gobject")).toBe(resolveFrom(directory.path, "@gtkx/gi/gobject"));
+        expect(resolveFrom(app, "@gtkx/jsx/gobject")).toBe(resolveFrom(directory.path, "@gtkx/jsx/gobject"));
+
+        await runCodegen({ libraries: ["Gio-2.0", "GdkPixbuf-2.0"], girPath, gi: root.gi, jsx: root.jsx });
+        expect(
+            diagnostics(
+                app,
+                `import { PixbufLoader } from "@gtkx/gi/gdkpixbuf"; export const loader: PixbufLoader = new PixbufLoader();`,
+            ),
+        ).not.toEqual([]);
+        expect(
+            diagnostics(
+                app,
+                `import { PixbufLoader } from "@gtkx/gi/gdkpixbuf"; export const loader: PixbufLoader = new PixbufLoader();`,
+                scaffoldPaths,
+            ),
+        ).not.toEqual([]);
+        expect(
+            diagnostics(
+                directory.path,
+                `import { PixbufLoader } from "@gtkx/gi/gdkpixbuf"; export const loader: PixbufLoader = new PixbufLoader();`,
+            ),
+        ).toEqual([]);
+    });
+
+    it("refuses to generate a store that an installed binding consumer cannot import from its real path", async () => {
+        using directory = createProject();
+        const girPath = resolveGirPath(undefined, directory.path);
+        const generate = (root: string) => {
+            const { gi, jsx } = resolveStore(root);
+            return runCodegen({ libraries: ["GLib-2.0"], girPath, gi, jsx: jsx ?? undefined });
+        };
+        await generate(directory.path);
+        const renderer = realpathSync(join(directory.path, "node_modules/@gtkx/react"));
+        expect(resolveFrom(renderer, "@gtkx/gi/glib")).toBe(resolveFrom(directory.path, "@gtkx/gi/glib"));
+
+        const linked = join(directory.path, "node_modules/@gtkx/testing");
+        symlinkSync(join(workspace, "packages/testing"), linked, "dir");
+        await expect(generate(directory.path)).rejects.toThrow();
+        rmSync(linked);
+        expect(await generate(directory.path)).toMatchObject({ isRegenerated: false });
+
+        const nested = join(directory.path, "nested");
+        mkdirSync(join(nested, "node_modules/@gtkx"), { recursive: true });
+        symlinkSync(join(workspace, "packages/runtime"), join(nested, "node_modules/@gtkx/runtime"), "dir");
+        await expect(generate(nested)).rejects.toThrow();
+    });
+
+    it("refreshes reference pages when their props dependencies or cached metadata change", () => {
+        using directory = createProject();
+        const props = join(directory.path, "props.ts");
+        const base = join(directory.path, "base.ts");
+        writeFileSync(props, 'export type { CustomProps } from "./base.js";');
+        writeFileSync(base, "export interface CustomProps { caption: string }");
+        const options = {
+            libraries: ["Gtk-4.0"],
+            girPath: resolveGirPath(undefined, directory.path),
+            resolveFrom: directory.path,
+            outDir: join(directory.path, "reference"),
+            props: { GtkButton: { module: "./props.js", export: "CustomProps" } },
+        };
+        expect(writeDocs(options).isRegenerated).toBe(true);
+        expect(writeDocs(options).isRegenerated).toBe(false);
+        writeFileSync(base, "export interface CustomProps { replacement: string }");
+        expect(writeDocs(options).isRegenerated).toBe(true);
+        expect(readFileSync(join(options.outDir, "gtk", "button.md"), "utf8")).toContain("### `replacement`");
+        writeFileSync(join(options.outDir, ".codegen-fingerprint.json"), "{}");
+        expect(writeDocs(options).isRegenerated).toBe(true);
+        expect(writeDocs(options).isRegenerated).toBe(false);
+    });
+
+    it("documents configured accepted child types on elements that inherit their children slot", async () => {
+        using directory = createProject();
+        const outDir = join(directory.path, "reference");
+        const builtin = await readBuiltinElementsForDocs();
+        writeDocs({
+            ...builtin,
+            acceptedChildTypes: { ...builtin.acceptedChildTypes, GtkPaned: ["GtkLabel"] },
+            libraries: ["Adw-1"],
+            girPath: resolveGirPath(undefined, directory.path),
+            resolveFrom: directory.path,
+            outDir,
+        });
+        const block = readFileSync(join(outDir, "gtk", "paned.md"), "utf8")
+            .split("### `children`")[1]
+            ?.split("### ")[0];
+        expect(block).toContain("[GtkLabel](");
+    });
+
+    it("constructs records with new through their new constructor like GJS", async () => {
+        using directory = createProject();
+        writeFileSync(
+            join(directory.path, "Digest-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.0" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GLib" version="2.0"/>
+               <namespace name="Digest" version="1.0" shared-library="libglib-2.0.so.0" c:prefix="G">
+                 <record name="Checksum" c:type="GChecksum" copy-function="g_checksum_copy"
+                   free-function="g_checksum_free">
+                   <constructor name="new" c:identifier="g_checksum_new">
+                     <return-value transfer-ownership="full" nullable="1"><type name="Checksum"/></return-value>
+                     <parameters>
+                       <parameter name="checksum_type" transfer-ownership="none"><type name="gint"/></parameter>
+                     </parameters>
+                   </constructor>
+                   <method name="get_string" c:identifier="g_checksum_get_string">
+                     <return-value transfer-ownership="none"><type name="utf8"/></return-value>
+                     <parameters>
+                       <instance-parameter name="checksum" transfer-ownership="none"><type name="Checksum"/></instance-parameter>
+                     </parameters>
+                   </method>
+                 </record>
+               </namespace>
+             </repository>`,
+        );
+        const girPath = resolveGirPath([directory.path], directory.path);
+        const libraries = ["GLib-2.0", "Digest-1.0"];
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries, girPath, gi });
+        const consumer = `import { Checksum } from "@gtkx/gi/digest";
+            import { ChecksumType, KeyFile, TimeZone, VariantType } from "@gtkx/gi/glib";
+            const type: VariantType = new VariantType("s");
+            const file: KeyFile = new KeyFile();
+            const checksum: Checksum = new Checksum(ChecksumType.SHA256);
+            const failures: string[] = [];
+            for (const construct of [
+                // @ts-expect-error the new constructor takes a type string
+                () => new VariantType(),
+                () => new Checksum(-1),
+                // @ts-expect-error a zero-argument constructor other than new keeps the record abstract
+                () => new TimeZone("UTC"),
+            ]) {
+                try {
+                    construct();
+                } catch (error) {
+                    failures.push(String(error));
+                }
+            }
+            console.log(JSON.stringify({
+                type: type instanceof VariantType && type.dupString(),
+                file: file instanceof KeyFile,
+                checksum: checksum instanceof Checksum && checksum.getString().length,
+                failures,
+            }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({
+            type: "s",
+            file: true,
+            checksum: 64,
+            failures: [
+                expect.stringContaining("Missing required argument"),
+                expect.stringContaining("Cannot construct Digest.Checksum: Digest.Checksum.new returned null."),
+                expect.stringContaining("Cannot construct GLib.TimeZone with new"),
+            ],
+        });
+        const reference = loadApiReference({ libraries, girPath, resolveFrom: directory.path });
+        const page = (name: string) => {
+            const result = reference.lookup(name);
+            return result.outcome === "page" ? result.markdown : "";
+        };
+        expect(page("GLib.VariantType")).toContain("`new GLib.VariantType(...)` calls `GLib.VariantType.new(...)`.");
+        expect(page("GLib.TimeZone")).toContain("## Constructors");
+        expect(page("GLib.TimeZone")).not.toContain("`new GLib.TimeZone(...)`");
+    });
+
+    it("returns null from nullable zero-terminated arrays like GJS", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { DataInputStream, MemoryInputStream } from "@gtkx/gi/gio";
+            import { Bytes } from "@gtkx/gi/glib";
+            const reader = DataInputStream.new(MemoryInputStream.newFromBytes(Bytes.new(new TextEncoder().encode("a\\n\\nb"))));
+            const lines: (string | null)[] = [];
+            for (let index = 0; index < 4; index += 1) {
+                const [line]: [Uint8Array | null, number] = reader.readLine(null);
+                lines.push(line === null ? null : new TextDecoder().decode(line));
+            }
+            console.log(JSON.stringify({ lines, empty: Bytes.new(new Uint8Array()).getData() }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({ lines: ["a", "", "b", null], empty: {} });
+    });
+
+    it("returns byte arrays web APIs accept and takes a Uint8Array for a GLib.Bytes argument", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { File, MemoryInputStream } from "@gtkx/gi/gio";
+            const written = new TextEncoder().encode("hello");
+            const stream = MemoryInputStream.newFromBytes(written);
+            written.fill(0);
+            const read = stream.readBytes(5, null).getData() ?? new Uint8Array();
+            const [, contents] = File.newForPath("package.json").loadContents(null);
+            const digest = await crypto.subtle.digest("SHA-256", contents);
+            console.log(JSON.stringify({ text: await new Blob([read]).text(), digest: digest.byteLength }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({ text: "hello", digest: 32 });
+    });
+
+    it("omits asynchronous reads into caller-allocated buffers like GJS", async () => {
+        using directory = createProject();
+        const libraries = ["Gio-2.0"];
+        const girPath = resolveGirPath(undefined, directory.path);
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries, girPath, gi });
+        const consumer = `import { type InputStream, MemoryInputStream } from "@gtkx/gi/gio";
+            import { Bytes } from "@gtkx/gi/glib";
+            const stream: InputStream = MemoryInputStream.newFromBytes(Bytes.new(new TextEncoder().encode("GTKX")));
+            // @ts-expect-error the buffer is filled after the call returns
+            void stream.readAsync;
+            // @ts-expect-error the buffer is filled after the call returns
+            void stream.readAllAsync;
+            const [count, buffer] = stream.read(4, null);
+            console.log(JSON.stringify({
+                readAsync: "readAsync" in stream,
+                readAllAsync: "readAllAsync" in stream,
+                readBytesAsync: typeof stream.readBytesAsync,
+                read: new TextDecoder().decode(buffer.subarray(0, count)),
+            }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({
+            readAsync: false,
+            readAllAsync: false,
+            readBytesAsync: "function",
+            read: "GTKX",
+        });
+        const reference = loadApiReference({ libraries, girPath, resolveFrom: directory.path });
+        const result = reference.lookup("Gio.InputStream");
+        const page = result.outcome === "page" ? result.markdown : "";
+        expect(page).toContain("### `readBytesAsync`");
+        expect(page).not.toContain("### `readAsync`");
+        expect(page).not.toContain("### `readAllAsync`");
+    });
+
+    it("omits the D-Bus interface skeleton vtable slot that JavaScript cannot fill", async () => {
+        using directory = createProject();
+        const libraries = ["Gio-2.0"];
+        const girPath = resolveGirPath(undefined, directory.path);
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries, girPath, gi });
+        const consumer = `import { DBusInterfaceSkeleton } from "@gtkx/gi/gio";
+            export class Skeleton extends DBusInterfaceSkeleton {
+                // @ts-expect-error GDBusInterfaceVTable cannot be constructed or filled
+                protected override vfuncGetVtable(): never {
+                    throw new Error("unreachable");
+                }
+            }
+            console.log(JSON.stringify({
+                getInfo: "vfuncGetInfo" in DBusInterfaceSkeleton.prototype,
+                getVtable: "vfuncGetVtable" in DBusInterfaceSkeleton.prototype,
+            }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({ getInfo: true, getVtable: false });
+        const reference = loadApiReference({ libraries, girPath, resolveFrom: directory.path });
+        const result = reference.lookup("Gio.DBusInterfaceSkeleton");
+        const page = result.outcome === "page" ? result.markdown : "";
+        expect(page).toContain("vfuncGetInfo");
+        expect(page).not.toContain("vfuncGetVtable");
+    });
+
+    it("omits members that take, return or hand a callback a native address", async () => {
+        using directory = createProject();
+        const libraries = ["Adw-1", "JavaScriptCore-6.0", "OSTree-1.0"];
+        const girPath = resolveGirPath(undefined, directory.path);
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries, girPath, gi });
+        expect(addressDescriptors(gi.storeDir)).toEqual([]);
+        const consumer = `import { GLTextureBuilder } from "@gtkx/gi/gdk";
+            import { Task } from "@gtkx/gi/gio";
+            import * as GLib from "@gtkx/gi/glib";
+            import * as GObject from "@gtkx/gi/gobject";
+            // @ts-expect-error allocation hands out an address
+            void GLib.malloc0;
+            // @ts-expect-error an atomic operation writes through an address
+            void GLib.atomicIntSet;
+            // @ts-expect-error signal matching compares function and data addresses
+            void GObject.signalHandlerFind;
+            // @ts-expect-error the fence is an address
+            void GLTextureBuilder.prototype.setSync;
+            // @ts-expect-error the task data is an address
+            void Task.prototype.getTaskData;
+            // @ts-expect-error the comparator receives the addresses it compares
+            void GLib.Queue.prototype.sort;
+            console.log(JSON.stringify({
+                malloc0: "malloc0" in GLib,
+                atomicIntSet: "atomicIntSet" in GLib,
+                signalHandlerFind: "signalHandlerFind" in GObject,
+                setSync: "setSync" in GLTextureBuilder.prototype,
+                getTaskData: "getTaskData" in Task.prototype,
+                sort: "sort" in GLib.Queue.prototype,
+            }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({
+            malloc0: false,
+            atomicIntSet: false,
+            signalHandlerFind: false,
+            setSync: false,
+            getTaskData: false,
+            sort: false,
+        });
+        const reference = loadApiReference({ libraries, girPath, resolveFrom: directory.path });
+        const result = reference.lookup("Gdk.GLTextureBuilder");
+        const page = result.outcome === "page" ? result.markdown : "";
+        expect(page).toContain("### `setContext`");
+        expect(page).not.toContain("### `setSync`");
+    });
+
+    it("fills the user data GIR leaves unannotated beside a callback with the binding's closure data", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { Task } from "@gtkx/gi/gio";
+            import { OptionGroup } from "@gtkx/gi/glib";
+            const group = OptionGroup.new("probe", "Probe options", "Show probe options", null);
+            // @ts-expect-error the option callbacks receive the binding's own user data
+            const stale = () => OptionGroup.new("probe", "Probe options", "Show probe options", 0x1234n, null);
+            const task = Task.new(null, null, null);
+            let destroyed = 0;
+            task.setTaskData(() => {
+                destroyed += 1;
+            });
+            task.setTaskData(null);
+            console.log(JSON.stringify({ group: group instanceof OptionGroup, stale: typeof stale, destroyed }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({ group: true, stale: "function", destroyed: 1 });
+    });
+
+    it("passes a pointer type a library names back to it as an opaque handle", async () => {
+        using directory = createProject();
+        const returns = (type: string, cType: string) =>
+            `<return-value transfer-ownership="none"><type name="${type}" c:type="${cType}"/></return-value>`;
+        const takes = (...types: [string, string][]) =>
+            `<parameters>${types
+                .map(
+                    ([type, cType], index) =>
+                        `<parameter name="arg${String(index)}" transfer-ownership="none"><type name="${type}" c:type="${cType}"/></parameter>`,
+                )
+                .join("")}</parameters>`;
+        writeFileSync(
+            join(directory.path, "Opaque-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GLib" version="2.0"/>
+               <namespace name="Opaque" version="1.0" shared-library="libglib-2.0.so.0"
+                 c:identifier-prefixes="Opaque" c:symbol-prefixes="opaque">
+                 <alias name="Name" c:type="OpaqueName"><type name="gconstpointer" c:type="gconstpointer"/></alias>
+                 <function name="intern" c:identifier="g_quark_from_string">
+                   ${returns("guint32", "GQuark")}${takes(["utf8", "const gchar*"])}
+                 </function>
+                 <function name="name" c:identifier="g_quark_to_string">
+                   ${returns("Name", "OpaqueName")}${takes(["guint32", "GQuark"])}
+                 </function>
+                 <function name="same" c:identifier="g_str_equal">
+                   ${returns("gboolean", "gboolean")}${takes(["Name", "OpaqueName"], ["Name", "OpaqueName"])}
+                 </function>
+                 <function name="address" c:identifier="g_quark_to_string">
+                   ${returns("gconstpointer", "gconstpointer")}${takes(["guint32", "GQuark"])}
+                 </function>
+                 <function name="hash" c:identifier="g_str_hash">
+                   ${returns("guint", "guint")}${takes(["gconstpointer", "gconstpointer"])}
+                 </function>
+                 <function name="word_hash" c:identifier="g_str_hash">
+                   ${returns("guint", "guint")}${takes(["guintptr", "guintptr"])}
+                 </function>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({
+            libraries: ["Opaque-1.0"],
+            girPath: resolveGirPath([directory.path], directory.path),
+            gi: { ...gi, shouldKeepSources: true },
+        });
+        expect(sourceDiagnostics(gi.storeDir, "opaque")).toEqual([]);
+        const consumer = `import * as Opaque from "@gtkx/gi/opaque";
+            import { intern, type Name, name, same } from "@gtkx/gi/opaque";
+            const probe: Name = name(intern("probe"));
+            // @ts-expect-error an address is not a name
+            const forged: Name = 0x1234n;
+            console.log(JSON.stringify({
+                same: same(probe, name(intern("probe"))),
+                other: same(probe, name(intern("other"))),
+                name: typeof probe,
+                forged: typeof forged,
+                address: "address" in Opaque,
+                hash: "hash" in Opaque,
+                wordHash: "wordHash" in Opaque,
+            }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({
+            same: true,
+            other: false,
+            name: "object",
+            forged: "bigint",
+            address: false,
+            hash: false,
+            wordHash: false,
+        });
+    });
+
+    it("binds polkit agent registration through a named handle and the default object path", async () => {
+        using directory = createProject();
+        const register = (name: string, identifier: string) => `
+            <method name="${name}" c:identifier="${identifier}" throws="1">
+              <return-value transfer-ownership="full" nullable="1"><type name="gpointer" c:type="gpointer"/></return-value>
+              <parameters>
+                <instance-parameter name="listener" transfer-ownership="none">
+                  <type name="Listener" c:type="PolkitAgentListener*"/>
+                </instance-parameter>
+                <parameter name="object_path" transfer-ownership="none"><type name="utf8" c:type="const gchar*"/></parameter>
+              </parameters>
+            </method>`;
+        writeFileSync(
+            join(directory.path, "PolkitAgent-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <namespace name="PolkitAgent" version="1.0" shared-library="libpolkit-agent-1.so.0"
+                 c:identifier-prefixes="PolkitAgent" c:symbol-prefixes="polkit_agent">
+                 <class name="Listener" c:symbol-prefix="listener" c:type="PolkitAgentListener" parent="GObject.Object"
+                   abstract="1" glib:type-name="PolkitAgentListener" glib:get-type="polkit_agent_listener_get_type">
+                   <function name="unregister" c:identifier="polkit_agent_listener_unregister">
+                     <return-value transfer-ownership="none"><type name="none" c:type="void"/></return-value>
+                     <parameters>
+                       <parameter name="registration_handle" transfer-ownership="none" nullable="1" allow-none="1">
+                         <type name="gpointer" c:type="gpointer"/>
+                       </parameter>
+                     </parameters>
+                   </function>
+                   ${register("register", "polkit_agent_listener_register")}
+                   ${register("register_with_options", "polkit_agent_listener_register_with_options")}
+                 </class>
+               </namespace>
+             </repository>`,
+        );
+        const libraries = ["PolkitAgent-1.0"];
+        const girPath = resolveGirPath([directory.path], directory.path);
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries, girPath, gi });
+        const consumer = `import * as PolkitAgent from "@gtkx/gi/polkitagent";
+            import type { OpaquePointer } from "@gtkx/runtime";
+            declare const listener: PolkitAgent.Listener;
+            declare const clock: OpaquePointer<"Gst.ClockID">;
+            const handles: (PolkitAgent.RegistrationHandle | null)[] = [
+                listener.register("/org/gtkx/Agent"),
+                listener.registerWithOptions("/org/gtkx/Agent"),
+                listener.register(null),
+                listener.registerWithOptions(null),
+            ];
+            for (const handle of handles) {
+                if (handle !== null) PolkitAgent.Listener.unregister(handle);
+            }
+            // @ts-expect-error a registration handle is not an address
+            PolkitAgent.Listener.unregister(0x1234n);
+            // @ts-expect-error unregistering reads through the handle
+            PolkitAgent.Listener.unregister(null);
+            // @ts-expect-error a handle another library names is not a registration handle
+            PolkitAgent.Listener.unregister(clock);`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const reference = loadApiReference({ libraries, girPath, resolveFrom: directory.path });
+        expect(reference.lookup("PolkitAgent.RegistrationHandle")).toMatchObject({ outcome: "page" });
+    });
+
+    it("keeps a count that sizes a pointer array read-only", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Pango-1.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { OutputMessage } from "@gtkx/gi/gio";
+            import { ValueArray } from "@gtkx/gi/gobject";
+            import { GlyphString } from "@gtkx/gi/pango";
+            const glyphs = new GlyphString();
+            glyphs.setSize(3);
+            const stale = (message: OutputMessage, values: ValueArray) => {
+                // @ts-expect-error the glyph count sizes the glyph array
+                glyphs.numGlyphs = 64;
+                // @ts-expect-error the vector count sizes the vector array
+                message.numVectors = 64;
+                // @ts-expect-error the value count sizes the value array
+                values.nValues = 64;
+            };
+            console.log(JSON.stringify({
+                numGlyphs: glyphs.numGlyphs,
+                glyphs: glyphs.glyphs.length,
+                setter: Object.getOwnPropertyDescriptor(GlyphString.prototype, "numGlyphs")?.set === undefined,
+                stale: typeof stale,
+            }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({ numGlyphs: 3, glyphs: 3, setter: true, stale: "function" });
+    });
+
+    it("checks the lengths of input arrays that share one count before every call that passes them", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Adw-1"], girPath: resolveGirPath(undefined, directory.path), gi });
+        expect(lengthCheckedSymbols(gi.storeDir).toSorted()).toEqual([
+            "adw_breakpoint_add_settersv",
+            "g_object_getv",
+            "g_spawn_async_with_pipes_and_fds",
+            "gtk_accessible_update_property_value",
+            "gtk_accessible_update_relation_value",
+            "gtk_accessible_update_state_value",
+            "gtk_list_store_insert_with_valuesv",
+            "gtk_list_store_set_valuesv",
+            "gtk_tree_store_insert_with_valuesv",
+            "gtk_tree_store_set_valuesv",
+        ]);
+    });
+
+    it("sizes each PIN of an asynchronous Gck PIN change by its own length", async () => {
+        using directory = createProject();
+        const self = `<instance-parameter name="self" transfer-ownership="none">
+                <type name="Session" c:type="GckSession*"/>
+              </instance-parameter>`;
+        const pin = (name: string, length: number) => `
+              <parameter name="${name}" transfer-ownership="none" nullable="1" allow-none="1">
+                <array length="${String(length)}" zero-terminated="0" c:type="const guchar*">
+                  <type name="guint8" c:type="guchar"/>
+                </array>
+              </parameter>
+              <parameter name="n_${name}" transfer-ownership="none"><type name="gsize" c:type="gsize"/></parameter>`;
+        const cancellable = `<parameter name="cancellable" transfer-ownership="none" nullable="1" allow-none="1">
+                <type name="Gio.Cancellable" c:type="GCancellable*"/>
+              </parameter>`;
+        writeFileSync(
+            join(directory.path, "Gck-2.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <include name="Gio" version="2.0"/>
+               <namespace name="Gck" version="2" shared-library="libgck-2.so.2" c:identifier-prefixes="Gck"
+                 c:symbol-prefixes="gck">
+                 <class name="Session" c:symbol-prefix="session" c:type="GckSession" parent="GObject.Object"
+                   glib:type-name="GckSession" glib:get-type="gck_session_get_type">
+                   <method name="set_pin" c:identifier="gck_session_set_pin" throws="1" glib:async-func="set_pin_async">
+                     <return-value transfer-ownership="none"><type name="gboolean" c:type="gboolean"/></return-value>
+                     <parameters>${self}${pin("old_pin", 1)}${pin("new_pin", 3)}${cancellable}</parameters>
+                   </method>
+                   <method name="set_pin_async" c:identifier="gck_session_set_pin_async"
+                     glib:finish-func="set_pin_finish" glib:sync-func="set_pin">
+                     <return-value transfer-ownership="none"><type name="none" c:type="void"/></return-value>
+                     <parameters>
+                       ${self}${pin("old_pin", 3)}${pin("new_pin", 3)}${cancellable}
+                       <parameter name="callback" transfer-ownership="none" nullable="1" allow-none="1" scope="async"
+                         closure="6"><type name="Gio.AsyncReadyCallback" c:type="GAsyncReadyCallback"/></parameter>
+                       <parameter name="user_data" transfer-ownership="none" nullable="1" allow-none="1">
+                         <type name="gpointer" c:type="gpointer"/>
+                       </parameter>
+                     </parameters>
+                   </method>
+                   <method name="set_pin_finish" c:identifier="gck_session_set_pin_finish" throws="1">
+                     <return-value transfer-ownership="none"><type name="gboolean" c:type="gboolean"/></return-value>
+                     <parameters>
+                       ${self}
+                       <parameter name="result" transfer-ownership="none">
+                         <type name="Gio.AsyncResult" c:type="GAsyncResult*"/>
+                       </parameter>
+                     </parameters>
+                   </method>
+                 </class>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gck-2"], girPath: resolveGirPath([directory.path], directory.path), gi });
+        expect(
+            diagnostics(
+                directory.path,
+                `import type { Session } from "@gtkx/gi/gck";
+                const oldPin = new Uint8Array([1, 2, 3, 4]);
+                const newPin = new Uint8Array([5, 6, 7, 8, 9, 0]);
+                export const change = (session: Session): [boolean, Promise<boolean>] => [
+                    session.setPin(oldPin, newPin, null),
+                    session.setPinAsync(oldPin, newPin),
+                ];`,
+            ),
+        ).toEqual([]);
+        expect(lengthCheckedSymbols(gi.storeDir)).not.toContain("gck_session_set_pin_async");
+    });
+
+    it("throws before the call when arrays that share one count differ in length", async () => {
+        using directory = createProject();
+        const byteArray = `<array length="2" zero-terminated="0" c:type="const void*">
+                <type name="guint8" c:type="guint8"/>
+              </array>`;
+        const size = `<parameter name="size" transfer-ownership="none"><type name="gsize" c:type="size_t"/></parameter>`;
+        writeFileSync(
+            join(directory.path, "Shared-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <namespace name="Shared" version="1.0" shared-library="libc.so.6" c:identifier-prefixes="Shared"
+                 c:symbol-prefixes="shared">
+                 <function name="compare" c:identifier="memcmp">
+                   <return-value transfer-ownership="none"><type name="gint" c:type="int"/></return-value>
+                   <parameters>
+                     <parameter name="first" transfer-ownership="none">${byteArray}</parameter>
+                     <parameter name="second" transfer-ownership="none">${byteArray}</parameter>
+                     ${size}
+                   </parameters>
+                 </function>
+                 <function name="copy" c:identifier="memcpy">
+                   <return-value transfer-ownership="none"><type name="none" c:type="void"/></return-value>
+                   <parameters>
+                     <parameter name="destination" direction="out" caller-allocates="1" transfer-ownership="none">
+                       ${byteArray}
+                     </parameter>
+                     <parameter name="source" transfer-ownership="none">${byteArray}</parameter>
+                     ${size}
+                   </parameters>
+                 </function>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({
+            libraries: ["Shared-1.0", "GstAudio-1.0"],
+            girPath: resolveGirPath([directory.path], directory.path),
+            gi,
+        });
+        const consumer = `import { SpawnFlags, spawnAsyncWithPipesAndFds } from "@gtkx/gi/glib";
+            import { Element, ElementFactory, init } from "@gtkx/gi/gst";
+            import * as GstAudio from "@gtkx/gi/gstaudio";
+            import { compare, copy } from "@gtkx/gi/shared";
+            init([]);
+            const isRangeError = (call: () => unknown): boolean => {
+                try {
+                    call();
+                    return false;
+                } catch (error) {
+                    return error instanceof RangeError;
+                }
+            };
+            const make = (names: string[] | null, values: string[] | null): Element | null =>
+                ElementFactory.makeWithProperties("fakesrc", names, values);
+            const spawn = (sourceFds: number[] | null, targetFds: number[] | null): boolean =>
+                spawnAsyncWithPipesAndFds(null, ["true"], null, SpawnFlags.SEARCH_PATH, null, -1, -1, -1, sourceFds, targetFds)[0];
+            console.log(JSON.stringify({
+                compared: [compare([1, 2, 3], [1, 2, 3]), Math.sign(compare(new Uint8Array([1, 2, 4]), [1, 2, 3]))],
+                copied: Array.from(copy([7, 8, 9])),
+                made: [make(["name"], ["named"])?.getName(), make(null, null) instanceof Element, make([], null) instanceof Element],
+                spawned: [spawn([1], [10]), spawn(null, null), spawn([], null)],
+                dsdConvert: "dsdConvert" in GstAudio,
+                rejected: [
+                    isRangeError(() => compare([1, 2], [1, 2, 3])),
+                    isRangeError(() => compare([1, 2, 3], [1, 2])),
+                    isRangeError(() => make(["name", "name"], ["named"])),
+                    isRangeError(() => make(null, ["named"])),
+                    isRangeError(() => spawn([1, 2], [10])),
+                    isRangeError(() => spawn(null, [10])),
+                ],
+            }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({
+            compared: [0, 1],
+            copied: [7, 8, 9],
+            made: ["named", true, true],
+            spawned: [true, true, true],
+            dsdConvert: false,
+            rejected: [true, true, true, true, true, true],
+        });
+    });
+
+    it("passes buffers and messages through GStreamer callbacks skipped while the main thread blocks", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({
+            libraries: ["Gst-1.0", "GstBase-1.0"],
+            girPath: resolveGirPath(undefined, directory.path),
+            gi,
+        });
+        const consumer = `import * as Gst from "@gtkx/gi/gst";
+            import * as GstBase from "@gtkx/gi/gstbase";
+            Gst.init([]);
+            const pipeline = Gst.parseLaunch("fakesrc num-buffers=5 name=src ! fakesink name=sink sync=false");
+            if (!(pipeline instanceof Gst.Pipeline)) throw new TypeError("not a pipeline");
+            const sink = pipeline.getByName("sink");
+            if (!(sink instanceof GstBase.BaseSink)) throw new TypeError("not a sink");
+            const bus = pipeline.getBus();
+            pipeline.getByName("src")?.getStaticPad("src")?.addProbe(Gst.PadProbeType.BUFFER, () => Gst.PadProbeReturn.OK);
+            bus.setSyncHandler(() => Gst.BusSyncReply.PASS);
+            pipeline.setState(Gst.State.PLAYING);
+            const eos = bus.timedPopFiltered(5_000_000_000n, Gst.MessageType.EOS);
+            const [, rendered] = sink.getStats().getUint64("rendered");
+            pipeline.setState(Gst.State.NULL);
+            bus.setSyncHandler(null);
+            console.log(JSON.stringify({ eos: eos !== null, rendered: Number(rendered) }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({ eos: true, rendered: 5 });
+    });
+
+    it("emits signals from flat GValue arrays without a length like GJS", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { SimpleAction } from "@gtkx/gi/gio";
+            import { Variant, VariantType } from "@gtkx/gi/glib";
+            import { signalEmitv, signalLookup, typeFromName, Value } from "@gtkx/gi/gobject";
+            const action = new SimpleAction({ name: "pick", parameterType: new VariantType("s") });
+            const picked: string[] = [];
+            action.on("activate", (parameter) => {
+                picked.push(String(parameter?.unpack()));
+            });
+            const id = signalLookup("activate", typeFromName("GSimpleAction"));
+            const instance = new Value();
+            instance.init(typeFromName("GSimpleAction"));
+            instance.setObject(action);
+            const parameter = new Value();
+            parameter.init(typeFromName("GVariant"));
+            parameter.setVariant(new Variant("s", "from a value"));
+            signalEmitv([instance, parameter], id, 0);
+            signalEmitv([action, new Variant("s", "from JavaScript")], id, 0);
+            console.log(JSON.stringify(picked));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual(["from a value", "from JavaScript"]);
+    });
+
+    it.each([
+        {
+            mode: "the length of an array and the GValue itself by default",
+            v3SignalHandlerArguments: false,
+            handlers: `app.connect("open", (files: File[], nFiles: number, hint: string) => files.length === nFiles && hint !== "");
+            // @ts-expect-error the handler receives the length of the files
+            app.connect("open", (files: File[], hint: string) => files.length > 0 && hint !== "");
+            export const accept = (target: DropTarget) => target.connect("drop", (value: Value) => value.getObject() !== null);`,
+            received: [["/tmp/notes.txt"], 1, "view"],
+        },
+        {
+            mode: "arrays without their lengths and the values GValues hold when unpacked",
+            v3SignalHandlerArguments: true,
+            handlers: `app.connect("open", (files: File[], hint: string) => files.length > 0 && hint !== "");
+            // @ts-expect-error the handler receives no length
+            app.connect("open", (files: File[], nFiles: number, hint: string) => files.length === nFiles && hint !== "");
+            export const accept = (target: DropTarget) => {
+                target.connect("drop", (value: unknown) => value !== null);
+                // @ts-expect-error the handler receives what the value holds
+                target.connect("drop", (value: Value) => value.getObject() !== null);
+            };`,
+            received: [["/tmp/notes.txt"], "view"],
+        },
+    ])("types and passes signal handlers $mode", async ({ v3SignalHandlerArguments, handlers, received }) => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        const girPath = resolveGirPath(undefined, directory.path);
+        await runCodegen({ libraries: ["Gtk-4.0"], girPath, gi, future: { v3SignalHandlerArguments } });
+        const consumer = `import { Application, ApplicationFlags, File } from "@gtkx/gi/gio";
+            import type { Value } from "@gtkx/gi/gobject";
+            import type { DropTarget } from "@gtkx/gi/gtk";
+            const app = new Application({
+                applicationId: "org.gtkx.Viewer",
+                flags: ApplicationFlags.HANDLES_OPEN | ApplicationFlags.NON_UNIQUE,
+            });
+            const received: unknown[][] = [];
+            app.connect("open", (...args: unknown[]) => {
+                received.push(args);
+            });
+            ${handlers}
+            app.register(null);
+            app.open([File.newForPath("/tmp/notes.txt")], "view");
+            console.log(JSON.stringify(received.map(([files, ...rest]) => [(files as File[]).map((file) => file.getPath()), ...rest])));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual([received]);
+    });
+
+    it.each([
+        {
+            mode: "to the inherited method by default",
+            v3InterfaceMethodPrecedence: false,
+            calls: `const value = new Value();
+            value.init(typeFromName("gchararray"));
+            bin.getProperty("name", value);
+            // @ts-expect-error Gst.Bin keeps the getProperty of GObject.Object
+            export const proxy: ChildProxy = bin;
+            console.log(JSON.stringify([value.getString()]));`,
+            printed: ["outer"],
+        },
+        {
+            mode: "to the interface under future.v3InterfaceMethodPrecedence",
+            v3InterfaceMethodPrecedence: true,
+            calls: `const proxy: ChildProxy = bin;
+            bin.setProperty("inner::max-size-buffers", 7);
+            // @ts-expect-error the getProperty of Gst.ChildProxy takes only the name
+            bin.getProperty("name", new Value());
+            console.log(JSON.stringify([proxy.getProperty("inner::max-size-buffers"), bin.getProperty("name")]));`,
+            printed: [7, "outer"],
+        },
+    ])("resolves clashing interface methods $mode", async ({ v3InterfaceMethodPrecedence, calls, printed }) => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        const girPath = resolveGirPath(undefined, directory.path);
+        await runCodegen({ libraries: ["Gst-1.0"], girPath, gi, future: { v3InterfaceMethodPrecedence } });
+        const consumer = `import { typeFromName, Value } from "@gtkx/gi/gobject";
+            import { Bin, type ChildProxy, ElementFactory, init } from "@gtkx/gi/gst";
+            init();
+            const bin = new Bin({ name: "outer" });
+            const queue = ElementFactory.make("queue", "inner");
+            if (queue === null) throw new Error("GStreamer has no queue element");
+            bin.add(queue);
+            ${calls}`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual(printed);
+    });
+
+    it.each([
+        { mode: "as empty arrays by default", v3NullArrayReturns: false, printed: [[], []] },
+        { mode: "as null under future.v3NullArrayReturns", v3NullArrayReturns: true, printed: [null, null] },
+    ])("returns nullable pointer arrays that C leaves NULL $mode", async ({ v3NullArrayReturns, printed }) => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        const girPath = resolveGirPath(undefined, directory.path);
+        await runCodegen({ libraries: ["Gio-2.0"], girPath, gi, future: { v3NullArrayReturns } });
+        const consumer = `import { TlsCertificate } from "@gtkx/gi/gio";
+            import { registerClass } from "@gtkx/runtime";
+            class BareCertificateBase extends TlsCertificate {}
+            const BareCertificate = registerClass(BareCertificateBase, { typeName: "ConsumerBareCertificate" });
+            const certificate = new BareCertificate();
+            console.log(JSON.stringify([certificate.getDnsNames(), certificate.getIpAddresses()]));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual(printed);
+    });
+
+    it("types nullable lists and sized arrays as arrays and keeps null where C can return it", async () => {
+        using directory = createProject();
+        writeFileSync(
+            join(directory.path, "Results-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GLib" version="2.0"/>
+               <namespace name="Results" version="1.0" shared-library="libglib-2.0.so.0" c:identifier-prefixes="Results"
+                 c:symbol-prefixes="results">
+                 <function name="list_names" c:identifier="results_list_names">
+                   <return-value transfer-ownership="full" nullable="1">
+                     <type name="GLib.List" c:type="GList*"><type name="utf8"/></type>
+                   </return-value>
+                 </function>
+                 <function name="slist_names" c:identifier="results_slist_names">
+                   <return-value transfer-ownership="full" nullable="1">
+                     <type name="GLib.SList" c:type="GSList*"><type name="utf8"/></type>
+                   </return-value>
+                 </function>
+                 <function name="sized_values" c:identifier="results_sized_values">
+                   <return-value transfer-ownership="none" nullable="1">
+                     <array length="0" zero-terminated="0" c:type="const gint*"><type name="gint"/></array>
+                   </return-value>
+                   <parameters>
+                     <parameter name="n_values" direction="out" caller-allocates="0" transfer-ownership="full">
+                       <type name="gsize" c:type="gsize*"/>
+                     </parameter>
+                   </parameters>
+                 </function>
+                 <function name="fixed_values" c:identifier="results_fixed_values">
+                   <return-value transfer-ownership="none"><type name="none" c:type="void"/></return-value>
+                   <parameters>
+                     <parameter name="values" direction="out" caller-allocates="0" transfer-ownership="full" nullable="1">
+                       <array zero-terminated="0" fixed-size="4" c:type="gint**"><type name="gint"/></array>
+                     </parameter>
+                   </parameters>
+                 </function>
+                 <function name="terminated_names" c:identifier="results_terminated_names">
+                   <return-value transfer-ownership="full" nullable="1">
+                     <array c:type="gchar**"><type name="utf8"/></array>
+                   </return-value>
+                 </function>
+                 <function name="pointer_names" c:identifier="results_pointer_names">
+                   <return-value transfer-ownership="full" nullable="1">
+                     <array name="GLib.PtrArray" c:type="GPtrArray*"><type name="utf8"/></array>
+                   </return-value>
+                 </function>
+                 <function name="array_values" c:identifier="results_array_values">
+                   <return-value transfer-ownership="full" nullable="1">
+                     <array name="GLib.Array" c:type="GArray*"><type name="gint"/></array>
+                   </return-value>
+                 </function>
+               </namespace>
+             </repository>`,
+        );
+        const girPath = resolveGirPath([directory.path], directory.path);
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["GLib-2.0", "Results-1.0"], girPath, gi });
+        const consumer = `import { arrayValues, fixedValues, listNames, pointerNames, sizedValues, slistNames, terminatedNames } from "@gtkx/gi/results";
+            export const lists: string[][] = [listNames(), slistNames()];
+            export const values: number[][] = [sizedValues(), fixedValues()];
+            // @ts-expect-error a zero-terminated array can be null
+            export const terminated: string[] = terminatedNames();
+            // @ts-expect-error a GPtrArray can be null
+            export const pointers: string[] = pointerNames();
+            // @ts-expect-error a GArray can be null
+            export const array: number[] = arrayValues();`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+    });
+
+    it("adds and removes tables of action entries on every action map like GJS", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { type ActionEntryObj, Application, SimpleAction, SimpleActionGroup } from "@gtkx/gi/gio";
+            import { Variant, VariantType } from "@gtkx/gi/glib";
+            import { registerClass } from "@gtkx/runtime";
+            const calls: unknown[] = [];
+            const group = new SimpleActionGroup();
+            const entries: ActionEntryObj[] = [
+                {
+                    name: "zoom-in",
+                    activate(action, parameter) {
+                        calls.push(["zoom-in", this === action, action instanceof SimpleAction, parameter]);
+                    },
+                },
+                {
+                    name: "open",
+                    parameterType: "s",
+                    activate: (_action, parameter) => calls.push(["open", parameter?.unpack()]),
+                },
+                {
+                    name: "size",
+                    state: "'large'",
+                    changeState(action, value) {
+                        calls.push(["size", value?.unpack()]);
+                        if (value !== null) action.setState(value);
+                    },
+                },
+                { name: "hidden", state: true },
+                { name: "depth", parameterType: new VariantType("i"), state: new Variant("i", 2) },
+            ];
+            const result: void = group.addActionEntries(entries);
+            group.activateAction("zoom-in", null);
+            group.activateAction("open", new Variant("s", "README"));
+            group.changeActionState("size", new Variant("s", "small"));
+            group.changeActionState("hidden", new Variant("b", false));
+            const states = {
+                size: group.getActionState("size")?.unpack(),
+                hidden: group.getActionState("hidden")?.unpack(),
+                depth: [group.lookupAction("depth")?.getParameterType()?.dupString(), group.getActionState("depth")?.unpack()],
+            };
+            // @ts-expect-error entry fields are camelCase
+            group.addActionEntries([{ name: "bad-type", parameter_type: "s" }]);
+            const failures: string[] = [];
+            const invalid: ActionEntryObj[] = [
+                { name: "invalid-type", parameterType: "zz" },
+                { name: "invalid-state", state: "large" },
+                // @ts-expect-error every entry is named
+                { activate: () => undefined },
+            ];
+            for (const entry of invalid) {
+                try {
+                    group.addActionEntries([entry]);
+                } catch (error) {
+                    failures.push(String(error));
+                }
+            }
+            const added = group.listActions().toSorted();
+            group.removeActionEntries(entries);
+            group.removeActionEntries([{ name: "bad-type" }]);
+            const AppBase = class extends Application {};
+            const App = registerClass(AppBase, { typeName: "ConsumerActionApp" });
+            const app = new App({ applicationId: "org.gtkx.ConsumerActionApp" });
+            app.addActionEntries([{ name: "quit", activate: () => calls.push(["quit"]) }]);
+            app.lookupAction("quit")?.activate(null);
+            console.log(JSON.stringify({ result: result === undefined, calls, states, failures, added, left: group.listActions() }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({
+            result: true,
+            calls: [["zoom-in", true, true, null], ["open", "README"], ["size", "small"], ["quit"]],
+            states: { size: "small", hidden: false, depth: ["i", 2] },
+            failures: [
+                expect.stringContaining('parameterType "zz" is not a valid VariantType'),
+                expect.stringContaining("unknown keyword"),
+                expect.stringContaining("action entry name must be a string"),
+            ],
+            added: ["bad-type", "depth", "hidden", "open", "size", "zoom-in"],
+            left: [],
+        });
+    });
+
+    it("types input streams and file enumerators as async iterables of chunks and file infos", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import type { FileEnumerator, FileInfo, InputStream, MemoryInputStream } from "@gtkx/gi/gio";
+            export const read = async (stream: MemoryInputStream | InputStream): Promise<Uint8Array[]> => {
+                const chunks: Uint8Array[] = [];
+                for await (const chunk of stream) {
+                    chunks.push(chunk);
+                }
+                return chunks;
+            };
+            export const list = async (enumerator: FileEnumerator): Promise<FileInfo[]> => Array.fromAsync(enumerator);`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+    });
+
+    it("chains transform steps without a null check and keeps invert nullable", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gsk-4.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { Point } from "@gtkx/gi/graphene";
+            import { Transform } from "@gtkx/gi/gsk";
+            const zoom = (factor: number): Transform =>
+                new Transform()
+                    .translate(new Point({ x: 50, y: 40 }))
+                    .scale(factor, factor)
+                    .translate(new Point({ x: -50, y: -40 }))
+                    .rotate(0);
+            export const view: Transform = zoom(1).skew(0, 0).transform(zoom(2));
+            // @ts-expect-error a transform that cannot be inverted has no inverse
+            export const inverse: Transform = zoom(0).invert();`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+    });
+
+    it("types plain values for accessible states, properties and relations", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gtk-4.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { Value } from "@gtkx/gi/gobject";
+            import { AccessibleProperty, AccessibleRelation, AccessibleState, type Button, type Label } from "@gtkx/gi/gtk";
+            export const update = (button: Button, label: Label, typed: Value): void => {
+                button.updateState([AccessibleState.SELECTED, AccessibleState.BUSY], [true, typed]);
+                button.updateProperty([AccessibleProperty.VALUE_NOW, AccessibleProperty.LABEL], [5, "Total"]);
+                button.updateRelation([AccessibleRelation.LABELLED_BY, AccessibleRelation.ACTIVE_DESCENDANT], [[label], label]);
+                // @ts-expect-error an accessible value is a plain value or a GObject.Value
+                button.updateState([AccessibleState.SELECTED], [{ selected: true }]);
+            };`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+    });
+
+    it("reads embedded records that hold pointers as read-only views like GJS", async () => {
+        using directory = createProject();
+        const libraries = ["PangoCairo-1.0"];
+        const girPath = resolveGirPath(undefined, directory.path);
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries, girPath, gi });
+        const consumer = `import { Analysis, AttrList, Font, itemize } from "@gtkx/gi/pango";
+            import { FontMap } from "@gtkx/gi/pangocairo";
+            const context = FontMap.getDefault().createContext();
+            const [item] = itemize(context, "Hello", 0, 5, AttrList.new(), null);
+            const analysis: Analysis = item.analysis;
+            const assign = () => {
+                // @ts-expect-error an embedded record is read-only
+                item.analysis = analysis;
+            };
+            console.log(JSON.stringify({
+                isView: analysis instanceof Analysis,
+                font: analysis.font instanceof Font,
+                level: analysis.level,
+                length: item.length,
+                assign: typeof assign,
+            }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({ isView: true, font: true, level: 0, length: 5, assign: "function" });
+        const reference = loadApiReference({ libraries, girPath, resolveFrom: directory.path });
+        const item = reference.lookup("Pango.Item");
+        expect(item.outcome === "page" ? item.markdown : "").toContain(
+            "### `analysis`\n\n`Pango.Analysis` · read-only",
+        );
+    });
+
+    it("generates JSX bindings that accept documented props and reject incompatible consumers", async () => {
+        using directory = createProject();
+        const { gi, jsx } = resolveStore(directory.path);
+        if (jsx === null) throw new Error("JSX store was not resolved");
+        await runCodegen({ libraries: ["Adw-1"], girPath: resolveGirPath(undefined, directory.path), gi, jsx });
+        expect(readGeneratedElements(jsx.storeDir)).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ glibName: "GtkButton", isMountable: true }),
+                expect.objectContaining({ glibName: "AdwApplicationWindow", isMountable: true }),
+            ]),
+        );
+        const imports = 'import { createElement } from "react"; import { GtkButton } from "@gtkx/jsx/gtk";';
+        expect(
+            diagnostics(
+                directory.path,
+                `${imports} export const button = createElement(GtkButton, { label: "Hello" });`,
+            ),
+        ).toEqual([]);
+        expect(
+            diagnostics(directory.path, `${imports} export const button = createElement(GtkButton, { label: 42 });`),
+        ).not.toEqual([]);
+        expect(
+            diagnostics(
+                directory.path,
+                `import { createElement } from "react"; import { GtkStack } from "@gtkx/jsx/gtk";
+                export const stack = createElement(GtkStack, {
+                    onNotifyVisibleChild: (child) => child?.getName(),
+                    onNotifyHhomogeneous: (isHomogeneous: boolean) => !isHomogeneous,
+                    onNotifyTransitionDuration: (duration: number) => duration.toFixed(),
+                });`,
+            ),
+        ).toEqual([]);
+        execFileSync(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                `import assert from "node:assert/strict";
+                import { createRequire } from "node:module";
+                import { File } from "@gtkx/gi/gio";
+                import { init } from "@gtkx/native";
+                assert.equal(File.newForPath("/tmp/example").getPath(), "/tmp/example");
+                assert.equal(typeof init, "function");
+                const require = createRequire(import.meta.url);
+                for (const name of ["@gtkx/gi/gio", "@gtkx/jsx/gtk", "@gtkx/native"]) {
+                    import.meta.resolve(name);
+                    assert.throws(() => require(name), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+                }`,
+            ],
+            { cwd: directory.path, stdio: "pipe", timeout: 20_000 },
+        );
+    });
+
+    it("types read-only properties holding a parent-owned object as elements of its class", async () => {
+        using directory = createProject();
+        const { gi, jsx } = resolveStore(directory.path);
+        if (jsx === null) throw new Error("JSX store was not resolved");
+        await runCodegen({ libraries: ["Adw-1"], girPath: resolveGirPath(undefined, directory.path), gi, jsx });
+        const imports =
+            'import { createElement } from "react"; import * as Adw from "@gtkx/gi/adw"; ' +
+            'import { AdwApplication, AdwStyleManager } from "@gtkx/jsx/adw"; import { GtkBox } from "@gtkx/jsx/gtk";';
+        expect(
+            diagnostics(
+                directory.path,
+                `${imports} export const app = createElement(AdwApplication, {
+                    styleManager: createElement(AdwStyleManager, { colorScheme: Adw.ColorScheme.FORCE_DARK }),
+                });`,
+            ),
+        ).toEqual([]);
+        expect(
+            diagnostics(
+                directory.path,
+                `${imports} export const app = createElement(AdwApplication, {
+                    styleManager: Adw.StyleManager.getDefault(),
+                });`,
+            ),
+        ).not.toEqual([]);
+        expect(
+            diagnostics(
+                directory.path,
+                `${imports} export const box = createElement(GtkBox, { parent: createElement(GtkBox) });`,
+            ),
+        ).not.toEqual([]);
+    });
+
+    it("types a default prop beside every controlled prop, inherited by the elements that implement it", async () => {
+        using directory = createProject();
+        const { gi, jsx } = resolveStore(directory.path);
+        if (jsx === null) throw new Error("JSX store was not resolved");
+        await runCodegen({ libraries: ["Adw-1"], girPath: resolveGirPath(undefined, directory.path), gi, jsx });
+        const declared = Object.entries(CONTROLLED_PROPS).flatMap(([type, props]) =>
+            Object.keys(props).map(
+                (prop) =>
+                    `export type ${type}${upperFirst(prop)} = Pick<${type.startsWith("Adw") ? "adw" : "gtk"}.${type}Props, ` +
+                    `"${defaultPropName(prop)}">;`,
+            ),
+        );
+        expect(
+            diagnostics(
+                directory.path,
+                [
+                    'import type * as adw from "@gtkx/jsx/adw";',
+                    'import type * as gtk from "@gtkx/jsx/gtk";',
+                    ...declared,
+                ].join("\n"),
+            ),
+        ).toEqual([]);
+        const imports =
+            'import { createElement } from "react"; import { AdwEntryRow, AdwSpinRow } from "@gtkx/jsx/adw"; ' +
+            'import { GtkButton, GtkEntry, type GtkEntryProps, GtkSpinButton } from "@gtkx/jsx/gtk";';
+        expect(
+            diagnostics(
+                directory.path,
+                `${imports}
+                export const entry = createElement(GtkEntry, { defaultText: "Hello" });
+                export const entryRow = createElement(AdwEntryRow, { defaultText: "Hello" });
+                export const spin = createElement(GtkSpinButton, { defaultValue: 3, defaultText: "3" });
+                export const spinRow = createElement(AdwSpinRow, { defaultValue: 3 });
+                export interface FieldProps extends GtkEntryProps { label: string }
+                export const field = ({ label, ...props }: FieldProps) =>
+                    createElement(GtkEntry, { ...props, text: label });`,
+            ),
+        ).toEqual([]);
+        expect(
+            diagnostics(
+                directory.path,
+                `${imports} export const entry = createElement(GtkEntry, { defaultText: 42 });`,
+            ),
+        ).not.toEqual([]);
+        expect(
+            diagnostics(
+                directory.path,
+                `${imports} export const button = createElement(GtkButton, { defaultLabel: "Hello" });`,
+            ),
+        ).not.toEqual([]);
+    });
+
+    it("types configured element props from a module relative to the project root", async () => {
+        using directory = createProject();
+        mkdirSync(join(directory.path, "src"));
+        writeFileSync(join(directory.path, "src", "props.ts"), "export type CaptionProps = { caption?: string };");
+        await generateBindings({
+            cwd: directory.path,
+            config: {
+                applicationId: "org.gtkx.Props",
+                elements: { config: { GtkButton: { props: { module: "./src/props.ts", export: "CaptionProps" } } } },
+            },
+        });
+        const imports = 'import { createElement } from "react"; import { GtkButton } from "@gtkx/jsx/gtk";';
+        expect(
+            diagnostics(
+                directory.path,
+                `${imports} export const button = createElement(GtkButton, { caption: "Hi" });`,
+            ),
+        ).toEqual([]);
+        expect(
+            diagnostics(directory.path, `${imports} export const button = createElement(GtkButton, { caption: 42 });`),
+        ).not.toEqual([]);
+    });
+
+    it("indexes upstream class, function and documentation contracts", () => {
+        const reference = loadApiReference({
+            libraries: ["Gio-2.0"],
+            girPath: resolveGirPath(undefined, workspace),
+            resolveFrom: workspace,
+        });
+        expect(reference.lookup("Gio.File", "interface")).toMatchObject({ outcome: "page", symbol: { name: "File" } });
+        expect(reference.lookup("Gio.DoesNotExist")).toMatchObject({ outcome: "notFound" });
+        const domainPage = reference.lookup("Gio.DBusError");
+        expect(domainPage.outcome === "page" ? domainPage.markdown : "").toContain(
+            "| `Gio.DBusError.getRemoteError()` | `Gio.dbusErrorGetRemoteError()` |",
+        );
+        expect(reference.symbols({ namespace: "Gio", kinds: ["class"] })).toEqual(
+            expect.arrayContaining([expect.objectContaining({ name: "Application" })]),
+        );
+        expect(reference.search({ query: "replaceContentsAsync" })[0]).toMatchObject({
+            namespace: "Gio",
+            name: "File.replaceContentsAsync",
+            kind: "method",
+        });
+        expect(reference.search({ query: "Gio.Application.act", kinds: ["signal"] })).toEqual([
+            expect.objectContaining({ name: "Application.activate", kind: "signal" }),
+        ]);
+        const member = reference.lookup("Gio.File.replaceContentsAsync");
+        const memberPage = member.outcome === "page" ? member.markdown : "";
+        expect(memberPage).toContain("### `replaceContentsAsync`");
+        expect(memberPage).not.toContain("### `loadContentsAsync`");
+        expect(reference.lookup("Gio.Application.activate")).toMatchObject({ outcome: "ambiguous" });
+        const inherited = reference.lookup("Gio.MemoryInputStream.close", "method");
+        expect(inherited).toMatchObject({ outcome: "page", symbol: { name: "InputStream.close" } });
+        expect(inherited.outcome === "page" ? inherited.markdown : "").toContain(
+            "`Gio.MemoryInputStream` inherits it from `Gio.InputStream`.",
+        );
+        expect(reference.lookup("GObject.ObjectClass")).toMatchObject({ outcome: "page", symbol: { kind: "record" } });
+        expect(reference.search({ query: "listProperties" })).toEqual(
+            expect.arrayContaining([expect.objectContaining({ name: "ObjectClass.listProperties", kind: "method" })]),
+        );
+        expect(reference.lookup("Gio.ApplicationClass")).toMatchObject({ outcome: "notFound" });
+        expect(reference.lookup("GSimpleAction.enabled")).toMatchObject({
+            outcome: "page",
+            symbol: { name: "SimpleAction.enabled", kind: "property" },
+        });
+        expect(reference.lookup("GMemoryInputStream.close", "method")).toMatchObject({
+            outcome: "page",
+            symbol: { name: "InputStream.close" },
+        });
+        expect(reference.search({ query: "GSimpleAction.enab" })).toEqual([
+            expect.objectContaining({ name: "SimpleAction.enabled", kind: "property" }),
+        ]);
+    });
+
+    it("omits signals that pass a native address in any slot", async () => {
+        using directory = createProject();
+        const pointer = '<type name="gpointer" c:type="gpointer"/>';
+        const shapes = [
+            { name: "pointer-return", type: pointer, isReturn: true },
+            {
+                name: "array-parameter",
+                type: `<array fixed-size="2" zero-terminated="0" c:type="gpointer*">${pointer}</array>`,
+                isReturn: false,
+            },
+            {
+                name: "list-parameter",
+                type: `<array name="GLib.PtrArray" c:type="GPtrArray*">${pointer}</array>`,
+                isReturn: false,
+            },
+        ];
+        const transfers = ["none", "container", "full"];
+        const names = shapes.flatMap((shape) => transfers.map((transfer) => `${transfer}-${shape.name}`));
+        const signals = shapes.flatMap((shape) =>
+            transfers.map((transfer) => {
+                const slot = shape.isReturn
+                    ? `<return-value transfer-ownership="${transfer}">${shape.type}</return-value>`
+                    : `<return-value transfer-ownership="none"><type name="none" c:type="void"/></return-value>
+                       <parameters><parameter name="pointers" transfer-ownership="${transfer}">
+                         ${shape.type}
+                       </parameter></parameters>`;
+                return `<glib:signal name="${transfer}-${shape.name}" when="last">${slot}</glib:signal>`;
+            }),
+        );
+        writeFileSync(
+            join(directory.path, "SignalOwnership-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <namespace name="SignalOwnership" version="1.0" shared-library="libsignalownership.so"
+                 c:identifier-prefixes="SignalOwnership" c:symbol-prefixes="signal_ownership">
+                 <class name="Emitter" c:type="SignalOwnershipEmitter" parent="GObject.Object"
+                   glib:type-name="SignalOwnershipEmitter" glib:get-type="signal_ownership_emitter_get_type">
+                   ${signals.join("\n")}
+                 </class>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["SignalOwnership-1.0"], girPath: resolveGirPath([directory.path]), gi });
+        const consumer = `import { Emitter } from "@gtkx/gi/signalownership";
+            declare const emitter: Emitter;
+            ${names
+                .map(
+                    (name) => `// @ts-expect-error the signal passes a native address
+                        emitter.connect("${name}", () => null);`,
+                )
+                .join("\n")}`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+    });
+
+    it("passes the receiver to methods of GIR regenerated from a typelib", async () => {
+        using directory = createProject();
+        writeFileSync(
+            join(directory.path, "Regenerated-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.0" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <namespace name="Regenerated" version="1.0" shared-library="libgio-2.0.so.0" c:prefix="G">
+                 <class name="Cancellable" parent="GObject.Object" glib:type-name="GCancellable"
+                   glib:get-type="g_cancellable_get_type">
+                   <constructor name="new" c:identifier="g_cancellable_new">
+                     <return-value transfer-ownership="full"><type name="Cancellable"/></return-value>
+                   </constructor>
+                   <method name="cancel" c:identifier="g_cancellable_cancel">
+                     <return-value transfer-ownership="none"><type name="none"/></return-value>
+                   </method>
+                   <method name="is_cancelled" c:identifier="g_cancellable_is_cancelled">
+                     <return-value transfer-ownership="none"><type name="gboolean"/></return-value>
+                   </method>
+                 </class>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Regenerated-1.0"], girPath: resolveGirPath([directory.path]), gi });
+        const cancelled = execFileSync(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                `import { Cancellable } from "@gtkx/gi/regenerated";
+                const first = Cancellable.new();
+                const second = Cancellable.new();
+                second.cancel();
+                console.log(JSON.stringify([first.isCancelled(), second.isCancelled()]));`,
+            ],
+            { cwd: directory.path, encoding: "utf8", stdio: "pipe", timeout: 20_000 },
+        );
+        expect(JSON.parse(cancelled)).toEqual([false, true]);
+    });
+
+    it("binds a namespace whose GIR names no shared library through the library its typelib names", async () => {
+        using directory = createProject();
+        const gir = writeUnboundGir(directory.path);
+        compileTypelib(gir, join(directory.path, "lib/girepository-1.0"), "libgio-2.0.so.0");
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({
+            libraries: ["Unbound-1.0"],
+            girPath: resolveGirPath([dirname(gir)]),
+            gi: { ...gi, shouldKeepSources: true },
+        });
+        expect(sourceDiagnostics(gi.storeDir, "unbound")).toEqual([]);
+        expect(runUnbound(directory.path)).toEqual([0, true]);
+        expect(readGeneratedLibraries(gi.storeDir)?.sharedLibraries).toMatchObject({
+            "Unbound-1.0": ["libgio-2.0.so.0"],
+        });
+    });
+
+    it("regenerates bindings when the typelib that names their shared library changes", async () => {
+        using directory = createProject();
+        const gir = writeUnboundGir(directory.path);
+        const typelibDirectory = join(directory.path, "lib/girepository-1.0");
+        compileTypelib(gir, typelibDirectory, "libgio-2.0.so.0");
+        const { gi } = resolveStore(directory.path);
+        const options = { libraries: ["Unbound-1.0"], girPath: resolveGirPath([dirname(gir)]), gi };
+        await runCodegen(options);
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: false });
+
+        compileTypelib(gir, typelibDirectory, "libgio-2.0.so.0,libglib-2.0.so.0");
+        expect(await runCodegen(options)).toMatchObject({ isRegenerated: true });
+        expect(readGeneratedLibraries(gi.storeDir)?.sharedLibraries).toMatchObject({
+            "Unbound-1.0": ["libgio-2.0.so.0", "libglib-2.0.so.0"],
+        });
+    });
+
+    it("prefers the shared library a GIR names over the one its typelib names", async () => {
+        using directory = createProject();
+        const gir = writeUnboundGir(directory.path, 'shared-library="libgio-2.0.so.0"');
+        compileTypelib(gir, join(directory.path, "lib/girepository-1.0"), "libgtkx-missing.so.0");
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Unbound-1.0"], girPath: resolveGirPath([dirname(gir)]), gi });
+        expect(runUnbound(directory.path)).toEqual([0, true]);
+    });
+
+    it("binds none of the functions of a namespace whose typelib names no shared library", async () => {
+        using directory = createProject();
+        const gir = writeUnboundGir(directory.path);
+        compileTypelib(gir, dirname(gir));
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({
+            libraries: ["Unbound-1.0"],
+            girPath: resolveGirPath([dirname(gir)]),
+            gi: { ...gi, shouldKeepSources: true },
+        });
+        expect(sourceDiagnostics(gi.storeDir, "unbound")).toEqual([]);
+        const consumer = `import type { ListStore } from "@gtkx/gi/unbound";
+            declare const store: ListStore;
+            // @ts-expect-error the namespace binds no functions
+            store.getNItems();`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const exported = execFileSync(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                `import * as Unbound from "@gtkx/gi/unbound";
+                console.log(JSON.stringify([typeof Unbound.ListStore, typeof Unbound.ListStore.new, typeof Unbound.dbusIsName]));`,
+            ],
+            { cwd: directory.path, encoding: "utf8", stdio: "pipe", timeout: 20_000 },
+        );
+        expect(JSON.parse(exported)).toEqual(["function", "undefined", "undefined"]);
+    });
+
+    it("refuses to bind a namespace whose shared library neither its GIR nor a typelib names", async () => {
+        using directory = createProject();
+        const gir = writeUnboundGir(directory.path);
+        const { gi } = resolveStore(directory.path);
+        await expect(
+            runCodegen({ libraries: ["Unbound-1.0"], girPath: resolveGirPath([dirname(gir)]), gi }),
+        ).rejects.toThrow();
+        expect(existsSync(join(gi.linkDir, "unbound"))).toBe(false);
+    });
+
+    it.each([
+        ["a truncated typelib", (typelib: Buffer) => typelib.subarray(0, 64)],
+        ["a typelib longer than its header records", (typelib: Buffer) => Buffer.concat([typelib, Buffer.alloc(1)])],
+        ["a file that is not a typelib", () => Buffer.from("<repository/>")],
+        [
+            "a typelib naming its shared library past its end",
+            (typelib: Buffer) => {
+                const corrupt = Buffer.from(typelib);
+                corrupt.writeUInt32LE(corrupt.length, 52);
+                return corrupt;
+            },
+        ],
+    ])("refuses to bind a namespace through %s", async (_case, corrupt) => {
+        using directory = createProject();
+        const gir = writeUnboundGir(directory.path);
+        const typelib = compileTypelib(gir, dirname(gir), "libgio-2.0.so.0");
+        writeFileSync(typelib, corrupt(readFileSync(typelib)));
+        const { gi } = resolveStore(directory.path);
+        await expect(
+            runCodegen({ libraries: ["Unbound-1.0"], girPath: resolveGirPath([dirname(gir)]), gi }),
+        ).rejects.toThrow();
+        expect(existsSync(join(gi.linkDir, "unbound"))).toBe(false);
+    });
+
+    it("types a method named like a GObject.TypeInstance method with its own signature", async () => {
+        using directory = createProject();
+        writeFileSync(
+            join(directory.path, "Shadowing-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <namespace name="Shadowing" version="1.0" shared-library="libgio-2.0.so.0" c:prefix="G">
+                 <class name="Cancellable" parent="GObject.Object" glib:type-name="GCancellable"
+                   glib:get-type="g_cancellable_get_type">
+                   <constructor name="new" c:identifier="g_cancellable_new">
+                     <return-value transfer-ownership="full"><type name="Cancellable"/></return-value>
+                   </constructor>
+                   <method name="cancel" c:identifier="g_cancellable_cancel">
+                     <return-value transfer-ownership="none"><type name="none"/></return-value>
+                   </method>
+                   <method name="get_private" c:identifier="g_cancellable_is_cancelled">
+                     <return-value transfer-ownership="none"><type name="gboolean"/></return-value>
+                   </method>
+                 </class>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({
+            libraries: ["Shadowing-1.0"],
+            girPath: resolveGirPath([directory.path]),
+            gi: { ...gi, shouldKeepSources: true },
+        });
+        expect(sourceDiagnostics(gi.storeDir, "shadowing")).toEqual([]);
+        const consumer = `import { Cancellable } from "@gtkx/gi/shadowing";
+            const cancellable = Cancellable.new();
+            const before: boolean = cancellable.getPrivate();
+            cancellable.cancel();
+            console.log(JSON.stringify([before, cancellable.getPrivate()]));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual([false, true]);
+    });
+
+    it("binds a function exported under its C identifier beside the static it moved to", async () => {
+        using directory = createProject();
+        const processors = `<return-value transfer-ownership="none"><type name="guint" c:type="guint"/></return-value>`;
+        writeFileSync(
+            join(directory.path, "Unprefixed-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <namespace name="Unprefixed" version="1.0" shared-library="libglib-2.0.so.0"
+                 c:identifier-prefixes="Unprefixed" c:symbol-prefixes="unprefixed">
+                 <record name="Host" c:type="UnprefixedHost">
+                   <field name="flags" writable="1"><type name="guint" c:type="guint"/></field>
+                   <function name="processors" c:identifier="g_get_num_processors">${processors}</function>
+                 </record>
+                 <function name="g_get_num_processors" c:identifier="g_get_num_processors"
+                   moved-to="Host.processors">${processors}</function>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Unprefixed-1.0"], girPath: resolveGirPath([directory.path]), gi });
+        const counted = execFileSync(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                `import { Host, gGetNumProcessors } from "@gtkx/gi/unprefixed";
+                console.log(JSON.stringify([Host.processors() > 0, gGetNumProcessors() === Host.processors()]));`,
+            ],
+            { cwd: directory.path, encoding: "utf8", stdio: "pipe", timeout: 20_000 },
+        );
+        expect(JSON.parse(counted)).toEqual([true, true]);
+    });
+
+    it("binds a class beside a record named after it with a leading underscore", async () => {
+        using directory = createProject();
+        writeFileSync(
+            join(directory.path, "Underscored-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <namespace name="Underscored" version="1.0" shared-library="libgio-2.0.so.0" c:prefix="G">
+                 <class name="Geo" c:type="GCancellable" parent="GObject.Object" glib:type-name="GCancellable"
+                   glib:get-type="g_cancellable_get_type">
+                   <constructor name="new" c:identifier="g_cancellable_new">
+                     <return-value transfer-ownership="full"><type name="Geo"/></return-value>
+                   </constructor>
+                   <method name="is_cancelled" c:identifier="g_cancellable_is_cancelled">
+                     <return-value transfer-ownership="none"><type name="gboolean"/></return-value>
+                   </method>
+                 </class>
+                 <record name="_Geo" c:type="_GCancellable">
+                   <field name="parent" readable="0" private="1"><type name="GObject.Object" c:type="GObject"/></field>
+                 </record>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Underscored-1.0"], girPath: resolveGirPath([directory.path]), gi });
+        const used = execFileSync(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                `import { Geo, _Geo } from "@gtkx/gi/underscored";
+                console.log(JSON.stringify([Geo.new().isCancelled(), Geo.name, typeof _Geo]));`,
+            ],
+            { cwd: directory.path, encoding: "utf8", stdio: "pipe", timeout: 20_000 },
+        );
+        expect(JSON.parse(used)).toEqual([false, "Geo", "function"]);
+        expect(
+            diagnostics(
+                directory.path,
+                `import { Geo, type _Geo } from "@gtkx/gi/underscored";
+                export const geo: Geo = Geo.new();
+                export type Instance = _Geo;`,
+            ),
+        ).toEqual([]);
+    });
+
+    it("initializes a library whose GIR declares an init function when its namespace is imported", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["GstPbutils-1.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const initialized = execFileSync(
+            process.execPath,
+            [
+                "--input-type=module",
+                "-e",
+                `import * as GstPbutils from "@gtkx/gi/gstpbutils";
+                import * as Gst from "@gtkx/gi/gst";
+                console.log(JSON.stringify([Gst.isInitialized(), typeof GstPbutils.Discoverer]));`,
+            ],
+            { cwd: directory.path, encoding: "utf8", stdio: "pipe", timeout: 20_000 },
+        );
+        expect(JSON.parse(initialized)).toEqual([true, "function"]);
+    });
+
+    it.each([
+        {
+            name: "Omitted",
+            members: `<function name="get_resource" c:identifier="g_omitted_get_resource" introspectable="0">
+                       <return-value transfer-ownership="none"><type name="gint" c:type="gint"/></return-value>
+                       <parameters>
+                         <parameter name="resource" direction="out" caller-allocates="0" transfer-ownership="full">
+                           <type name="GObject.Object" c:type="GObject**"/>
+                         </parameter>
+                       </parameters>
+                     </function>`,
+        },
+        { name: "Hollow", members: "" },
+    ])("generates the $name namespace that exposes no members like GJS", async ({ name, members }) => {
+        using directory = createProject();
+        writeFileSync(
+            join(directory.path, `${name}-1.0.gir`),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <namespace name="${name}" version="1.0" shared-library="libgobject-2.0.so.0" c:identifier-prefixes="G"
+                 c:symbol-prefixes="g">${members}</namespace>
+             </repository>`,
+        );
+        const libraries = [`${name}-1.0`];
+        const girPath = resolveGirPath([directory.path], directory.path);
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries, girPath, gi: { ...gi, shouldKeepSources: true } });
+        expect(sourceDiagnostics(gi.storeDir)).toEqual([]);
+        const importPath = `@gtkx/gi/${name.toLowerCase()}`;
+        const consumer = `import * as Namespace from "${importPath}";
+            // @ts-expect-error the namespace exports nothing
+            export const getResource = Namespace.getResource;
+            console.log(JSON.stringify(Object.keys(Namespace)));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual([]);
+        const reference = loadApiReference({ libraries, girPath, resolveFrom: directory.path });
+        expect(reference.namespaces()).toContainEqual({ name, importPath, symbols: 0, elements: 0 });
+    });
+
+    it("keeps a parameter that follows an optional one required like GJS", async () => {
+        using directory = createProject();
+        writeFileSync(
+            join(directory.path, "Positional-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GLib" version="2.0"/>
+               <include name="Pango" version="1.0"/>
+               <namespace name="Positional" version="1.0" shared-library="libpango-1.0.so.0,libglib-2.0.so.0"
+                 c:identifier-prefixes="Positional" c:symbol-prefixes="positional">
+                 <function name="extents_to_pixels" c:identifier="pango_extents_to_pixels">
+                   <return-value transfer-ownership="none"><type name="none" c:type="void"/></return-value>
+                   <parameters>
+                     <parameter name="inclusive" direction="inout" caller-allocates="0" transfer-ownership="none"
+                       optional="1">
+                       <type name="Pango.Rectangle" c:type="PangoRectangle*"/>
+                     </parameter>
+                     <parameter name="nearest" direction="inout" caller-allocates="0" transfer-ownership="none">
+                       <type name="Pango.Rectangle" c:type="PangoRectangle*"/>
+                     </parameter>
+                   </parameters>
+                 </function>
+                 <function name="propagate_error" c:identifier="g_propagate_error">
+                   <return-value transfer-ownership="none"><type name="none" c:type="void"/></return-value>
+                   <parameters>
+                     <parameter name="dest" direction="inout" caller-allocates="0" transfer-ownership="full"
+                       optional="1" nullable="1">
+                       <type name="GLib.Error" c:type="GError**"/>
+                     </parameter>
+                     <parameter name="src" transfer-ownership="full"><type name="GLib.Error" c:type="GError*"/></parameter>
+                   </parameters>
+                 </function>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({
+            libraries: ["Positional-1.0"],
+            girPath: resolveGirPath([directory.path], directory.path),
+            gi: { ...gi, shouldKeepSources: true },
+        });
+        expect(sourceDiagnostics(gi.storeDir, "positional")).toEqual([]);
+        const consumer = `import { Error as GLibError, FileError } from "@gtkx/gi/glib";
+            import { Rectangle } from "@gtkx/gi/pango";
+            import { extentsToPixels, propagateError } from "@gtkx/gi/positional";
+            const rounded = [undefined, null].map((inclusive) => {
+                const nearest = new Rectangle({ x: 2048, y: 1024, width: 3072, height: 4096 });
+                extentsToPixels(inclusive, nearest);
+                return [nearest.x, nearest.y, nearest.width, nearest.height];
+            });
+            const propagated = [undefined, null].map(
+                (dest) => propagateError(dest, new GLibError(FileError, FileError.NOENT, "missing"))?.message,
+            );
+            const rejected: boolean[] = [];
+            for (const call of [
+                // @ts-expect-error the rectangle rounded in place is required
+                () => extentsToPixels(undefined),
+                // @ts-expect-error the error to propagate is required
+                () => propagateError(null),
+            ]) {
+                try {
+                    call();
+                } catch (error) {
+                    rejected.push(error instanceof TypeError);
+                }
+            }
+            console.log(JSON.stringify({ rounded, propagated, rejected }));`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const output = execFileSync(process.execPath, ["consumer.ts"], {
+            cwd: directory.path,
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 20_000,
+        });
+        expect(JSON.parse(output)).toEqual({
+            rounded: [
+                [2, 1, 3, 4],
+                [2, 1, 3, 4],
+            ],
+            propagated: ["missing", "missing"],
+            rejected: [true, true],
+        });
+    });
+
+    it("emits sources that typecheck under the options the store compiles them with", async () => {
+        using directory = createProject();
+        writeFileSync(
+            join(directory.path, "Probe-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <namespace name="Probe" version="1.0" shared-library="libprobe.so" c:identifier-prefixes="Probe"
+                 c:symbol-prefixes="probe">
+                 <class name="Node" c:type="ProbeNode" abstract="1" glib:type-name="ProbeNode"
+                   glib:get-type="probe_node_get_type" glib:fundamental="1" glib:ref-func="probe_node_ref"
+                   glib:unref-func="probe_node_unref">
+                   <method name="load_leaf" c:identifier="probe_node_load_leaf">
+                     <return-value transfer-ownership="none"><type name="none" c:type="void"/></return-value>
+                     <parameters>
+                       <instance-parameter name="node" transfer-ownership="none"><type name="Node"/></instance-parameter>
+                       <parameter name="leaf" direction="out" caller-allocates="1" transfer-ownership="none">
+                         <type name="Leaf" c:type="ProbeLeaf*"/>
+                       </parameter>
+                     </parameters>
+                   </method>
+                 </class>
+                 <class name="Leaf" c:type="ProbeLeaf" parent="Node" glib:type-name="ProbeLeaf"
+                   glib:get-type="probe_leaf_get_type" glib:fundamental="1">
+                   <constructor name="new" c:identifier="probe_leaf_new">
+                     <return-value transfer-ownership="full"><type name="Leaf" c:type="ProbeLeaf*"/></return-value>
+                   </constructor>
+                 </class>
+                 <interface name="Dialer" c:type="ProbeDialer" glib:type-name="ProbeDialer"
+                   glib:get-type="probe_dialer_get_type">
+                   <prerequisite name="GObject.Object"/>
+                   <method name="connect" c:identifier="probe_dialer_connect">
+                     <return-value transfer-ownership="none"><type name="gboolean" c:type="gboolean"/></return-value>
+                     <parameters>
+                       <instance-parameter name="dialer" transfer-ownership="none"><type name="Dialer"/></instance-parameter>
+                       <parameter name="address" transfer-ownership="none"><type name="utf8" c:type="const char*"/></parameter>
+                     </parameters>
+                   </method>
+                 </interface>
+                 <record name="Sizes" c:type="ProbeSizes">
+                   <field name="sizes" writable="1">
+                     <array zero-terminated="0" fixed-size="4"><type name="gsize" c:type="gsize"/></array>
+                   </field>
+                 </record>
+               </namespace>
+             </repository>`,
+        );
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({
+            libraries: ["Probe-1.0"],
+            girPath: resolveGirPath([directory.path], directory.path),
+            gi: { ...gi, shouldKeepSources: true },
+        });
+        expect(sourceDiagnostics(gi.storeDir)).toEqual([]);
+        const consumer = `import type { Dialer, Node, Sizes } from "@gtkx/gi/probe";
+            declare const dialer: Dialer;
+            declare const node: Node;
+            declare const sizes: Sizes;
+            const isConnected: boolean = dialer.connect("address");
+            sizes.sizes = [1, 2, 3, 4];
+            // @ts-expect-error a gsize view holds bigints, which the field writes element by element as numbers
+            sizes.sizes = new BigUint64Array(4);
+            // @ts-expect-error new cannot allocate the fundamental Leaf the method fills in
+            node.loadLeaf();
+            export { isConnected };`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+    });
+
+    it("declares opaque pointer aliases that generated signatures reference", async () => {
+        using directory = createProject();
+        const libraries = ["Gst-1.0"];
+        const girPath = resolveGirPath(undefined, directory.path);
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries, girPath, gi });
+        const consumer = `import { Clock, type ClockID, type ClockTime } from "@gtkx/gi/gst";
+            declare const id: ClockID;
+            const time: ClockTime = Clock.idGetTime(id);
+            // @ts-expect-error a clock ID is an opaque handle, not an address
+            Clock.idGetTime(0x1234n);
+            // @ts-expect-error a clock ID is an opaque handle
+            Clock.idGetTime("id");
+            export { time };`;
+        expect(diagnostics(directory.path, consumer)).toEqual([]);
+        const reference = loadApiReference({ libraries, girPath, resolveFrom: directory.path });
+        expect(reference.lookup("Gst.ClockID")).toMatchObject({ outcome: "page" });
+    });
+
+    it("names enumeration and flags types that consumer declarations infer", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { ApplicationFlags, FileType } from "@gtkx/gi/gio";
+            export const fileType = FileType.REGULAR;
+            export const flags = ApplicationFlags.HANDLES_OPEN;
+            export const defaults = { fileType: FileType.DIRECTORY, flags: ApplicationFlags.NON_UNIQUE };`;
+        expect(diagnostics(directory.path, consumer, { declaration: true })).toEqual([]);
+    });
+
+    it("emits declarations for exported classes that declare signals with withSignals", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Gio-2.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const consumer = `import { Application } from "@gtkx/gi/gio";
+            import { Object as GObject, TYPE_INT } from "@gtkx/gi/gobject";
+            import { registerClass, withSignals } from "@gtkx/runtime";
+            class CounterBase extends withSignals(GObject, {
+                "cycle-completed": { paramTypes: [TYPE_INT] },
+                "source-changed": { paramTypes: [GObject] },
+            }) {
+                tick(cycles: number): void {
+                    this.emit("cycle-completed", cycles);
+                    // @ts-expect-error unknown signal
+                    this.emit("cycle-complete", cycles);
+                }
+            }
+            export const Counter = registerClass(CounterBase, { typeName: "ConsumerExportedCounter" });
+            export class ServiceBase extends withSignals(Application, { ticked: { paramTypes: [TYPE_INT] } }) {
+                tick(): void {
+                    this.emit("ticked", 1);
+                    this.emit("activate");
+                }
+            }
+            export const Service = registerClass(ServiceBase, {
+                typeName: "ConsumerExportedService",
+                signals: { "owner-changed": { paramTypes: [Application], returnType: GObject } },
+            });
+            new Counter().connect("cycle-completed", () => {});
+            new Service({ applicationId: "org.example.Service" }).on("ticked", () => {});`;
+        expect(diagnostics(directory.path, consumer, { declaration: true })).toEqual([]);
+    });
+
+    it("finds GIR files in the gir-1.0 directory under the introspection libdir", async () => {
+        using directory = createProject();
+        const bin = join(directory.path, "bin");
+        const libdir = join(directory.path, "lib", "multiarch");
+        mkdirSync(bin);
+        mkdirSync(join(libdir, "gir-1.0"), { recursive: true });
+        writeFileSync(
+            join(bin, "pkg-config"),
+            `#!${process.execPath}\nimport { execFileSync } from "node:child_process";\nconst args = process.argv.slice(2);\nprocess.stdout.write(args[0] === "--variable=libdir" ? ${JSON.stringify(libdir)} : execFileSync(${JSON.stringify(resolveExecutable("pkg-config"))}, args, { encoding: "utf8" }));\n`,
+            { mode: 0o755 },
+        );
+        writeFileSync(
+            join(libdir, "gir-1.0", "Multiarch-1.0.gir"),
+            `<?xml version="1.0"?>
+             <repository version="1.2" xmlns="http://www.gtk.org/introspection/core/1.0"
+               xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0">
+               <include name="GObject" version="2.0"/>
+               <namespace name="Multiarch" version="1.0" shared-library="libgio-2.0.so.0" c:prefix="G">
+                 <class name="Cancellable" parent="GObject.Object" glib:type-name="GCancellable"
+                   glib:get-type="g_cancellable_get_type">
+                   <constructor name="new" c:identifier="g_cancellable_new">
+                     <return-value transfer-ownership="full"><type name="Cancellable"/></return-value>
+                   </constructor>
+                 </class>
+               </namespace>
+             </repository>`,
+        );
+        vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`);
+        onTestFinished(() => {
+            vi.unstubAllEnvs();
+        });
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["Multiarch-1.0"], girPath: resolveGirPath(undefined, directory.path), gi });
+        expect(
+            diagnostics(
+                directory.path,
+                `import { Cancellable } from "@gtkx/gi/multiarch"; export const cancellable: Cancellable = Cancellable.new();`,
+            ),
+        ).toEqual([]);
+    });
+
+    it("leaves library teardown to process exit", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await runCodegen({ libraries: ["GtkSource-5"], girPath: resolveGirPath(undefined, directory.path), gi });
+        const bootstrap = readFileSync(join(gi.linkDir, "gtksource", "bootstrap.js"), "utf8");
+        expect(bootstrap).toContain("init();");
+        expect(bootstrap).not.toContain("finalize");
+    });
+
+    it("rejects missing and malformed metadata without publishing a store", async () => {
+        using directory = createProject();
+        const { gi } = resolveStore(directory.path);
+        await expect(runCodegen({ libraries: ["Missing-1.0"], girPath: [directory.path], gi })).rejects.toThrow();
+        const metadata = join(directory.path, "Broken-1.0.gir");
+        mkdirSync(dirname(metadata), { recursive: true });
+        writeFileSync(metadata, "<repository><namespace>");
+        await expect(runCodegen({ libraries: ["Broken-1.0"], girPath: [directory.path], gi })).rejects.toThrow();
+    });
+});
+
+describe("built-in element reference", () => {
+    let outDir = "";
+
+    aroundAll(async (runSuite) => {
+        using directory = createProject();
+        outDir = join(directory.path, "reference");
+        writeDocs({
+            ...(await readBuiltinElementsForDocs()),
+            libraries: ["Adw-1"],
+            girPath: resolveGirPath(undefined, directory.path),
+            resolveFrom: directory.path,
+            outDir,
+        });
+        await runSuite();
+    });
+
+    const page = (namespace: string, name: string) => readFileSync(join(outDir, namespace, `${name}.md`), "utf8");
+    const block = (namespace: string, name: string, prop: string) =>
+        page(namespace, name).split(`### \`${prop}\``)[1]?.split("### ")[0];
+
+    it("documents the children slot of parent-created elements in place of their construct-only props", () => {
+        expect(page("adw", "layout")).toContain("### `children`");
+        expect(page("adw", "layout")).not.toContain("### `content`");
+        expect(page("adw", "view-stack-page")).toContain("### `children`");
+        expect(page("adw", "view-stack-page")).not.toContain("### `child`\n");
+        expect(page("adw", "layout-slot")).toContain("### `id`");
+        expect(page("adw", "layout-slot")).not.toContain("### `children`");
+    });
+
+    it("documents a configured prop that replaces an omitted construct-only prop of a parent-created element", () => {
+        expect(page("gtk", "notebook-page")).toContain("### `tab`");
+        expect(page("gtk", "notebook-page")).not.toContain("### `menu`");
+    });
+
+    it("marks configured construct-only props as construct-only", () => {
+        expect(block("gio", "menu-item", "label")).toContain("construct-only");
+        expect(block("gio", "menu-item", "action")).toContain("construct-only");
+        expect(block("gio", "menu-item", "section")).not.toContain("construct-only");
+        expect(block("gtk", "shortcut-trigger", "accelerator")).toContain("construct-only");
+    });
+
+    it("describes configured prop types with their public names and fields", () => {
+        expect(block("gtk", "level-bar", "offsets")).toContain(
+            "- `name: string`: Style class applied to the bar's blocks",
+        );
+        expect(block("gtk", "level-bar", "offsets")).toContain("- `value?: number`: Upper bound of that interval");
+        expect(block("gtk", "constraint-layout", "vfl")).toContain("- `views?: Map<string, Gtk.ConstraintTarget>`");
+        expect(block("gio", "menu", "items")).toContain("- `submenu?: MenuItem[]`");
+        expect(block("gio", "menu", "items")).toContain("- `hiddenWhen?:");
+        expect(block("gtk", "widget", "style")).not.toContain("- `");
+        expect(block("adw", "alert-dialog", "responses")).toContain("- `appearance?: Adw.ResponseAppearance`");
+        expect(block("gtk", "widget", "textDirection")).toContain("`Gtk.TextDirection | null | undefined`");
+    });
+
+    it("renders GIR enumeration member links with the emitted member names", () => {
+        expect(page("adw", "toast-overlay")).toContain("uses the `Gtk.AccessibleRole.GROUP` role");
+        expect(page("adw", "toast-overlay")).not.toContain("`Gtk.AccessibleRole.group`");
+    });
+
+    it("documents element constructors and defaults as the declarations type them", () => {
+        expect(page("gtk", "overlay")).toContain("new(): Gtk.Overlay");
+        expect(page("adw", "timed-animation")).toMatch(/new\([^)]*\): Adw\.TimedAnimation/);
+        expect(page("gtk", "range")).toContain("default `1.7976931348623157e+308`");
+        expect(page("gtk", "aspect-frame")).toContain("default `0.5`");
+        expect(page("gtk", "progress-bar")).toContain("default `Gtk.Orientation.HORIZONTAL`");
+        expect(page("gtk", "font-chooser-widget")).toContain(
+            "default `Gtk.FontChooserLevel.STYLE | Gtk.FontChooserLevel.SIZE`",
+        );
+    });
+
+    it("documents parent-owned props as elements that configure the parent's instance", () => {
+        expect(block("adw", "application", "styleManager")).toContain("`ReactElement`");
+        expect(block("adw", "application", "styleManager")).toContain("configures the instance the parent owns");
+    });
+
+    it("documents the default prop of a controlled prop beside it", () => {
+        expect(block("gtk", "entry", "defaultText")).toContain("`string`");
+        expect(block("gtk", "entry", "defaultText")).toContain("from `GtkEditable`");
+        expect(page("adw", "spin-row")).toContain("### `defaultValue`");
+        expect(page("gtk", "window")).toContain("### `defaultVisible`");
+        expect(page("gtk", "popover")).toContain("### `defaultVisible`");
+    });
+});

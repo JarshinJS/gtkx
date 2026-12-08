@@ -1,9 +1,10 @@
 import { errorCode, errorMessage, normalizeError } from "@gtkx/utils";
 import { existsSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { createStagingDir, sweepStrandedDirs } from "./staging.js";
+import { createStagingDir } from "./staging.js";
+import { transpileModules } from "./store/transpile.js";
 
 type ProjectFile = {
     fileName: string;
@@ -22,6 +23,7 @@ type ProjectContext = {
 
 type CompileProjectParams = ProjectContext & {
     compilerOptions: Record<string, unknown>;
+    resolveFrom: string;
 };
 
 type EmitModulesParams = {
@@ -41,6 +43,7 @@ type FailedProjectInput = {
     error: unknown;
 };
 
+/** The compiler options codegen compiles generated modules with. */
 const BASE_COMPILER_OPTIONS = {
     module: "esnext",
     moduleResolution: "bundler",
@@ -48,7 +51,6 @@ const BASE_COMPILER_OPTIONS = {
     lib: ["esnext"],
     jsx: "react-jsx",
     jsxImportSource: "react",
-    customConditions: ["source"],
     strict: true,
     exactOptionalPropertyTypes: true,
     noUncheckedIndexedAccess: true,
@@ -76,25 +78,24 @@ const DECLARATION_EMIT = {
 };
 
 const MODULE_EMIT = {
-    removeComments: true,
+    removeComments: false,
 };
+
+const PURE_ANNOTATION_TEXT = "@__PURE__";
+const PURE_ANNOTATION_COMMENT = ` ${PURE_ANNOTATION_TEXT} `;
 
 const DECLARATION_OPTIONS = ts.convertCompilerOptionsFromJson(
     { ...BASE_COMPILER_OPTIONS, ...DECLARATION_EMIT },
     ".",
 ).options;
 
-const MODULE_OPTIONS = ts.convertCompilerOptionsFromJson(
-    { ...BASE_COMPILER_OPTIONS, ...MODULE_EMIT },
-    ".",
-).options;
+const MODULE_OPTIONS = ts.convertCompilerOptionsFromJson({ ...BASE_COMPILER_OPTIONS, ...MODULE_EMIT }, ".").options;
 
 const TS_EXTENSION_PATTERN = /\.tsx?$/;
 const DECLARATION_EXTENSION = ".d.ts";
 const JAVASCRIPT_EXTENSION = ".js";
 const CHECK_DIR = ".gtkx-check";
 const FAILED_CHECK_DIR = `${CHECK_DIR}.failed`;
-const LEGACY_CHECK_PREFIX = `${CHECK_DIR}-`;
 const ESM_SCOPE_MANIFEST = `${JSON.stringify({ type: "module" }, null, 4)}\n`;
 
 const FORMAT_HOST: ts.FormatDiagnosticsHost = {
@@ -203,17 +204,20 @@ const originLines = (diagnosed: DiagnosedFile[], files: ProjectFile[]): string[]
         ([origin, generated]) => `Generated from ${origin}: ${[...generated].join(", ")}`,
     );
 
-const diagnosticError = (params: ProjectContext, diagnostics: ts.Diagnostic[]): Error => {
-    const diagnosed = projectDiagnosticFiles(diagnostics, params.projectDir);
-    const { label } = params;
-
-    if (diagnosed.length === 0) {
-        return new Error(`Compiling ${label} failed:\n${ts.formatDiagnostics(diagnostics, FORMAT_HOST).trim()}`);
-    }
-
+const diagnosedError = (params: ProjectContext, diagnosed: DiagnosedFile[]): Error => {
     const lines = [...diagnosed.map((entry) => entry.text), ...originLines(diagnosed, params.files)];
 
-    return new Error(`Compiling ${label} found ${String(diagnosed.length)} error(s):\n${lines.join("\n")}`);
+    return new Error(`Compiling ${params.label} failed:\n${lines.join("\n")}`);
+};
+
+const diagnosticError = (params: ProjectContext, diagnostics: ts.Diagnostic[]): Error => {
+    const diagnosed = projectDiagnosticFiles(diagnostics, params.projectDir);
+
+    if (diagnosed.length === 0) {
+        return new Error(`Compiling ${params.label} failed:\n${ts.formatDiagnostics(diagnostics, FORMAT_HOST).trim()}`);
+    }
+
+    return diagnosedError(params, diagnosed);
 };
 
 const keepFailedProject = (input: FailedProjectInput): Error => {
@@ -232,10 +236,45 @@ const keepFailedProject = (input: FailedProjectInput): Error => {
     });
 };
 
+const projectCompilerPaths = (params: CompileProjectParams): ts.MapLike<string[]> | undefined => {
+    const configFile = ts.findConfigFile(params.resolveFrom, (path) => ts.sys.fileExists(path));
+
+    if (configFile === undefined) {
+        return undefined;
+    }
+
+    const config = ts.getParsedCommandLineOfConfigFile(
+        configFile,
+        {},
+        {
+            ...ts.sys,
+            onUnRecoverableConfigFileDiagnostic: (diagnostic) => {
+                throw diagnosticError(params, [diagnostic]);
+            },
+        },
+    );
+    if (config?.options.paths === undefined) {
+        return undefined;
+    }
+
+    const paths = config.options.paths;
+    const compilerOptions: Readonly<Record<string, unknown>> = config.options;
+    const configuredBase = compilerOptions.baseUrl ?? compilerOptions.pathsBasePath;
+    const base = typeof configuredBase === "string" ? configuredBase : dirname(configFile);
+
+    return Object.fromEntries(
+        Object.entries(paths).map(([name, targets]) => [name, targets.map((target) => resolve(base, target))]),
+    );
+};
+
 const runProgram = (params: CompileProjectParams): ts.Diagnostic[] => {
     const parsed = ts.parseJsonConfigFileContent(
         {
-            compilerOptions: { ...BASE_COMPILER_OPTIONS, ...params.compilerOptions },
+            compilerOptions: {
+                ...BASE_COMPILER_OPTIONS,
+                paths: projectCompilerPaths(params),
+                ...params.compilerOptions,
+            },
             files: params.files.map((file) => `./${file.fileName}`),
         },
         ts.sys,
@@ -266,11 +305,52 @@ const transpileOptions = (compilerOptions: ts.CompilerOptions, fileName: string)
     reportDiagnostics: true,
 });
 
+const transpileDeclaration = (module: SourceModule, shouldRemoveComments = false): ts.TranspileOutput =>
+    ts.transpileDeclaration(
+        module.source,
+        transpileOptions({ ...DECLARATION_OPTIONS, removeComments: shouldRemoveComments }, module.fileName),
+    );
+
+const isPureAnnotated = (text: string, node: ts.Node): boolean =>
+    ts.isCallExpression(node) &&
+    node.pos >= 0 &&
+    (ts.getLeadingCommentRanges(text, node.pos) ?? []).some((range) =>
+        text.slice(range.pos, range.end).includes(PURE_ANNOTATION_TEXT),
+    );
+
+const dropCommentsExceptPureAnnotations = (): ts.TransformerFactory<ts.SourceFile> => (context) => (sourceFile) => {
+    const { text } = sourceFile;
+
+    const visit = (node: ts.Node): ts.Node => {
+        const isPure = isPureAnnotated(text, node);
+        const visited = ts.visitEachChild(node, visit, context);
+        ts.setEmitFlags(visited, ts.EmitFlags.NoLeadingComments | ts.EmitFlags.NoTrailingComments);
+
+        if (isPure) {
+            ts.addSyntheticLeadingComment(
+                visited,
+                ts.SyntaxKind.MultiLineCommentTrivia,
+                PURE_ANNOTATION_COMMENT,
+                false,
+            );
+        }
+
+        return visited;
+    };
+
+    return ts.visitEachChild(sourceFile, visit, context);
+};
+
 const emitModule = (module: SourceModule, projectDir: string): ts.Diagnostic[] => {
     const fileName = join(projectDir, module.fileName);
-    const declaration = ts.transpileDeclaration(module.source, transpileOptions(DECLARATION_OPTIONS, fileName));
-    const javascript = ts.transpileModule(module.source, transpileOptions(MODULE_OPTIONS, fileName));
-    const diagnostics = [...declaration.diagnostics ?? [], ...javascript.diagnostics ?? []];
+    const declaration = transpileDeclaration({ ...module, fileName });
+
+    const javascript = ts.transpileModule(module.source, {
+        ...transpileOptions(MODULE_OPTIONS, fileName),
+        transformers: { after: [dropCommentsExceptPureAnnotations()] },
+    });
+
+    const diagnostics = [...(declaration.diagnostics ?? []), ...(javascript.diagnostics ?? [])];
 
     if (diagnostics.length > 0) {
         return diagnostics;
@@ -283,6 +363,16 @@ const emitModule = (module: SourceModule, projectDir: string): ts.Diagnostic[] =
 };
 
 const emitModules = (params: EmitModulesParams): void => {
+    const diagnosed = transpileModules(params);
+
+    if (diagnosed !== undefined) {
+        if (diagnosed.length > 0) {
+            throw diagnosedError(params, diagnosed);
+        }
+
+        return;
+    }
+
     const diagnostics: ts.Diagnostic[] = [];
 
     for (const module of params.files) {
@@ -309,16 +399,9 @@ const compileProject = (params: CompileProjectParams): void => {
     }
 };
 
-const stageCheckProject = (checkRoot: string): string => {
-    const projectDir = createStagingDir(join(checkRoot, CHECK_DIR));
-    sweepStrandedDirs(checkRoot, LEGACY_CHECK_PREFIX);
-
-    return projectDir;
-};
-
 const checkModules = (params: { modules: SourceModule[]; resolveFrom: string; label: string }): void => {
     const checkRoot = join(params.resolveFrom, "node_modules");
-    const projectDir = stageCheckProject(checkRoot);
+    const projectDir = createStagingDir(join(checkRoot, CHECK_DIR));
     const keepAt = join(checkRoot, FAILED_CHECK_DIR);
 
     try {
@@ -330,6 +413,7 @@ const checkModules = (params: { modules: SourceModule[]; resolveFrom: string; la
 
         compileProject({
             projectDir,
+            resolveFrom: params.resolveFrom,
             files: params.modules,
             compilerOptions: CHECK_OPTIONS,
             label: params.label,
@@ -342,4 +426,12 @@ const checkModules = (params: { modules: SourceModule[]; resolveFrom: string; la
     rmSync(keepAt, { recursive: true, force: true });
 };
 
-export { checkModules, emitModules, keepFailedProject, type SourceModule };
+export {
+    BASE_COMPILER_OPTIONS,
+    checkModules,
+    emitModules,
+    keepFailedProject,
+    transpileDeclaration,
+    type DiagnosedFile,
+    type SourceModule,
+};

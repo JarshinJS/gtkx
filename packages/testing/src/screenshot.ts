@@ -9,6 +9,7 @@ import { getConfig } from "./config.js";
 import { now } from "./timers.js";
 import { descendants } from "./traversal.js";
 import { waitFor } from "./wait-for.js";
+import { requireWidget } from "./widget-target.js";
 import { activeToplevel, mappedToplevels } from "./window-state.js";
 
 type FrameProbe = {
@@ -23,13 +24,23 @@ type CaptureState = {
     failure: CaptureFailure | null;
 };
 
-type CaptureResult =
-    { status: "captured"; result: ScreenshotResult } |
-    { status: "failed"; failure: CaptureFailure };
+type CaptureResult = { status: "captured"; result: ScreenshotResult } | { status: "failed"; failure: CaptureFailure };
 
-type CaptureOutcome =
-    { status: "captured"; result: ScreenshotResult } |
-    { status: "stalled"; failure: CaptureFailure };
+type CaptureOutcome = { status: "captured"; result: ScreenshotResult } | { status: "stalled"; failure: CaptureFailure };
+
+type BackgroundSnapshot = {
+    renderBackground(...args: [context: object, x: number, y: number, width: number, height: number]): void;
+};
+
+type StyledWidget = {
+    getStyleContext(): object;
+};
+
+type RenderSize = {
+    scale: number;
+    width: number;
+    height: number;
+};
 
 const DEFAULT_SCREENSHOT_INTERVAL = 10;
 const PRESENTATION_PROBE_MS = 250;
@@ -42,14 +53,11 @@ const NOT_PRESENTING_MESSAGE =
 const EMPTY_WIDGET_HINT =
     "The display is presenting frames to this window, so the widget itself is empty: it painted nothing.";
 
-const OTHER_FAILURE_HINT =
-    "The display is presenting frames to this window, so the capture failed for another reason.";
+const OTHER_FAILURE_HINT = "The display is presenting frames to this window, so the capture failed for another reason.";
 
 const NOTHING_ON_SCREEN_MESSAGE = "Nothing is on screen to capture: no toplevel window is mapped";
 
-const bytesToBase64 = (bytes: Uint8Array | number[]): string => {
-    return Buffer.from(bytes).toString("base64");
-};
+const bytesToBase64 = (bytes: Uint8Array | number[]): string => Buffer.from(bytes).toString("base64");
 
 const describeWidgetState = (widget: Gtk.Widget): string =>
     `realized=${String(widget.getRealized())} mapped=${String(widget.getMapped())} ` +
@@ -67,18 +75,72 @@ const getMappedPopovers = (widget: Gtk.Widget): Gtk.Popover[] => {
     return popovers;
 };
 
+const getOriginInParentNative = (popover: Gtk.Popover, parentNative: Gtk.Native): Graphene.Point | null => {
+    const surface = popover.getSurface();
+
+    if (!(surface instanceof Gdk.Popup)) {
+        return null;
+    }
+
+    const [offsetX, offsetY] = popover.getSurfaceTransform();
+    const [parentOffsetX, parentOffsetY] = parentNative.getSurfaceTransform();
+
+    return new Graphene.Point({
+        x: surface.getPositionX() + offsetX - parentOffsetX,
+        y: surface.getPositionY() + offsetY - parentOffsetY,
+    });
+};
+
+const getOriginInNative = (popover: Gtk.Popover, native: Gtk.Native): Graphene.Point | null => {
+    const parentNative = popover.getParent()?.getNative() ?? null;
+
+    if (parentNative === null) {
+        return null;
+    }
+
+    const origin = getOriginInParentNative(popover, parentNative);
+
+    if (origin === null || parentNative === native) {
+        return origin;
+    }
+
+    const parentOrigin = parentNative instanceof Gtk.Popover ? getOriginInNative(parentNative, native) : null;
+
+    return parentOrigin === null
+        ? null
+        : new Graphene.Point({ x: parentOrigin.x + origin.x, y: parentOrigin.y + origin.y });
+};
+
+/**
+ * Locates a popover from its popup surface. `Gtk.Widget.computeBounds` across surfaces returns the popup's
+ * position in its parent surface, which ignores the parent's shadow margin and, for a nested popover, where
+ * the parent popover is.
+ */
+const getOriginInTarget = (popover: Gtk.Popover, target: Gtk.Widget): Graphene.Point | null => {
+    const native = target.getNative();
+    const origin = native === null ? null : getOriginInNative(popover, native);
+
+    if (origin === null || !(native instanceof Gtk.Widget)) {
+        return null;
+    }
+
+    const [hasPoint, point] = native.computePoint(target, origin);
+
+    return hasPoint ? point : null;
+};
+
 const appendPopover = (snapshot: Gtk.Snapshot, target: Gtk.Widget, popover: Gtk.Popover): void => {
-    const [hasBounds, bounds] = popover.computeBounds(target);
+    const origin = getOriginInTarget(popover, target);
     const paintable = new Gtk.WidgetPaintable({ widget: popover });
     const width = paintable.getIntrinsicWidth();
     const height = paintable.getIntrinsicHeight();
 
-    if (!hasBounds || width <= 0 || height <= 0) {
+    if (origin === null || width <= 0 || height <= 0) {
         return;
     }
 
     snapshot.save();
-    snapshot.translate(new Graphene.Point({ x: bounds.origin.x, y: bounds.origin.y }));
+    snapshot.translate(origin);
     paintable.snapshot(snapshot, width, height);
     snapshot.restore();
 };
@@ -181,16 +243,43 @@ const getChildrenNode = (widget: Gtk.Widget, scale: number): Gsk.RenderNode | nu
     return snapshot.toNode();
 };
 
-const getRenderNode = (widget: Gtk.Widget, scale: number, width: number, height: number): Gsk.RenderNode | null => {
-    const presented = getPaintableNode(widget, scale, width, height);
+const addWindowBackground = (
+    widget: Gtk.Widget,
+    node: Gsk.RenderNode,
+    { scale, width, height }: RenderSize,
+): Gsk.RenderNode => {
+    if (!(widget instanceof Gtk.Window)) {
+        return node;
+    }
 
-    if (presented) {
-        return presented;
+    const snapshot = new Gtk.Snapshot();
+    const backgroundSnapshot: BackgroundSnapshot = snapshot;
+    const styledWidget: StyledWidget = widget;
+    snapshot.save();
+    snapshot.scale(scale, scale);
+    backgroundSnapshot.renderBackground(styledWidget.getStyleContext(), 0, 0, width, height);
+    snapshot.restore();
+    snapshot.appendNode(node);
+
+    return snapshot.toNode() ?? node;
+};
+
+const getFallbackNode = (widget: Gtk.Widget, size: RenderSize): Gsk.RenderNode | null => {
+    const content = getChildrenNode(widget, size.scale);
+
+    return content === null ? null : addWindowBackground(widget, content, size);
+};
+
+const getRenderNode = (widget: Gtk.Widget, scale: number, width: number, height: number): Gsk.RenderNode | null => {
+    const content = getPaintableNode(widget, scale, width, height);
+
+    if (content) {
+        return content;
     }
 
     allocateRoot(widget);
 
-    return getPaintableNode(widget, scale, width, height) ?? getChildrenNode(widget, scale);
+    return getPaintableNode(widget, scale, width, height) ?? getFallbackNode(widget, { scale, width, height });
 };
 
 const renderToPng = (widget: Gtk.Widget, node: Gsk.RenderNode, width: number, height: number): ScreenshotResult => {
@@ -290,20 +379,20 @@ const captureUntilPaintable = (
 };
 
 /**
- * Captures a PNG snapshot of a widget, retrying until it has a paintable size,
- * and writes the image to `options.path` when one is given, creating any
- * missing parent directories. Popovers open inside the widget render on their
- * own surfaces, so they are composited into the image at their on-screen
- * positions. A display that never presents a frame leaves GTK without a cached
- * render node, so the widget's contents are then snapshotted directly; when
- * even that yields nothing, the failure names the display instead of blaming
- * the widget.
+ * Captures a widget as PNG, retrying until it has a paintable size. Writes to `options.path`
+ * when supplied, creating missing parent directories.
  *
- * @param widget The widget to render to an image.
- * @param options Optional scale, timeout, retry interval, and output path.
- * @returns The base64-encoded PNG data along with its mime type and dimensions.
+ * @remarks
+ * Open popovers are composited at their on-screen positions. If the display has not presented
+ * a frame, captures widget contents directly instead of using GTK's cached render node.
+ * If that also fails, the error identifies the display's presentation failure.
+ *
+ * @param target Widget to capture.
+ * @param options Scale, timeout, retry interval, and output path.
+ * @returns Base64-encoded PNG data, MIME type, and dimensions.
  */
-const screenshot = async (widget: Gtk.Widget, options?: ScreenshotOptions): Promise<ScreenshotResult> => {
+const screenshot = async (target: Gtk.Accessible, options?: ScreenshotOptions): Promise<ScreenshotResult> => {
+    const widget = requireWidget(target);
     const scale = options?.scale ?? 1;
 
     if (!Number.isFinite(scale) || scale <= 0) {

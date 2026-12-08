@@ -1,94 +1,62 @@
+import { sanitizeTypeIdentifier } from "@gtkx/utils";
 import type { ParseContext, TypeId } from "./type-id.js";
 import { documentedFromNode, type GirAnnotations } from "./annotations.js";
 import { callbackFromNode, type GirCallback } from "./callback.js";
 import { classFromNode, type GirClass } from "./class.js";
 import { enumFromNode, type GirEnum } from "./enum.js";
 import { functionFromNode, type GirFunction } from "./function.js";
-import { attr, getChild, getChildren, nameAttr, type RawNode } from "./parse.js";
+import { PARAMETER_OPAQUE_HANDLE_OVERRIDES, RETURN_OPAQUE_HANDLE_OVERRIDES } from "./opaque-handle-overrides.js";
+import { attr, getChildren, nameAttr, rawAttr, type RawNode } from "./parse.js";
 import { type GirRecord, isVtableRecord, recordFromNode } from "./record.js";
-import { typeRefFromNode } from "./type-ref.js";
+import { splitOptionalNamespace, typeCTypeFromNode, typeRefFromNode } from "./type-ref.js";
 
-/** A compile-time constant declared by a namespace. */
 type GirConstant = {
-    /** Local name within the namespace. */
     name: string;
-    /** Documentation text carried by the GIR node. */
     doc: string | undefined;
-    /** Release and deprecation annotations GIR carries on the constant. */
     annotations: GirAnnotations;
-    /** Literal as written in the GIR, still to be interpreted according to {@link GirConstant.type}. */
     value: string;
-    /** Type of the constant, unresolved until looked up in the library's type tables. */
     type: TypeId | undefined;
+    cType: string | undefined;
 };
 
-/** A named alias for another type. */
 type GirAlias = {
-    /** Local name within the namespace. */
     name: string;
-    /** Documentation text carried by the GIR node. */
     doc: string | undefined;
-    /** Release and deprecation annotations GIR carries on the alias. */
     annotations: GirAnnotations;
-    /** C typedef name introduced by the alias. */
     cType: string | undefined;
-    /** Type the alias stands for, unresolved until looked up in the library's type tables. */
     target: TypeId | undefined;
-    /** C type name of the target, which decides how the alias marshals. */
     targetCType: string | undefined;
 };
 
-/** Everything one GIR namespace declares, keyed into the library that parsed it. */
 type GirNamespace = {
-    /** Identifier of the namespace's type table within its library. */
     id: number;
-    /** Namespace name as it appears in the GIR, such as `Gtk`. */
     name: string;
-    /** Path of the `.gir` file the namespace was parsed from, named by every diagnostic the namespace causes. */
     girFile: string;
-    /** The `shared-library` attribute verbatim: the objects to load symbols from, separated by commas. */
     sharedLibrary: string | undefined;
-    /** Prefixes stripped off C identifiers to derive export names, such as `gtk`. */
+    searchedTypelibs: string[] | undefined;
     cSymbolPrefixes: string[];
-    /** GObject classes declared by the namespace. */
+    includes: string[];
     classes: GirClass[];
-    /** GObject interfaces declared by the namespace. */
     interfaces: GirClass[];
-    /** Structs and unions declared by the namespace. */
     records: GirRecord[];
-    /** Enumerations and bitfields declared by the namespace. */
     enums: GirEnum[];
-    /** Callback types declared by the namespace. */
     callbacks: GirCallback[];
-    /** Free functions declared by the namespace. */
     functions: GirFunction[];
-    /** Compile-time values, emitted as module-level `const` bindings. */
     constants: GirConstant[];
-    /** Typedefs, emitted as TypeScript type aliases and resolvable as types themselves. */
     aliases: GirAlias[];
 };
 
-/** Another namespace a GIR repository depends on. */
 type NamespaceInclude = {
-    /** Name of the included namespace, such as `Gio`. */
     name: string;
-    /** Version of the included namespace, such as `2.0`. */
     version: string;
 };
 
-/** A namespace's declaration and dependencies, read before its body is parsed. */
 type NamespaceHeader = {
-    /** Namespace name as it appears in the GIR, such as `Gtk`. */
     name: string;
-    /** Path of the `.gir` file the header was read from. */
     girFile: string;
-    /** The `shared-library` attribute verbatim: the objects to load symbols from, separated by commas. */
     sharedLibrary: string | undefined;
-    /** Prefixes stripped off C identifiers to derive export names, such as `gtk`. */
     cSymbolPrefixes: string[];
-    /** Namespaces this repository includes, each of which is parsed in turn. */
     includes: NamespaceInclude[];
-    /** The `<namespace>` node whose children hold the declarations. */
     namespaceNode: RawNode;
 };
 
@@ -116,12 +84,17 @@ const parseNamespaceHeader = (repositoryNode: RawNode, path: string): NamespaceH
     };
 };
 
-const createNamespaceShell = (header: NamespaceHeader, id: number): GirNamespace => ({
+const createNamespaceShell = (
+    header: NamespaceHeader,
+    id: number,
+    library: Pick<GirNamespace, "sharedLibrary" | "searchedTypelibs">,
+): GirNamespace => ({
     id,
     name: header.name,
     girFile: header.girFile,
-    sharedLibrary: header.sharedLibrary,
+    ...library,
     cSymbolPrefixes: header.cSymbolPrefixes,
+    includes: header.includes.map((include) => include.name),
     classes: [],
     interfaces: [],
     records: [],
@@ -131,6 +104,25 @@ const createNamespaceShell = (header: NamespaceHeader, id: number): GirNamespace
     constants: [],
     aliases: [],
 });
+
+const aliasFromNode = (node: RawNode, context: ParseContext): GirAlias => {
+    const cType = attr(node, "c:type");
+
+    return {
+        ...documentedFromNode(node),
+        cType,
+        target: cType === "GType" ? context.addPrimitive("gtype") : typeRefFromNode(node, context),
+        targetCType: typeCTypeFromNode(node),
+    };
+};
+
+const opaqueHandleAliases = (namespace: string, context: ParseContext): GirAlias[] =>
+    [...new Set([...RETURN_OPAQUE_HANDLE_OVERRIDES.values(), ...PARAMETER_OPAQUE_HANDLE_OVERRIDES.values()])]
+        .map(splitOptionalNamespace)
+        .filter(([owner]) => owner === namespace)
+        .map(([, name]) =>
+            aliasFromNode({ "@_name": name, type: { "@_name": "gpointer", "@_c:type": "gpointer" } }, context),
+        );
 
 const populateNamespaceBody = (shell: GirNamespace, namespaceNode: RawNode, context: ParseContext): void => {
     shell.classes = getChildren(namespaceNode, "class").map((klass) => classFromNode(klass, false, context));
@@ -142,16 +134,15 @@ const populateNamespaceBody = (shell: GirNamespace, namespaceNode: RawNode, cont
 
     shell.constants = getChildren(namespaceNode, "constant").map((constant) => ({
         ...documentedFromNode(constant),
-        value: attr(constant, "value") ?? "",
+        value: rawAttr(constant, "value") ?? "",
         type: typeRefFromNode(constant, context),
+        cType: typeCTypeFromNode(constant),
     }));
 
-    shell.aliases = getChildren(namespaceNode, "alias").map((alias) => ({
-        ...documentedFromNode(alias),
-        cType: attr(alias, "c:type"),
-        target: typeRefFromNode(alias, context),
-        targetCType: attr(getChild(alias, "type"), "c:type"),
-    }));
+    shell.aliases = [
+        ...getChildren(namespaceNode, "alias").map((alias) => aliasFromNode(alias, context)),
+        ...opaqueHandleAliases(shell.name, context),
+    ];
 };
 
 const splitPrefixes = (raw: string | undefined): string[] =>
@@ -169,11 +160,45 @@ const collectEnums = (namespaceNode: RawNode): GirEnum[] => [
     ...getChildren(namespaceNode, "bitfield").map((bitfield) => enumFromNode(bitfield, "bitfield")),
 ];
 
+/**
+ * The shared library a namespace's bindings load its functions from, as its GIR or typelib names it.
+ *
+ * @returns The library, or undefined when the namespace's typelib names none, as GObject Introspection's own GIRs for
+ * libraries such as Xlib do: codegen then binds none of the namespace's functions.
+ * @throws If neither the GIR nor a typelib names the library.
+ */
+const sharedLibraryOf = (namespace: GirNamespace): string | undefined => {
+    if (namespace.searchedTypelibs !== undefined) {
+        throw new Error(
+            `Cannot bind ${namespace.name}: its GIR at ${namespace.girFile} has no shared-library attribute, and no ` +
+                `typelib was found to name the library instead. Tried: ${namespace.searchedTypelibs.join(", ")}. ` +
+                "Install the library's typelib, or copy the GIR into a directory listed first in `girPath` and add " +
+                'shared-library="<the library\'s soname>" to its <namespace> element.',
+        );
+    }
+
+    return namespace.sharedLibrary;
+};
+
+const declaredTypeNames = (namespace: GirNamespace): Set<string> =>
+    new Set(
+        [
+            ...namespace.classes,
+            ...namespace.interfaces,
+            ...namespace.records,
+            ...namespace.enums,
+            ...namespace.callbacks,
+            ...namespace.aliases,
+        ].map((entry) => sanitizeTypeIdentifier(entry.name)),
+    );
+
 export {
+    declaredTypeNames,
     namespaceDirectory,
     parseNamespaceHeader,
     createNamespaceShell,
     populateNamespaceBody,
+    sharedLibraryOf,
     type GirConstant,
     type GirAlias,
     type GirNamespace,

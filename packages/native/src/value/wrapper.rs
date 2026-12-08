@@ -1,26 +1,121 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use glib::prelude::ObjectExt as _;
 use glib::translate::{Borrowed, from_glib_borrow};
 use napi::bindgen_prelude::*;
 use napi::{Env, sys};
 
-use crate::handle::surface;
+use crate::handle::{Handle, surface};
+use crate::host::callback_error::CallbackErrorScope;
 use crate::host::node_env;
 use crate::host::panic_handler::guard_ffi_boundary;
+use crate::host::release_queue::{self, Owner};
+use crate::value::roots;
+
+pub(crate) const BORROW_ROOT: &str = "wrapper-borrow";
 
 pub struct WrapperHandle {
     napi_ref: Cell<sys::napi_ref>,
     generation: Cell<u64>,
     wrapper_strong: Cell<bool>,
+    is_retained: Cell<bool>,
+    holds_toggle: Cell<bool>,
+    notification_id: usize,
+    handlers: RefCell<Vec<std::ffi::c_ulong>>,
+}
+
+struct WrapperBorrow {
+    id: usize,
+    owner: usize,
+    dependent: usize,
+    owner_handle: Handle,
+    dependent_handle: Handle,
+    clear: Handle,
+}
+
+impl WrapperBorrow {
+    fn clear(&self, env: &Env) -> Result<()> {
+        let _owner_lease = crate::api::native_result(
+            "clearing wrapper borrow",
+            self.owner_handle.acquire_lease(),
+        )?;
+        let _dependent_lease = crate::api::native_result(
+            "clearing wrapper borrow",
+            self.dependent_handle.acquire_lease(),
+        )?;
+        let owner = self.owner_handle.as_gobject_ptr().ok_or_else(|| {
+            Error::from_reason("The borrowed pointer owner is no longer a live GObject")
+        })?;
+        let clear = crate::api::native_result(
+            "clearing wrapper borrow",
+            self.clear.lifecycle_function_ptr(),
+        )?;
+        if let Some(wrapper) = unsafe { wrapper_value(env, owner) } {
+            roots::remove(*env, wrapper.into_unknown(env)?, BORROW_ROOT)?;
+        }
+        let clear = unsafe {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void)>(
+                clear,
+            )
+        };
+        unsafe { clear(owner.cast(), std::ptr::null_mut()) };
+
+        Ok(())
+    }
+}
+
+impl WrapperHandle {
+    pub(crate) fn is_reachable(&self) -> bool {
+        if self.napi_ref.get().is_null() {
+            return false;
+        }
+        let mut value = std::ptr::null_mut();
+        unsafe {
+            sys::napi_get_reference_value(
+                node_env::env().raw(),
+                self.napi_ref.get(),
+                &raw mut value,
+            );
+        }
+        !value.is_null()
+    }
+}
+
+pub(crate) unsafe fn track_handle(gobject: *mut glib::gobject_ffi::GObject, handle: &Handle) {
+    if let Some(wrapper) = unsafe { handle_qdata(gobject) } {
+        handle.track_wrapper(unsafe { wrapper.as_ref() });
+    }
 }
 
 thread_local! {
-    static LIVE_TOGGLE_REFS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static LIVE_TOGGLE_REFS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+    static WRAPPER_BORROWS: RefCell<HashMap<usize, WrapperBorrow>> = RefCell::new(HashMap::new());
+}
+
+static NEXT_NOTIFICATION: AtomicUsize = AtomicUsize::new(1);
+static NEXT_BORROW: AtomicUsize = AtomicUsize::new(1);
+static TOGGLE_OWNERS: LazyLock<Mutex<HashMap<usize, Arc<Owner>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn next_identity(counter: &AtomicUsize) -> usize {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("native identities exhausted")
+}
+
+fn register_toggle_owner() -> usize {
+    let id = next_identity(&NEXT_NOTIFICATION);
+    TOGGLE_OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id, release_queue::owner());
+    id
 }
 
 fn quark() -> glib::Quark {
@@ -37,8 +132,166 @@ unsafe fn handle_qdata(
     unsafe { borrow_object(gobject).qdata::<Rc<WrapperHandle>>(quark()) }
 }
 
+/// Whether `gobject` had a JavaScript wrapper that was garbage-collected and whose cleanup has not
+/// finished, including while that cleanup disposes the object.
+///
+/// # Safety
+///
+/// `gobject` must be live, on the thread `install` ran on.
+pub(crate) unsafe fn is_collected(gobject: *mut glib::gobject_ffi::GObject) -> bool {
+    unsafe { handle_qdata(gobject) }
+        .is_some_and(|handle| !unsafe { handle.as_ref() }.is_reachable())
+}
+
+/// Keeps the object's current wrapper alive for as long as native code references the object, as
+/// every wrapper JavaScript state is stored on must be. A wrapper installed without being retained
+/// is collected once JavaScript no longer references it.
+///
+/// # Safety
+///
+/// `gobject` must be live, on the thread `install` ran on.
+pub(crate) unsafe fn retain(gobject: *mut glib::gobject_ffi::GObject) {
+    let Some(handle) = (unsafe { handle_qdata(gobject) }) else {
+        return;
+    };
+    let handle = unsafe { handle.as_ref() };
+    if handle.is_retained.replace(true) || !handle.holds_toggle.get() {
+        return;
+    }
+    let strong = unsafe { borrow_object(gobject) }.ref_count() > 1;
+    apply_wrapper_level(handle, handle.napi_ref.get(), strong);
+}
+
+/// Records a signal handler connected through the object's current wrapper, so it is disconnected
+/// once that wrapper is collected, before the object is released, and retains the wrapper, whose
+/// JavaScript state holds the handler. Handlers that are no longer connected are forgotten as the
+/// record grows.
+///
+/// # Safety
+///
+/// `gobject` must be live, on the thread `install` ran on.
+pub(crate) unsafe fn add_handler(
+    gobject: *mut glib::gobject_ffi::GObject,
+    handler: std::ffi::c_ulong,
+) {
+    let Some(handle) = (unsafe { handle_qdata(gobject) }) else {
+        return;
+    };
+    unsafe { retain(gobject) };
+    let mut handlers = unsafe { handle.as_ref() }.handlers.borrow_mut();
+    if handlers.len() == handlers.capacity() {
+        handlers.retain(|&id| unsafe {
+            glib::gobject_ffi::g_signal_handler_is_connected(gobject, id) != 0
+        });
+    }
+    handlers.push(handler);
+}
+
+/// Disconnects the signal handlers connected through the wrapper `handle` describes.
+///
+/// # Safety
+///
+/// `gobject` must be live, on the thread `install` ran on.
+unsafe fn disconnect_handlers(gobject: *mut glib::gobject_ffi::GObject, handle: &WrapperHandle) {
+    for handler in handle.handlers.take() {
+        unsafe {
+            if glib::gobject_ffi::g_signal_handler_is_connected(gobject, handler) != 0 {
+                glib::gobject_ffi::g_signal_handler_disconnect(gobject, handler);
+            }
+        }
+    }
+}
+
+pub(crate) unsafe fn active_identity(gobject: *mut glib::gobject_ffi::GObject) -> Option<usize> {
+    let handle = unsafe { handle_qdata(gobject) }?;
+    let handle = unsafe { handle.as_ref() };
+
+    (!handle.napi_ref.get().is_null() && handle.generation.get() != 0 && handle.holds_toggle.get())
+        .then_some(handle.notification_id)
+}
+
+pub(crate) fn set_borrow(
+    owner: usize,
+    dependent: usize,
+    owner_handle: Handle,
+    dependent_handle: Handle,
+    clear: Handle,
+) {
+    let id = next_identity(&NEXT_BORROW);
+    WRAPPER_BORROWS.with_borrow_mut(|borrows| {
+        borrows.insert(
+            owner,
+            WrapperBorrow {
+                id,
+                owner,
+                dependent,
+                owner_handle,
+                dependent_handle,
+                clear,
+            },
+        );
+    });
+}
+
+pub(crate) fn clear_borrow(owner: usize) {
+    WRAPPER_BORROWS.with_borrow_mut(|borrows| {
+        borrows.remove(&owner);
+    });
+}
+
+pub(crate) fn retire_borrows() {
+    WRAPPER_BORROWS.with_borrow_mut(HashMap::clear);
+}
+
+fn borrow_ids(identity: usize) -> Vec<(usize, usize)> {
+    WRAPPER_BORROWS.with_borrow(|borrows| {
+        borrows
+            .iter()
+            .filter_map(|(&owner, borrow)| {
+                (owner == identity || borrow.dependent == identity).then_some((owner, borrow.id))
+            })
+            .collect()
+    })
+}
+
+fn take_borrow(owner: usize, id: usize) -> Option<WrapperBorrow> {
+    WRAPPER_BORROWS.with_borrow_mut(|borrows| {
+        if borrows.get(&owner)?.id != id {
+            return None;
+        }
+
+        borrows.remove(&owner)
+    })
+}
+
+fn release_borrows(identity: usize) -> bool {
+    for (owner, id) in borrow_ids(identity) {
+        let Some(borrow) = take_borrow(owner, id) else {
+            continue;
+        };
+        let mut succeeded = false;
+        if node_env::try_env().is_some() {
+            node_env::run_dispatch_scope(|| {
+                let env = node_env::env();
+                match borrow.clear(&env) {
+                    Ok(()) => succeeded = true,
+                    Err(error) => CallbackErrorScope::deliver(env, error),
+                }
+            });
+        }
+        if !succeeded {
+            WRAPPER_BORROWS.with_borrow_mut(|borrows| {
+                borrows.entry(borrow.owner).or_insert(borrow);
+            });
+            return false;
+        }
+    }
+
+    true
+}
+
 fn apply_wrapper_level(handle: &WrapperHandle, napi_ref: sys::napi_ref, strong: bool) {
-    if handle.wrapper_strong.replace(strong) == strong {
+    if napi_ref.is_null() || handle.wrapper_strong.replace(strong) == strong {
         return;
     }
     let mut count: u32 = 0;
@@ -91,19 +344,6 @@ pub unsafe fn wrapper_value(
     unsafe { Object::from_napi_value(env.raw(), raw_value) }.ok()
 }
 
-/// # Safety
-///
-/// `gobject` must be a non-null pointer to a live `GObject` that the caller holds a strong
-/// reference to for the duration of the call, and the call must happen on the thread `install` ran
-/// on, because the qdata it inspects holds a non-`Send` `Rc`.
-pub unsafe fn has_wrapper(gobject: *mut glib::gobject_ffi::GObject) -> bool {
-    unsafe { handle_qdata(gobject) }.is_some()
-}
-
-fn delete_reference(napi_ref: sys::napi_ref) {
-    unsafe { sys::napi_delete_reference(node_env::env().raw(), napi_ref) };
-}
-
 fn release_outgoing_ref(napi_ref: sys::napi_ref, was_strong: bool) {
     if napi_ref.is_null() || !was_strong {
         return;
@@ -112,48 +352,63 @@ fn release_outgoing_ref(napi_ref: sys::napi_ref, was_strong: bool) {
     unsafe { sys::napi_reference_unref(node_env::env().raw(), napi_ref, &raw mut count) };
 }
 
+/// Installs `napi_ref`'s wrapper on `gobject`. A retained wrapper stays alive for as long as native
+/// code references the object; any other wrapper is collected once JavaScript no longer references
+/// it, until [`retain`] retains it.
+///
 /// # Safety
 ///
 /// `gobject` must be a non-null pointer to a live `GObject`, and the caller must hold a strong
 /// reference to it across the call, as `g_object_add_toggle_ref` requires. `napi_ref` must be a
 /// live reference created in the Node environment installed on the current thread, with one
-/// reference count handed over to the wrapper: the caller must not delete it, `schedule_cleanup`
-/// does. The call must happen on the thread the Node environment is installed on, since it stores a
-/// non-`Send` `Rc` in the object's qdata and registers a toggle reference whose notify callback
-/// resyncs against this thread.
+/// reference count handed over to the wrapper when `is_retained` and none otherwise: the caller
+/// must not delete it, `schedule_cleanup` does. The call must happen on the thread the Node
+/// environment is installed on, since it stores a non-`Send` `Rc` in the object's qdata and
+/// registers a toggle reference whose notify callback resyncs against this thread.
 pub unsafe fn install(
     gobject: *mut glib::gobject_ffi::GObject,
     napi_ref: sys::napi_ref,
+    is_retained: bool,
 ) -> (Rc<WrapperHandle>, u64) {
     if let Some(nn) = unsafe { handle_qdata(gobject) } {
         let handle = unsafe { nn.as_ref() };
-        let generation = handle.generation.get() + 1;
-        let outgoing = handle.napi_ref.replace(napi_ref);
-        let outgoing_was_strong = handle.wrapper_strong.replace(true);
-        handle.generation.set(generation);
-        release_outgoing_ref(outgoing, outgoing_was_strong);
-        (Rc::clone(handle), generation)
-    } else {
-        let handle = Rc::new(WrapperHandle {
-            napi_ref: Cell::new(napi_ref),
-            generation: Cell::new(1),
-            wrapper_strong: Cell::new(true),
-        });
-        unsafe {
-            borrow_object(gobject).set_qdata::<Rc<WrapperHandle>>(quark(), Rc::clone(&handle));
+        if handle.holds_toggle.get() {
+            let generation = handle.generation.get() + 1;
+            let outgoing = handle.napi_ref.replace(napi_ref);
+            let outgoing_was_strong = handle.wrapper_strong.replace(is_retained);
+            handle.is_retained.set(is_retained);
+            handle.generation.set(generation);
+            release_outgoing_ref(outgoing, outgoing_was_strong);
+            unsafe { disconnect_handlers(gobject, handle) };
+            return (Rc::clone(handle), generation);
         }
-        LIVE_TOGGLE_REFS.with_borrow_mut(|live| {
-            live.insert(gobject as usize);
-        });
         unsafe {
-            glib::gobject_ffi::g_object_add_toggle_ref(
-                gobject,
-                Some(on_toggle_notify),
-                std::ptr::null_mut(),
-            );
+            drop(borrow_object(gobject).steal_qdata::<Rc<WrapperHandle>>(quark()));
         }
-        (handle, 1)
     }
+    let handle = Rc::new(WrapperHandle {
+        napi_ref: Cell::new(napi_ref),
+        generation: Cell::new(1),
+        wrapper_strong: Cell::new(is_retained),
+        is_retained: Cell::new(is_retained),
+        holds_toggle: Cell::new(true),
+        notification_id: register_toggle_owner(),
+        handlers: RefCell::new(Vec::new()),
+    });
+    unsafe {
+        borrow_object(gobject).set_qdata::<Rc<WrapperHandle>>(quark(), Rc::clone(&handle));
+    }
+    LIVE_TOGGLE_REFS.with_borrow_mut(|live| {
+        live.insert(gobject as usize, handle.notification_id);
+    });
+    unsafe {
+        glib::gobject_ffi::g_object_add_toggle_ref(
+            gobject,
+            Some(on_toggle_notify),
+            toggle_data(&handle),
+        );
+    }
+    (handle, 1)
 }
 
 /// # Safety
@@ -163,62 +418,311 @@ pub unsafe fn install(
 /// It must be called on the thread `install` ran on, whose main context dispatches the callback,
 /// because the qdata it steals holds a non-`Send` `Rc`.
 pub unsafe fn schedule_cleanup(
+    env: sys::napi_env,
     handle: Option<Rc<WrapperHandle>>,
     generation: u64,
     gobject: *mut glib::gobject_ffi::GObject,
     napi_ref: sys::napi_ref,
 ) {
-    glib::idle_add_local_once(move || {
-        guard_ffi_boundary("wrapper cleanup", || {
-            let Some(handle) = handle else {
-                delete_reference(napi_ref);
-                return;
-            };
-
-            if handle.generation.get() != generation {
-                delete_reference(napi_ref);
-                return;
-            }
-
-            handle.generation.set(0);
-            LIVE_TOGGLE_REFS.with_borrow_mut(|live| {
-                live.remove(&(gobject as usize));
-            });
-            unsafe {
-                drop(borrow_object(gobject).steal_qdata::<Rc<WrapperHandle>>(quark()));
-            }
-            delete_reference(napi_ref);
-            let borrowed = unsafe { borrow_object(gobject) };
-            let doomed_surface = surface::awaits_destroy(&borrowed).then(|| (*borrowed).clone());
-            unsafe {
-                glib::gobject_ffi::g_object_remove_toggle_ref(
-                    gobject,
-                    Some(on_toggle_notify),
-                    std::ptr::null_mut(),
-                );
-            }
-            if let Some(object) = doomed_surface {
-                surface::release(object);
-            }
+    if let Some(handle) = &handle
+        && handle.generation.get() == generation
+    {
+        handle.napi_ref.set(std::ptr::null_mut());
+        handle.wrapper_strong.set(false);
+    }
+    unsafe { sys::napi_delete_reference(env, napi_ref) };
+    release_queue::defer(move || {
+        let Some(handle) = handle else {
+            return;
+        };
+        if handle.generation.get() != generation || !handle.holds_toggle.get() {
+            return;
+        }
+        if !release_borrows(handle.notification_id) {
+            return;
+        }
+        if handle.generation.get() != generation {
+            return;
+        }
+        handle.generation.set(0);
+        handle.holds_toggle.set(false);
+        TOGGLE_OWNERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&handle.notification_id);
+        LIVE_TOGGLE_REFS.with_borrow_mut(|live| {
+            live.remove(&(gobject as usize));
         });
+        unsafe { disconnect_handlers(gobject, &handle) };
+        let borrowed = unsafe { borrow_object(gobject) };
+        let finalized = crate::handle::finalization_flag(&borrowed);
+        let doomed_surface = surface::awaits_destroy(&borrowed).then(|| (*borrowed).clone());
+        unsafe {
+            glib::gobject_ffi::g_object_remove_toggle_ref(
+                gobject,
+                Some(on_toggle_notify),
+                toggle_data(&handle),
+            );
+        }
+        if !finalized.load(Ordering::Acquire) {
+            unsafe { forget_handle(gobject, &handle) };
+        }
+        if let Some(object) = doomed_surface {
+            surface::release(object);
+        }
     });
 }
 
+/// Removes `handle` from the object it describes, unless a newer wrapper replaced it meanwhile.
+/// The record stays on the object while the toggle reference is removed, so the object counts as
+/// collected while it is disposed.
+///
+/// # Safety
+///
+/// `gobject` must be live, on the thread `install` ran on.
+unsafe fn forget_handle(gobject: *mut glib::gobject_ffi::GObject, handle: &Rc<WrapperHandle>) {
+    let is_current = unsafe { handle_qdata(gobject) }
+        .is_some_and(|current| Rc::ptr_eq(unsafe { current.as_ref() }, handle));
+    if is_current {
+        unsafe {
+            drop(borrow_object(gobject).steal_qdata::<Rc<WrapperHandle>>(quark()));
+        }
+    }
+}
+
+fn is_live_toggle(gobject: usize, notification_id: usize) -> bool {
+    LIVE_TOGGLE_REFS.with_borrow(|live| live.get(&gobject) == Some(&notification_id))
+}
+
+/// Whether the wrapper's own toggle reference is the only reference left on `gobject`, while the
+/// wrapper is still installed.
+///
+/// # Safety
+///
+/// `gobject` must be live, which holds for every object `LIVE_TOGGLE_REFS` lists, and the call
+/// must happen on the thread `install` ran on.
+unsafe fn is_unowned(gobject: usize, notification_id: usize) -> bool {
+    let gobject = gobject as *mut glib::gobject_ffi::GObject;
+    let Some(handle) = (unsafe { handle_qdata(gobject) }) else {
+        return false;
+    };
+    let handle = unsafe { handle.as_ref() };
+    let borrowed = unsafe { borrow_object(gobject) };
+
+    handle.notification_id == notification_id
+        && !handle.napi_ref.get().is_null()
+        && handle.generation.get() != 0
+        && borrowed.ref_count() == 1
+        && !surface::awaits_destroy(&borrowed)
+}
+
+/// Drops the toggle reference of an object that native code still references, so it is disposed
+/// when its native owners let it go, as in C, instead of when its wrapper is collected. The wrapper
+/// stays installed and strongly held, so the object's JavaScript state outlives its disposal; a
+/// later wrapper for an object that survives starts afresh.
+///
+/// # Safety
+///
+/// `gobject` must be live and listed in `LIVE_TOGGLE_REFS`, on the thread `install` ran on.
+unsafe fn detach_owned(gobject: *mut glib::gobject_ffi::GObject) {
+    let Some(handle) = (unsafe { handle_qdata(gobject) }) else {
+        return;
+    };
+    let handle = Rc::clone(unsafe { handle.as_ref() });
+    let object = unsafe { borrow_object(gobject) };
+    if object.ref_count() < 2
+        || surface::is_surface(&object)
+        || !borrow_ids(handle.notification_id).is_empty()
+    {
+        return;
+    }
+    TOGGLE_OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&handle.notification_id);
+    LIVE_TOGGLE_REFS.with_borrow_mut(|live| {
+        live.remove(&(gobject as usize));
+    });
+    apply_wrapper_level(&handle, handle.napi_ref.get(), true);
+    handle.holds_toggle.set(false);
+    unsafe {
+        glib::gobject_ffi::g_object_remove_toggle_ref(
+            gobject,
+            Some(on_toggle_notify),
+            toggle_data(&handle),
+        );
+    }
+}
+
+fn detach_owned_objects() {
+    let owned: Vec<_> = LIVE_TOGGLE_REFS.with_borrow(|live| {
+        live.iter()
+            .filter(|&(&gobject, _)| {
+                unsafe { borrow_object(gobject as *mut glib::gobject_ffi::GObject) }.ref_count() > 1
+            })
+            .map(|(&gobject, &id)| (gobject, id))
+            .collect()
+    });
+    for (gobject, id) in owned {
+        if is_live_toggle(gobject, id) {
+            unsafe { detach_owned(gobject as *mut glib::gobject_ffi::GObject) };
+        }
+    }
+}
+
+fn release_rank(gobject: usize, widget: Option<glib::Type>) -> u8 {
+    let type_ = unsafe { borrow_object(gobject as *mut glib::gobject_ffi::GObject) }.type_();
+    if widget.is_some_and(|widget| type_.is_a(widget)) {
+        0
+    } else if crate::api::register_class::is_registered_type(type_) {
+        1
+    } else {
+        2
+    }
+}
+
+/// The objects only their wrappers reference that come first in the release order, as
+/// `(object, notification id)` pairs: widgets and instances of registered classes in the order they
+/// were first wrapped, other objects newest first.
+fn next_unowned_objects(visited: &HashSet<usize>) -> Vec<(usize, usize)> {
+    let widget = glib::Type::from_name("GtkWidget");
+    let mut ranked: Vec<_> = LIVE_TOGGLE_REFS.with_borrow(|live| {
+        live.iter()
+            .filter(|&(&gobject, &id)| !visited.contains(&id) && unsafe { is_unowned(gobject, id) })
+            .map(|(&gobject, &id)| (release_rank(gobject, widget), id, gobject))
+            .collect()
+    });
+    let Some(first) = ranked.iter().map(|&(rank, ..)| rank).min() else {
+        return Vec::new();
+    };
+    ranked.retain(|&(rank, ..)| rank == first);
+    ranked.sort_unstable_by_key(|&(_, id, _)| id);
+    if first == 2 {
+        ranked.reverse();
+    }
+    ranked
+        .into_iter()
+        .map(|(_, id, gobject)| (gobject, id))
+        .collect()
+}
+
+/// Drops the toggle reference of an object that only its wrapper still references, which disposes
+/// and finalizes it while JavaScript runs. The wrapper stays installed during disposal, so the
+/// object's own JavaScript vfuncs and signal handlers still reach it, and is detached afterwards:
+/// the JavaScript wrapper stays collectable and its handle reports the object as ended.
+///
+/// # Safety
+///
+/// `gobject` must be live and listed in `LIVE_TOGGLE_REFS`, on the thread `install` ran on.
+unsafe fn release_unowned_object(gobject: *mut glib::gobject_ffi::GObject) {
+    let Some(handle) = (unsafe { handle_qdata(gobject) }) else {
+        return;
+    };
+    let handle = Rc::clone(unsafe { handle.as_ref() });
+    let generation = handle.generation.get();
+    if !release_borrows(handle.notification_id)
+        || handle.generation.get() != generation
+        || unsafe { borrow_object(gobject) }.ref_count() != 1
+    {
+        return;
+    }
+    let finalized = crate::handle::finalization_flag(&*unsafe { borrow_object(gobject) });
+    TOGGLE_OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&handle.notification_id);
+    LIVE_TOGGLE_REFS.with_borrow_mut(|live| {
+        live.remove(&(gobject as usize));
+    });
+    unsafe {
+        glib::gobject_ffi::g_object_remove_toggle_ref(
+            gobject,
+            Some(on_toggle_notify),
+            toggle_data(&handle),
+        );
+    }
+    handle.holds_toggle.set(false);
+    if !finalized.load(Ordering::Acquire) {
+        unsafe {
+            drop(borrow_object(gobject).steal_qdata::<Rc<WrapperHandle>>(quark()));
+        }
+    }
+    let napi_ref = handle.napi_ref.replace(std::ptr::null_mut());
+    release_outgoing_ref(napi_ref, handle.wrapper_strong.replace(false));
+    handle.generation.set(0);
+}
+
+/// Gives up every toggle reference wrappers hold while JavaScript can still run, so teardown that
+/// calls back into JavaScript, such as a view clearing a JavaScript list model or a subclass's
+/// `vfuncDispose`, runs as it does during the application's run. Pending cleanup runs first, and
+/// handles only JavaScript holds give up the object references they keep.
+/// Objects native code still references keep their wrappers but lose the toggle references, so
+/// each is disposed when its native owners let it go, as in C, often inside the teardown of an
+/// object released here; objects GTK keeps until the process ends are never disposed. Objects only
+/// their wrappers reference are then released, which can leave more of them, until none is left.
+/// Widgets go first, then instances of registered classes, each in the order they were first
+/// wrapped, so the views and JavaScript classes whose teardown calls back into JavaScript still find
+/// the models, items and other objects their JavaScript state holds. Other objects go last, newest
+/// first, so an object goes before the one it came from, such as a `GtkSourceView` completion context
+/// before its buffer.
+/// Surfaces and objects in a wrapper borrow keep their toggle references for the environment's own
+/// teardown.
+pub(crate) fn release_unowned() {
+    let mut visited = HashSet::new();
+    loop {
+        release_queue::flush();
+        crate::handle::release_unshared_reference_holders();
+        detach_owned_objects();
+        let round = next_unowned_objects(&visited);
+        if round.is_empty() {
+            break;
+        }
+        for (gobject, id) in round {
+            visited.insert(id);
+            if is_live_toggle(gobject, id) && unsafe { is_unowned(gobject, id) } {
+                unsafe { release_unowned_object(gobject as *mut glib::gobject_ffi::GObject) };
+            }
+        }
+    }
+}
+
+fn toggle_data(handle: &WrapperHandle) -> *mut c_void {
+    handle.notification_id as *mut c_void
+}
+
 unsafe extern "C" fn on_toggle_notify(
-    _data: *mut c_void,
+    data: *mut c_void,
     gobject: *mut glib::gobject_ffi::GObject,
     is_last_ref: glib::ffi::gboolean,
 ) {
-    if node_env::is_installed_on_current_thread() {
-        guard_ffi_boundary("toggle-reference notify", || unsafe {
-            apply_toggle(gobject, is_last_ref == 0);
-        });
-        return;
-    }
+    guard_ffi_boundary("toggle-reference notify", || {
+        let notification_id = data as usize;
+        let owner = TOGGLE_OWNERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&notification_id)
+            .cloned();
+        let Some(owner) = owner else {
+            return;
+        };
+        if owner.is_current_thread() {
+            if release_queue::is_retiring()
+                || !LIVE_TOGGLE_REFS
+                    .try_with(|live| {
+                        live.borrow().get(&(gobject as usize)) == Some(&notification_id)
+                    })
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            unsafe { apply_toggle(gobject, is_last_ref == 0) };
+            return;
+        }
 
-    let gobject_ptr = gobject as usize;
-    node_env::invoke_on_install_thread("toggle-reference resync", move || {
-        resync_wrapper_level(gobject_ptr);
+        let gobject_ptr = gobject as usize;
+        owner.invoke("toggle-reference resync", move || {
+            resync_wrapper_level(gobject_ptr, notification_id);
+        });
     });
 }
 
@@ -228,111 +732,17 @@ unsafe fn apply_toggle(gobject: *mut glib::gobject_ffi::GObject, strong: bool) {
     };
     let handle = unsafe { nn.as_ref() };
     let napi_ref = handle.napi_ref.get();
-    apply_wrapper_level(handle, napi_ref, strong);
+    apply_wrapper_level(handle, napi_ref, strong && handle.is_retained.get());
 }
 
-fn resync_wrapper_level(gobject_ptr: usize) {
-    if !LIVE_TOGGLE_REFS.with_borrow(|live| live.contains(&gobject_ptr)) {
+fn resync_wrapper_level(gobject_ptr: usize, notification_id: usize) {
+    if release_queue::is_retiring() {
+        return;
+    }
+    if !LIVE_TOGGLE_REFS.with_borrow(|live| live.get(&gobject_ptr) == Some(&notification_id)) {
         return;
     }
     let gobject = gobject_ptr as *mut glib::gobject_ffi::GObject;
     let strong = unsafe { borrow_object(gobject) }.ref_count() > 1;
     unsafe { apply_toggle(gobject, strong) };
-}
-
-#[cfg(test)]
-mod tests {
-    use test_support::napi_mock;
-
-    use super::*;
-
-    fn release_wrapper(handle: &Rc<WrapperHandle>, gobject: *mut glib::gobject_ffi::GObject) {
-        unsafe {
-            schedule_cleanup(
-                Some(Rc::clone(handle)),
-                handle.generation.get(),
-                gobject,
-                handle.napi_ref.get(),
-            );
-        }
-        test_support::pump_default_context_until(|| !unsafe { has_wrapper(gobject) });
-    }
-
-    #[test]
-    fn wrapper_ref_and_has_wrapper_are_empty_without_a_handle() {
-        node_env::run_installed(|| {
-            let (obj, obj_ptr, _) = test_support::fresh_gobject();
-            assert!(unsafe { wrapper_ref(obj_ptr).is_null() });
-            assert!(!unsafe { has_wrapper(obj_ptr) });
-            drop(obj);
-        });
-    }
-
-    #[test]
-    fn install_records_the_reference_and_marks_the_object_wrapped() {
-        node_env::run_installed(|| {
-            let (obj, obj_ptr, _) = test_support::fresh_gobject();
-            let napi_ref = napi_mock::fake_reference();
-            let (handle, generation) = unsafe { install(obj_ptr, napi_ref) };
-            assert_eq!(generation, 1);
-            assert_eq!(unsafe { wrapper_ref(obj_ptr) }, napi_ref);
-            assert!(unsafe { has_wrapper(obj_ptr) });
-            release_wrapper(&handle, obj_ptr);
-            drop(obj);
-        });
-    }
-
-    #[test]
-    fn reinstalling_bumps_the_generation_and_updates_the_reference() {
-        node_env::run_installed(|| {
-            let (obj, obj_ptr, _) = test_support::fresh_gobject();
-            let first_ref = napi_mock::fake_reference();
-            let second_ref = napi_mock::fake_reference();
-            let (_first, first_generation) = unsafe { install(obj_ptr, first_ref) };
-            let (second, second_generation) = unsafe { install(obj_ptr, second_ref) };
-            assert_eq!(first_generation, 1);
-            assert_eq!(second_generation, 2);
-            assert_eq!(unsafe { wrapper_ref(obj_ptr) }, second_ref);
-            release_wrapper(&second, obj_ptr);
-            drop(obj);
-        });
-    }
-
-    #[test]
-    fn schedule_cleanup_with_a_stale_generation_keeps_the_handle() {
-        node_env::run_installed(|| {
-            let (obj, obj_ptr, _) = test_support::fresh_gobject();
-            let napi_ref = napi_mock::fake_reference();
-            let (handle, _) = unsafe { install(obj_ptr, napi_ref) };
-            unsafe { schedule_cleanup(Some(Rc::clone(&handle)), 999, obj_ptr, napi_ref) };
-            test_support::pump_default_context_until(|| false);
-            assert!(unsafe { has_wrapper(obj_ptr) });
-            release_wrapper(&handle, obj_ptr);
-            drop(obj);
-        });
-    }
-
-    #[test]
-    fn schedule_cleanup_with_a_matching_generation_removes_the_handle() {
-        node_env::run_installed(|| {
-            let (obj, obj_ptr, _) = test_support::fresh_gobject();
-            let napi_ref = napi_mock::fake_reference();
-            let (handle, generation) = unsafe { install(obj_ptr, napi_ref) };
-            unsafe { schedule_cleanup(Some(handle), generation, obj_ptr, napi_ref) };
-            test_support::pump_default_context_until(|| !unsafe { has_wrapper(obj_ptr) });
-            assert!(!unsafe { has_wrapper(obj_ptr) });
-            assert!(napi_mock::reference_is_deleted(napi_ref));
-            drop(obj);
-        });
-    }
-
-    #[test]
-    fn schedule_cleanup_without_a_handle_deletes_the_reference() {
-        node_env::run_installed(|| {
-            let napi_ref = napi_mock::fake_reference();
-            unsafe { schedule_cleanup(None, 0, std::ptr::null_mut(), napi_ref) };
-            test_support::pump_default_context_until(|| napi_mock::reference_is_deleted(napi_ref));
-            assert!(napi_mock::reference_is_deleted(napi_ref));
-        });
-    }
 }

@@ -1,202 +1,226 @@
 ---
-description: "Turn a GTKX project into a Flatpak, a .deb, an .rpm, or an AppImage with one command."
+description: "Package a GTKX application as a Flatpak, Debian package, RPM, or AppImage."
 ---
 
 # Deploying
 
-`gtkx deploy` turns a project into installable packages. Everything it needs comes from one `deploy` block in `gtkx.config.ts`, and everything derivable is derived, so a small app configures a handful of keys and never writes a desktop entry, an AppStream file, a Flatpak manifest, or a package control file by hand.
+`gtkx deploy` builds your application and packages it for Linux. GTKX generates the launcher, desktop entry,
+AppStream metadata, and package manifests from `gtkx.config.ts`.
 
-```bash
-gtkx deploy
-```
+## Configure your application
 
-```
-[gtkx] Deploying Tasks 1.0.0-1 as gtkx-tutorial (x86_64) to flatpak
-[gtkx] Validated the desktop entry and the metainfo
-[gtkx] Building ~/tasks/src/index.tsx
-[gtkx] Bundled Node.js v24.19.0 (100.8 MiB, glibc >= 2.28)
-[gtkx] Staged 12 files into build/stage
-[gtkx] Wrote build/targets/flatpak/com.gtkx.tutorial.yml
-[gtkx] flatpak: running flatpak-builder, this can take several minutes
-[gtkx] Built build/out/com.gtkx.tutorial-1.0.0-x86_64.flatpak (31.2 MiB)
-[gtkx] Deploy complete: 1 artifacts in build/out
-```
-
-## Supported targets
-
-| Target | Produces | Who it is for |
-| --- | --- | --- |
-| `flatpak` | a `.flatpak` bundle, and a local repository to install from | Every desktop Linux user, sandboxed, with a pinned GNOME runtime |
-| `deb` | `<name>_<version>-<revision>_<arch>.deb` | Debian, Ubuntu, and derivatives |
-| `rpm` | `<name>-<version>-<release>.<arch>.rpm` | Fedora, RHEL, openSUSE |
-| `appimage` | `<Name>-<version>-<arch>.AppImage` | A single file that runs without installing |
-
-`deploy.targets` picks the default set, and `--target` overrides it for one run:
-
-```bash
-gtkx deploy --target deb,rpm
-```
-
-With neither, `gtkx deploy` builds a Flatpak.
-
-## The minimum configuration
+GTKX reads the application's name, summary, version, developer, license, and homepage from the `name`,
+`description`, `version`, `author`, `license`, and `homepage` fields of `package.json`, unless `deploy` sets them:
 
 ```ts
 import { defineConfig } from "@gtkx/config";
 
 export default defineConfig({
-    libraries: ["Gtk-4.0"],
     applicationId: "com.example.Tasks",
+    applicationIcon: "data/icons",
     deploy: {
         summary: "Manage your tasks and to-dos",
         categories: ["Office"],
+        minimumLibraryVersions: { "Gtk-4.0": "4.20", "Adw-1": "1.8" },
     },
 });
 ```
 
-Run `gtkx deploy` with no `deploy` block at all and it prints a starter block with every derivable value already filled in from `package.json`.
+Without a `deploy` block, the command stops and suggests a starter configuration. The
+[configuration API reference](/reference/@gtkx/config/) describes the packaging settings.
 
-## What is derived
+GTKX sets the program name to the last segment of the production application ID before the entry module runs,
+as GJS does before an app's code. `--help` prints it as the usage line, and GTK's X11 backend uses it as the
+window class, even when a library such as GStreamer initializes while the app's modules load. To choose
+another name, call `GLib.setPrgname()` before the application starts.
 
-Anything you leave out is derived, so the same fact never lives in two places:
+### Application icons
 
-| Key | Comes from |
-| --- | --- |
-| `name` | the `package.json` name, title-cased, or the last segment of `applicationId` |
-| `binaryName` | the `package.json` name, scope stripped and normalized to a package name |
-| `version` | `package.json` `version` |
-| `summary` | the first line of `package.json` `description` |
-| `description` | the summary, when no paragraphs are given |
-| `developer` | the parsed `package.json` `author` |
-| `developer.id` | `applicationId` minus its last segment |
-| `license` | `package.json` `license` |
-| `homepage` | `package.json` `homepage` |
-| `metadataLicense` | `CC0-1.0` |
-| `copyright` | `Copyright © <year> <developer.name>` |
-| `icons` | `<dataDir>/icons`, the same tree `gtkx build` reads |
-| `releases` | one entry, from the version and today's date |
-| deb `section`, rpm `group` | the first entry in `categories` |
-| deb `Depends`, rpm `Requires` | GTK and libadwaita when your `libraries` bind them, plus the glibc minimum read out of the built binaries. Every other dependency is yours to declare through `deploy.depends` |
-| `screenshotBaseUrl` | the `origin` git remote, including the project's path inside the repository |
+The example expects an icon such as `data/icons/hicolor/scalable/apps/com.example.Tasks.svg`. A theme
+directory must contain an application icon named after `applicationId` under `hicolor/<size>/apps`.
 
-The application icon is the one thing that has to exist: `data/icons/hicolor/scalable/apps/<applicationId>.svg`. The desktop entry names `<applicationId>` as its icon, so the file name has to match, and `gtkx deploy` says so if it does not.
+Deployment requires an icon.
 
-## What gets installed
+Theme directories are copied in full. Keep icons imported with [`?icon`](/guide/assets#icons) elsewhere,
+since the app bundles them itself. Keep development icons in a separate directory and select it with a
+[`$development` override](/guide/configuration-and-codegen#every-option).
 
-Every target installs the same tree, under `/usr` for deb, rpm, and AppImage, and under `/app` for Flatpak:
+## Choose a target
 
-```
-bin/<binaryName>                                 a launcher script
-lib/<binaryName>/node                            the bundled Node.js
-lib/<binaryName>/bundle.mjs                      the app
-lib/<binaryName>/gtkx.node                       the native addon
-lib/<binaryName>/gschemas.compiled               compiled settings schemas
-share/applications/<id>.desktop                  generated
-share/metainfo/<id>.metainfo.xml                 generated
-share/icons/hicolor/**/apps/<id>.svg             copied from data/icons
-share/glib-2.0/schemas/<id>*.gschema.xml         copied from data/
-share/mime/packages/<id>.xml                     generated, when you declare fileAssociations
-share/licenses/<binaryName>/LICENSE              your license file, on every target but deb
-share/licenses/<binaryName>/THIRD-PARTY-NOTICES  generated, on every target but deb
-share/doc/<binaryName>/copyright                 generated, deb only
-<destination>                                    every deploy.extraFiles entry
+| Target     | Package                                | Use                                          |
+| ---------- | -------------------------------------- | -------------------------------------------- |
+| `flatpak`  | `.flatpak` bundle and local repository | A sandboxed application with a GNOME runtime |
+| `deb`      | `.deb`                                 | Debian, Ubuntu, and derivatives              |
+| `rpm`      | `.rpm`                                 | Fedora and other RPM distributions           |
+| `appimage` | `.AppImage`                            | A downloadable executable file               |
+
+Set `deploy.targets` for the project's usual formats, or override them for one run with [`--target`](/guide/cli#gtkx-deploy):
+
+```bash
+gtkx deploy --target deb,rpm
 ```
 
-`bundle.mjs`, `gtkx.node`, and the compiled schemas are siblings because the built bundle resolves them all relative to itself. The launcher resolves everything from its own location, so the same tree works at `/usr`, at `/app`, and inside an AppImage mount point.
+### Build tools
 
-## Why Node.js is bundled
+Every deployment needs `desktop-file-validate` and `appstreamcli`. Downloaded archives need `tar`;
+applications with translation catalogs also need GNU gettext. See [Internationalization](/guide/internationalization)
+for the catalog workflow.
 
-GTKX needs Node.js 24, and Debian 13 ships 20 while Ubuntu 26.04 ships 22, so the package cannot depend on the distribution's. `gtkx deploy` downloads the official `nodejs.org` build matching the Node.js you are running and verifies it against the published SHA-256. The release archive is cached under `~/.cache/gtkx/node/` and re-verified on every reuse, so only the first deploy needs network access. That costs about 100 MiB per package.
+Flatpak needs `flatpak` and either `flatpak-builder` or the `org.flatpak.Builder` Flatpak. AppImage needs
+`file`. GTKX downloads and verifies `nfpm` for Debian/RPM packaging and `appimagetool` for AppImage packaging.
 
-`deploy.node.source` changes where it comes from:
+Flatpak builds install the GNOME runtime and SDK from a remote named `flathub` in your user installation; a
+system-wide `flathub` remote is not used. Add it once:
 
-- `"download"` (default) fetches and verifies the official build.
-- `"host"` copies the Node.js running the build. Fully offline, but rejected with an explanation when that binary links against something the target machine will not have, which is the case for the Node.js packages Fedora and Debian ship.
-- `"path"` uses `deploy.node.path`.
+```bash
+flatpak remote-add --user --if-not-exists flathub \
+    https://dl.flathub.org/repo/flathub.flatpakrepo
+```
+
+## Preview and build
+
+From a scaffolded project on Fedora, preview an RPM:
+
+```bash
+npm run deploy -- --target rpm --print-manifests
+```
+
+With pnpm, run `pnpm run deploy --target rpm --print-manifests`; `pnpm deploy` is pnpm's built-in command and does not run the script.
+
+Use `--target deb` on Debian or Ubuntu. The preview builds and stages the application, writes the generated
+metadata to `build/<arch>/metadata/` and the package manifests to `build/<arch>/targets/`, and stops before
+creating packages.
+
+GTKX validates the desktop entry and AppStream metadata. AppStream errors and unsupported tags fail every
+target. Other AppStream warnings are fatal when source-mode Flatpak is selected, including previews.
+Prebuilt Flatpak, Debian, RPM, and AppImage deployments report them and continue.
+
+Remove [`--print-manifests`](/guide/cli#gtkx-deploy) to build the package:
+
+```bash
+npm run deploy -- --target rpm
+```
+
+The finished package is under `build/out`. Install it on a compatible system and open the application from
+the desktop launcher to check the packaged build. Even `--help` needs a display, so run command-line smoke tests
+in a desktop session or a virtual display; see [No display connection](/guide/troubleshooting#no-display-connection).
+
+### Production build output
+
+`gtkx build` writes the production build to `dist/`. To package an existing build:
+
+```bash
+gtkx build
+gtkx deploy --skip-build
+```
+
+Keep `dist/gtkx-schemas.json` beside the bundle: it records the build's entry,
+configuration, imported schemas, and dependency notices. Deployment rejects a build of another entry, such as a
+helper built without `--out`, a different production configuration, or an older metadata format; rebuild to update
+it. Changes to the `deploy` block alone do not need a rebuild. Generated bundles contain their JavaScript dependencies; unresolved package imports fail the build.
+
+### Architectures
+
+Deployment uses the host architecture unless `deploy.architectures` or [`--arch`](/guide/cli#gtkx-deploy) selects `x64`, `arm64`, or both:
+
+```bash
+gtkx deploy --target deb,rpm --arch x64,arm64
+```
+
+Only Debian and RPM packages support cross-building. Flatpak and AppImage must be built on their target
+architecture. Cross-building also requires the default `deploy.node.source: "download"`; GTKX obtains the
+matching Node.js runtime and native addon.
+
+## Runtime and library requirements
+
+For prebuilt deployments, GTKX bundles Node.js with the application. See [DeployNodeOptions](/reference/@gtkx/config/index/type-aliases/DeployNodeOptions).
+
+GTK, libadwaita, and other native libraries come from the host system or the Flatpak runtime. Generated GTKX
+bindings call those libraries directly; the installed app does not need GIR files. An AppImage still needs
+compatible native libraries on the host.
+
+Debian and RPM dependencies include GTK, libadwaita, and runtime requirements detected from staged binaries.
+RPM packages also require the shared library of every other library in `libraries`, such as
+`libgtksourceview-5.so.0()(64bit)` for `GtkSource-5`, which RPM resolves to the right package on any distribution.
+Debian has no such relation: list the packages that ship those libraries in `deploy.depends.deb`, for example
+`["libgtksourceview-5-0"]`, or the package installs on a system without them and the app fails to start. While
+`deploy.depends.deb` is empty, a deb deployment warns and names the shared libraries it must cover. Declare other
+system packages through `deploy.depends` as well.
+
+The opening example sets the GTKX baseline in `deploy.minimumLibraryVersions`. GTKX writes these minimums into
+Debian and RPM package dependencies but does not infer them from your code, so raise them when your app uses newer
+APIs, for example `{ "Gtk-4.0": "4.22", "Adw-1": "1.8" }`. Publish the same requirements alongside an AppImage, and
+check prebuilt Flatpaks against the selected GNOME runtime.
+
+### Settings schemas
+
+Debian, RPM, and Flatpak packages install the application's GSettings schemas into `share/glib-2.0/schemas`
+under their prefix, where the system compiles them. Every schema shares that directory, so each schema file
+name must start with the application ID.
 
 ## Third-party notices
 
-A package carries software its author did not write: the Node.js runtime, GTKX itself, and every npm package the bundle reaches. Every deploy generates the notices for all of it and installs them.
+Packages contain the application bundle, Node.js, GTKX's native addon and the imported resources, schemas,
+fonts and translations, with license notices that cover bundled Node.js, GTKX and bundled JavaScript
+dependencies and identify the platform libraries the application uses. Debian packages install the notices at
+`/usr/share/doc/<binaryName>/copyright`, and other targets at
+`share/licenses/<binaryName>/THIRD-PARTY-NOTICES` under their installation prefix: `/app` for Flatpak, `/usr`
+for RPM, and the AppImage's embedded `usr` directory.
 
-| Target | Where they land |
-| --- | --- |
-| `deb` | `share/doc/<binaryName>/copyright`, in the [machine-readable copyright format](https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/), with a `Files:` stanza per file it carries |
-| `rpm`, `appimage`, `flatpak` | `share/licenses/<binaryName>/THIRD-PARTY-NOTICES`, beside your own `LICENSE` |
+## Customize a package
 
-Four things are collected, each on its own:
+Keep packaging adjustments in `deploy`.
 
-- **The bundled Node.js.** Its `LICENSE` is extracted from the release archive the deploy already downloaded and verified. That one file is the aggregate notice covering V8, OpenSSL, ICU, libuv, zlib, brotli, llhttp, and everything else Node.js embeds. With `deploy.node.source: "host"` or `"path"` there is no archive, so the license is looked for beside the binary, at `<dir>/LICENSE` and `<dir>/../LICENSE`, which is where an official release unpacks it. A file found there is taken only when its text names Node.js, so pointing `deploy.node.path` at a binary inside your own project does not publish your project's `LICENSE` as Node's. When no Node.js license is found, the deploy warns and the notices name the runtime with a link to its license in place of the text.
-- **GTKX.** The MPL-2.0 notice, the GTKX modules that went into the bundle, and a pointer to the source of the release they came from, which is what section 3.2(a) of that license asks you to give whoever receives the executable. The native addon also statically links Rust crates GTKX did not write, so the section says so and names the licenses they carry — MIT, Apache-2.0, ISC, and Unicode-3.0 — with a pointer to the manifest that records which crates and which versions went in.
-- **The JavaScript dependencies.** `gtkx build` records which packages the module graph of `dist/bundle.mjs` actually reaches, resolving every module id back through the pnpm symlinks to the package that owns it, and writes each one's name, version, and directory relative to `dist/` to `dist/gtkx-packages.json`. The deploy reads each package's license file, or its SPDX identifier when it ships no file, and reproduces what it finds, holder by holder. A package that declares neither is still listed, and the deploy warns naming it, because terms nobody recorded are the one thing generated notices cannot settle for you. A package whose recorded directory is no longer there — a pruned `node_modules`, or a `dist/` moved to another machine — is still listed by the name and version the build recorded, with a warning of its own, rather than dropped.
-- **The introspected libraries.** GTK, libadwaita, GtkSourceView, and WebKitGTK are reached through GObject introspection and resolved when the app runs, from the host system or from the GNOME runtime. No copy of them is in the package. The native addon does link GLib, GObject, and GIO against the copies already installed on the machine, which makes it a work that uses those libraries, so the section carries what LGPL-2.1 section 6 asks of one: the notice that they are used and covered by that license, the address the license itself is published at, and the address each library's own copyright notice is published at. Linking against an installed shared library is the mechanism section 6(b) allows, so their source does not have to travel with the package.
+Flatpak defaults permit display access and hardware rendering. Add network or filesystem access only when
+your application needs it; use the [Flatpak permission documentation](https://docs.flatpak.org/en/latest/sandbox-permissions.html)
+to choose the arguments for `deploy.flatpak.finishArgs`.
 
-`dist/gtkx-packages.json` is build metadata and never reaches a package. `--skip-build` reads it out of the `dist/` it packages, so a tree built by an older `gtkx build` has to be built once more. `--print-manifests` downloads nothing, so a preview carries the link to the Node.js license rather than its text.
+### Screenshots
 
-`deploy.flatpak.mode: "source"` builds in the sandbox instead of packaging a staged tree, so the notices ride along as an inline source and install exactly where the prebuilt mode installs them. That build takes its runtime from the Node SDK extension rather than from an archive. It installs the license file that extension ships as `share/licenses/<binaryName>/node/LICENSE` when the extension ships one, and installs nothing when it does not, which is what the notices say: they name the license and the address it is published at rather than claiming a file is there.
+<span id="screenshots-and-releases"></span>Software centers download screenshots over the network, so GTKX turns the `file` of each `deploy.screenshots`
+entry into a URL under `deploy.screenshotBaseUrl`. Push the screenshots before you publish a package.
 
-## Tools you need installed
+<span id="run-with-bun-or-deno"></span><span id="standalone-executables-with-bun"></span><span id="additional-native-addons"></span><span id="desktop-actions"></span><span id="helper-commands"></span>[Advanced Packaging](/guide/advanced-packaging) covers running the bundle on Bun or Deno, additional native addons, desktop actions and helper commands.
 
-`desktop-file-validate` and `appstreamcli` are always required, because they are what catch a metadata mistake before it reaches a software center. `tar` is required whenever packages are actually built, since the bundled Node.js is extracted from its release archive. Beyond that it depends on the target:
+## Source Flatpak builds {#publishing-on-flathub}
 
-| Target | Needs | Fetched automatically |
-| --- | --- | --- |
-| `flatpak` | `flatpak`, and either `flatpak-builder` or the `org.flatpak.Builder` Flatpak | the GNOME runtime |
-| `flatpak` with `mode: "source"` | the above, plus `flatpak-node-generator`, supporting `--pnpm-store-version` for a pnpm project | |
-| `deb`, `rpm` | | `nfpm` |
-| `appimage` | `file` | `appimagetool` and the AppImage runtime |
+The default Flatpak mode packages the local build. Set `deploy.flatpak.mode` to `"source"` to generate a
+manifest that checks out a pinned Git revision, installs dependencies offline, and runs `gtkx build` inside
+the GNOME SDK:
 
-`nfpm` and `appimagetool` are downloaded, checksum-verified, and cached under `~/.cache/gtkx/`, so building a `.deb` on Fedora and an `.rpm` on Debian both work without installing anything distribution-specific. Only the archives are cached, and each is re-verified against its published checksum before it is reused, so a corrupted cache is discarded and re-fetched rather than packaged.
-
-A pnpm project needs a `flatpak-node-generator` that supports `--pnpm-store-version`, the option that picks the layout of the vendored pnpm store. `gtkx deploy` checks the copy on your `PATH` for that option and treats one without it as missing. The option is newer than the generator's last tagged release, so for now it means installing from the project's default branch. npm and yarn projects work with any release.
-
-When a required tool is missing, `gtkx deploy` lists every one of them at once, with the install command for your distribution. `--print-manifests` needs none of the packaging tools, only the validators.
-
-## Reviewing what it generates
-
-```bash
-gtkx deploy --print-manifests
+```ts
+flatpak: {
+    mode: "source",
+    source: { url: "https://github.com/you/tasks.git", tag: "v1.0.0" },
+},
 ```
 
-writes the desktop entry, the AppStream metainfo, and each target's manifest, validates them, and stops without packaging.
+Put this inside `deploy` and use your application's public repository and release tag. Commit the sources,
+lockfile, icons, license, translation catalogs, and [extra files](/reference/@gtkx/config/index/type-aliases/DeployOptions#extrafiles) that the manifest installs. Those files must
+be available inside the project checkout.
 
-Validation always fails on an AppStream error. A *warning*, such as a missing homepage, fails only when a target that publishes to a software center is selected, which today means `flatpak`; for `deb`, `rpm`, and `appimage` it is reported and the build continues. Either way the message names the config key that fixes it:
+Source mode needs a standalone project, with its lockfile and `packageManager` field in the application's
+directory. An app in a [workspace](/guide/workspaces#monorepos) shares the lockfile and package
+manager of the workspace root, so `gtkx deploy` stops with an error, including previews, when a workspace member
+selects source mode. Package a workspace member as a prebuilt Flatpak, or move it into its own repository to
+publish it from source.
 
-```
-The AppStream metainfo is not valid:
-W: com.example.Tasks:~: url-homepage-missing
+Install [`flatpak-node-generator`](https://github.com/flatpak/flatpak-builder-tools/blob/master/node/README.md)
+for dependency preparation, including previews. A pnpm
+project needs a generator with `--pnpm-store-version`. Explicit pnpm pins support major versions 10, 11
+(11.3.0 or later), and 12. The `packageManager` field must include an integrity digest.
 
-Fix it in gtkx.config.ts:
-  url-homepage-missing: set `deploy.homepage`, or `homepage` in package.json
-```
+A Yarn 2 or later project, recognized by its `yarn.lock` format, installs with the release its `packageManager`
+field names instead of the SDK's Yarn 1, so that field is required.
 
-`--skip-build` packages what is already in `dist/` instead of rebuilding, and `--out` changes the output directory, which defaults to `build`.
+Keep the generated Flatpak manifest and `generated-sources.json` together, and regenerate them after dependency
+changes. When the pinned commit is in the local checkout, `generated-sources.json` comes from the lockfile
+committed there, so commit dependency changes before regenerating. Deployment stops with an error, including
+previews, when that commit has no lockfile.
 
-## Escape hatches
+Native npm dependencies still use their packaged binaries, so review them against
+[Flathub's source-build requirements](https://docs.flathub.org/docs/for-app-authors/requirements#building-from-source)
+and test the final manifest before submission; a successful preview does not validate the source build. The
+[Flatpak tutorial](/tutorial/flatpak) walks through the rest of the GTKX workflow.
 
-The generated files are complete, but nothing is a dead end:
-
-- `deploy.desktopEntry` adds or overrides desktop entry keys.
-- `deploy.flatpak.finishArgs` adds sandbox permissions to the defaults `--share=ipc`, `--socket=wayland`, `--socket=fallback-x11`, and `--device=dri`, which grant a window and hardware rendering and nothing else. Yours follow the defaults, and duplicates collapse. To drop a default, ask for its negation: `--nosocket=wayland`, `--unshare=ipc`, `--nodevice=dri`. `gtkx deploy` warns when the result grants no display socket, and when an app declaring `WebKit-6.0` has no `--share=network`.
-- `deploy.flatpak.cleanup` adds cleanup patterns to the defaults `/include`, `/share/pkgconfig`, `*.la`, and `*.a`. There is no negation for a pattern; an empty array turns cleanup off altogether, for a project that has to keep its headers or static libraries in the prefix.
-- `deploy.flatpak.modules` and `deploy.flatpak.buildCommands` add modules and build steps.
-- `deploy.depends` and `deploy.relations` add package relationships per format. They only ever add, so they can tighten a generated relation but never loosen one.
-- `deploy.minimumLibraryVersions` requires a library at a version or later: `{ "Gtk-4.0": "4.14" }` writes `libgtk-4-1 (>= 4.14)` and `gtk4 >= 4.14`. Name as many segments as you need — `"4.18.6"` pins a patch release, for a fix a distribution backported. A library you leave out is required by name alone, which installs on a host whose copy is older than the one you built against; GTK and libadwaita resolve symbol by symbol when the app runs, so such a host starts the app and then dies at the first call its older copy does not export. Set a minimum for every library whose newer API you rely on.
-- `deploy.extraFiles` maps prefix-relative destinations to source paths, each resolved against the project root. An entry keeps its source file's executable bit and is installed `644` otherwise. Write `{ source: "tools/helper", mode: "755" }` in place of a plain path to set the mode yourself.
-- `deploy.scripts` supplies maintainer scripts. Without them the packages rely on the distribution's own triggers to refresh the desktop, icon, and schema caches, which is what a well-behaved package should do.
-- `deploy.signing` signs the `.deb`, the `.rpm`, the Flatpak repository, or the AppImage.
-
-If the build stops at `Failure spawning rofiles-fuse`, it is running somewhere FUSE is unavailable, such as a container. Set `deploy.flatpak.shouldUseRofilesFuse: false`.
-
-## Publishing on Flathub
-
-`gtkx deploy --target flatpak` builds from the tree it just staged, which is fast and fully offline, but Flathub builds every submission from source. `deploy.flatpak.mode: "source"` emits a manifest that does exactly that: a `git` source pinned to your release, dependencies vendored offline with [`flatpak-node-generator`](https://github.com/flatpak/flatpak-builder-tools/tree/master/node), and the generated metadata carried inline so nothing generated has to be committed.
-
-The MIME package your `fileAssociations` generate rides along inline, like the desktop entry and the metainfo. Your license file and every `deploy.extraFiles` entry install straight out of the checkout, so each has to live inside the repository and be committed; one that points outside fails the deploy.
-
-The lockfile in your project root picks which package manager the sandbox installs with, and npm, pnpm, and yarn all work. pnpm takes one extra source, because the Node SDK extension ships no pnpm and the sandbox has no network to fetch one, so the manifest vendors the pnpm tarball itself. The version comes from `packageManager` in your `package.json`: write it with `corepack use pnpm@<version>`, which records the `sha512` digest every Flathub source has to carry. Pin pnpm 10, or 11.3.0 and newer, where `--trust-lockfile` skips the registry check the sandbox cannot complete.
-
-[Shipping It on Flathub](/tutorial/flatpak) walks through the submission.
-
-## Next
-
-The [API reference](/reference/) documents every package.
+<span id="flatpak-in-containers"></span>When Flatpak stops at `rofiles-fuse` in a container, see [Troubleshooting](/guide/troubleshooting#flatpak-stops-at-rofiles-fuse).

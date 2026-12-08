@@ -1,9 +1,11 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import type { FutureOptions } from "@gtkx/config";
 import type { PrimitiveCategory } from "./primitives.js";
 import type { CArrayType, HashTableType, ListType, ParseContext, TypeId } from "./type-id.js";
 import type { GirType } from "./type.js";
 import { callbackFromNode } from "./callback.js";
+import { inferNamespaceClosures } from "./closure-convention.js";
+import { resolveTypelibPath } from "./gir-path.js";
+import { locateGirFile } from "./libraries.js";
 import {
     createNamespaceShell,
     type GirNamespace,
@@ -13,36 +15,31 @@ import {
 } from "./namespace.js";
 import { parseGirFile, type RawNode } from "./parse.js";
 import { splitOptionalNamespace } from "./type-ref.js";
+import { resolveNamespaceLibrary } from "./typelib.js";
 
-/** The types belonging to one namespace, addressed by the id half of a {@link TypeId}. */
 type TypeTable = {
-    /** Parsed type in each slot, still `undefined` while only a forward reference to it has been seen. */
     types: (GirType | undefined)[];
-    /** Declared name of each slot, `undefined` for anonymous types such as containers and inline callbacks. */
     names: (string | undefined)[];
-    /** Slot id each named type occupies, so repeated references resolve to the same id. */
     index: Map<string, number>;
 };
 
-/** Behavior a project opted into ahead of the next major version, through the `future` block of its config. */
-type FutureBehavior = {
-    /** Whether byte sequences render as `Uint8Array` rather than `number[]`. */
-    isByteArrayTyped?: boolean;
-    /** Whether a `GObject.Value` a binding hands back surfaces as what it holds rather than as the value. */
-    isValueUnwrapped?: boolean;
-    /** Whether a promisified result drops the leading success boolean of a throwing finish function. */
-    isFinishTrimmed?: boolean;
-    /** Whether a handle-passing inout parameter is mutated in place rather than packed into the result. */
-    isInoutInPlace?: boolean;
-};
-
-/** A namespace whose header has been read and whose shell is registered, before its body is parsed. */
 type DiscoveredNamespace = {
-    /** Attributes and includes read from the namespace's GIR file. */
     header: NamespaceHeader;
-    /** Empty namespace registered for the header, populated once every header is known. */
     shell: GirNamespace;
 };
+
+/** The `future` flags that change the generated bindings. */
+const BINDING_FLAGS = ["v3SignalHandlerArguments", "v3InterfaceMethodPrecedence", "v3NullArrayReturns"] as const;
+
+/** The `future` flags that change the generated bindings, each resolved to whether it is on. */
+type BindingFlags = Record<(typeof BINDING_FLAGS)[number], boolean>;
+
+/** Resolves the `future` flags that change the generated bindings from a project's `future` config. */
+const resolveBindingFlags = (future: FutureOptions | undefined): BindingFlags => ({
+    v3SignalHandlerArguments: future?.v3SignalHandlerArguments === true,
+    v3InterfaceMethodPrecedence: future?.v3InterfaceMethodPrecedence === true,
+    v3NullArrayReturns: future?.v3NullArrayReturns === true,
+});
 
 const INTERNAL_NS_ID = 0;
 
@@ -57,25 +54,6 @@ const readRepositoryNode = (path: string): RawNode => {
     return repository as RawNode;
 };
 
-const locateGirFile = (identifier: string, girPath: string[]): string => {
-    const filename = `${identifier}.gir`;
-
-    for (const directory of girPath) {
-        const candidate = join(directory, filename);
-
-        if (existsSync(candidate)) {
-            return candidate;
-        }
-    }
-
-    const tried = girPath.map((directory) => join(directory, filename)).join(", ");
-    throw new Error(`GIR file ${filename} not found on girPath. Tried: ${tried}`);
-};
-
-/**
- * The parsed GIR universe: every requested namespace plus everything those namespaces include,
- * with types resolvable across namespace boundaries.
- */
 class Library {
     private static drive(library: Library, libraries: string[], girPath: string[]): void {
         const { discovered, girFiles } = library.discoverNamespaces(libraries, girPath);
@@ -88,40 +66,31 @@ class Library {
             library.addDeclarations(shell);
         }
 
+        for (const { shell } of discovered) {
+            inferNamespaceClosures(library, shell);
+        }
+
         library.girFilesValue = girFiles;
     }
 
-    /**
-     * Parses the named GIR libraries along with every namespace they transitively include.
-     *
-     * @param libraries GIR identifiers to load, such as `Gtk-4.0`.
-     * @param girPath Directories searched, in order, for each `.gir` file.
-     * @param future Behavior the project opted into ahead of the next major version.
-     * @returns A library holding every namespace that was parsed.
-     */
-    static load(libraries: string[], girPath: string[], future: FutureBehavior = {}): Library {
+    static load(libraries: string[], girPath: string[], future?: FutureOptions): Library {
         const library = new Library();
-        library.isByteArrayTypedValue = future.isByteArrayTyped === true;
-        library.isValueUnwrappedValue = future.isValueUnwrapped === true;
-        library.isFinishTrimmedValue = future.isFinishTrimmed === true;
-        library.isInoutInPlaceValue = future.isInoutInPlace === true;
+        library.futureValue = resolveBindingFlags(future);
         this.drive(library, libraries, girPath);
 
         return library;
     }
 
+    private futureValue: BindingFlags = resolveBindingFlags(undefined);
     private namespacesByName: Map<string, GirNamespace> = new Map();
     private namespaceById: (GirNamespace | undefined)[] = [];
     private nsNameById: string[] = [];
     private nsIdByName: Map<string, number> = new Map();
     private typeTables: TypeTable[] = [];
     private girFilesValue: string[] = [];
-    private isByteArrayTypedValue = false;
-    private isValueUnwrappedValue = false;
-    private isFinishTrimmedValue = false;
-    private isInoutInPlaceValue = false;
+    private typelibFilesValue: string[] = [];
+    private typelibPath: string[] | undefined;
 
-    /** Creates a library with no namespaces loaded; {@link Library.load} builds a populated one. */
     constructor() {
         this.typeTables[INTERNAL_NS_ID] = { types: [], names: [], index: new Map() };
         this.namespaceById[INTERNAL_NS_ID] = undefined;
@@ -144,9 +113,20 @@ class Library {
         return nsId;
     }
 
-    private registerNamespace(header: NamespaceHeader): GirNamespace {
+    private registerNamespace(header: NamespaceHeader, identifier: string): GirNamespace {
         const nsId = this.ensureNsId(header.name);
-        const shell = createNamespaceShell(header, nsId);
+        const { typelibFile, ...library } = resolveNamespaceLibrary(
+            identifier,
+            header.girFile,
+            header.sharedLibrary,
+            () => (this.typelibPath ??= resolveTypelibPath()),
+        );
+
+        if (typelibFile !== undefined) {
+            this.typelibFilesValue.push(typelibFile);
+        }
+
+        const shell = createNamespaceShell(header, nsId, library);
         this.namespaceById[nsId] = shell;
         this.namespacesByName.set(header.name, shell);
 
@@ -316,7 +296,7 @@ class Library {
         const path = locateGirFile(identifier, girPath);
         girFiles.push(path);
         const header = parseNamespaceHeader(readRepositoryNode(path), path);
-        const shell = this.registerNamespace(header);
+        const shell = this.registerNamespace(header, identifier);
         discovered.push({ header, shell });
 
         for (const include of header.includes) {
@@ -344,58 +324,34 @@ class Library {
         return { discovered, girFiles };
     }
 
-    /** The loaded namespaces, keyed by their GIR name such as `Gtk`. */
     public get namespaces(): Map<string, GirNamespace> {
         return this.namespacesByName;
     }
 
-    /** Whether byte sequences render as `Uint8Array` rather than `number[]`. */
-    public get isByteArrayTyped(): boolean {
-        return this.isByteArrayTypedValue;
-    }
-
-    /** Whether a `GObject.Value` a binding hands back surfaces as what it holds rather than as the value. */
-    public get isValueUnwrapped(): boolean {
-        return this.isValueUnwrappedValue;
-    }
-
-    /** Whether a promisified result drops the leading success boolean of a throwing finish function. */
-    public get isFinishTrimmed(): boolean {
-        return this.isFinishTrimmedValue;
-    }
-
-    /** Whether a handle-passing inout parameter is mutated in place rather than packed into the result. */
-    public get isInoutInPlace(): boolean {
-        return this.isInoutInPlaceValue;
-    }
-
-    /** Paths of the `.gir` files that were read, in the order they were discovered. */
     public get girFiles(): string[] {
         return this.girFilesValue;
     }
 
-    /**
-     * Reads the type a {@link TypeId} points at.
-     *
-     * @param tid The type id to dereference.
-     * @returns The parsed type, or `undefined` when nothing has been parsed into that slot.
-     */
+    /** The `future` flags that change the generated bindings. */
+    public get future(): BindingFlags {
+        return this.futureValue;
+    }
+
+    /** The typelibs read for the shared library of a namespace whose GIR names none. */
+    public get typelibFiles(): string[] {
+        return this.typelibFilesValue;
+    }
+
     typeFor(tid: TypeId): GirType | undefined {
         return this.typeTables[tid.nsId]?.types[tid.id];
     }
 
-    /**
-     * Reads the name a {@link TypeId} was registered under.
-     *
-     * @param tid The type id to name.
-     * @returns The namespace and type name, or `undefined` for an anonymous type.
-     */
-    nameFor(tid: TypeId): {
-        /** GIR namespace to qualify the type with, such as `Gtk`. */
-        namespaceName: string;
-        /** Unqualified type name as GIR declares it, such as `Widget`. */
-        typeName: string;
-    } | undefined {
+    nameFor(tid: TypeId):
+        | {
+              namespaceName: string;
+              typeName: string;
+          }
+        | undefined {
         const typeName = this.typeTables[tid.nsId]?.names[tid.id];
         const namespaceName = this.nsNameById[tid.nsId];
 
@@ -406,14 +362,6 @@ class Library {
         return { namespaceName, typeName };
     }
 
-    /**
-     * Looks up a type by the name a GIR file writes, resolving an unqualified name against the
-     * namespace it appears in and a `Namespace.Type` name against the loaded namespaces.
-     *
-     * @param currentNamespaceName Namespace the name is written in.
-     * @param name Type name, optionally qualified with a namespace prefix.
-     * @returns The parsed type, or `undefined` when the name is unknown or only a forward reference to it exists.
-     */
     resolveType(currentNamespaceName: string, name: string): GirType | undefined {
         const currentNsId = this.nsIdByName.get(currentNamespaceName);
 
@@ -438,4 +386,4 @@ class Library {
     }
 }
 
-export { Library };
+export { BINDING_FLAGS, type BindingFlags, Library, resolveBindingFlags };

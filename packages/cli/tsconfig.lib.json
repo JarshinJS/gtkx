@@ -3,30 +3,43 @@
     "compilerOptions": {
         "isolatedDeclarations": false
     },
+    "include": ["src/**/*", "env.d.ts"],
     "references": [
-      {
-        "path": "../create-gtkx/tsconfig.lib.json"
-      },
-      {
-        "path": "../vitest/tsconfig.lib.json"
-      },
-      {
-        "path": "../utils/tsconfig.lib.json"
-      },
-      {
-        "path": "../mcp/tsconfig.lib.json"
-      },
-      {
-        "path": "../runtime/tsconfig.lib.json"
-      },
-      {
-        "path": "../config/tsconfig.lib.json"
-      },
-      {
-        "path": "../codegen/tsconfig.lib.json"
-      },
-      {
-        "path": "../testing/tsconfig.lib.json"
-      }
+        {
+            "path": "../create-gtkx/tsconfig.lib.json"
+        },
+        {
+            "path": "../vitest/tsconfig.lib.json"
+        },
+        {
+            "path": "../utils/tsconfig.lib.json"
+        },
+        {
+            "path": "../mcp/tsconfig.lib.json"
+        },
+        {
+            "path": "../css/tsconfig.lib.json"
+        },
+        {
+            "path": "../config/tsconfig.lib.json"
+        },
+        {
+            "path": "../codegen/tsconfig.lib.json"
+        },
+        {
+            "path": "../testing/tsconfig.lib.json"
+        },
+        {
+            "path": "../storybook/tsconfig.lib.json"
+        },
+        {
+            "path": "../i18n/tsconfig.lib.json"
+        },
+        {
+            "path": "../runtime/tsconfig.lib.json"
+        },
+        {
+            "path": "../react/tsconfig.lib.json"
+        }
     ]
 }

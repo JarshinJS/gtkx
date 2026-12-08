@@ -33,18 +33,6 @@ const neededKeys = (state: StackState, closing: StackDescriptorMap, offset: numb
 const hasSameMembers = (left: readonly string[], right: readonly string[]): boolean =>
     left.length === right.length && left.every((key) => right.includes(key));
 
-const hasRefreshedFocus = (tracking: PageTracking, descriptors: StackDescriptorMap): boolean => {
-    const { focusedKey } = tracking;
-
-    if (focusedKey === undefined) {
-        return false;
-    }
-
-    const next = descriptors[focusedKey];
-
-    return next !== undefined && tracking.descriptors[focusedKey]?.route !== next.route;
-};
-
 const appendOrder = (previous: readonly string[], needed: readonly string[]): string[] => [
     ...previous.filter((key) => needed.includes(key)),
     ...needed.filter((key) => !previous.includes(key)),
@@ -112,27 +100,29 @@ const useStackPages = (
 ): StackPages => {
     const [tracking, setTracking] = useState<PageTracking>(() => initialTracking(state, descriptors, offset));
 
-    if (!hasSameMembers(tracking.order, neededKeys(state, tracking.closing, offset)) ||
+    if (
+        !hasSameMembers(tracking.order, neededKeys(state, tracking.closing, offset)) ||
         tracking.focusedKey !== getFocusedKey(state, offset) ||
-        hasRefreshedFocus(tracking, descriptors)) {
+        tracking.descriptors !== descriptors
+    ) {
         setTracking(advance(tracking, state, descriptors, offset));
     }
 
     const release = useCallback((key: string) => {
-        setTracking((current) => (current.closing[key] === undefined
-            ? current
-            : {
-                    ...current,
-                    order: current.order.filter((entry) => entry !== key),
-                    closing: withoutKeys(current.closing, [key]),
-                }));
+        setTracking((current) =>
+            current.closing[key] === undefined
+                ? current
+                : {
+                      ...current,
+                      order: current.order.filter((entry) => entry !== key),
+                      closing: withoutKeys(current.closing, [key]),
+                  },
+        );
     }, []);
 
     const sources = { state, descriptors, closing: tracking.closing };
 
-    const pages = tracking.order
-        .map((key) => resolvePage(key, sources, describe))
-        .filter((page) => page !== undefined);
+    const pages = tracking.order.map((key) => resolvePage(key, sources, describe)).filter((page) => page !== undefined);
 
     return { pages, release };
 };

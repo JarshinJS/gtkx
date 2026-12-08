@@ -1,5 +1,6 @@
-import type { Config } from "@gtkx/config";
+import type { ApplicationConfig } from "@gtkx/config";
 import type {
+    DeployArchName,
     DeployConfig,
     DeployDesktopAction,
     DeployDeveloper,
@@ -30,7 +31,9 @@ import { resolveVersions } from "./version.js";
 
 type SettingsRequest = {
     root: string;
-    config: Config;
+    config: ApplicationConfig;
+    configFile: string;
+    arch: DeployArchName;
     outDirOverride?: string | undefined;
     now?: Date | undefined;
 };
@@ -44,17 +47,17 @@ type ResolvedCore = {
 
 type IdentitySlice = Pick<
     DeploySettings,
-    | "applicationId" |
-    "binaryName" |
-    "copyright" |
-    "description" |
-    "developer" |
-    "genericName" |
-    "homepage" |
-    "license" |
-    "metadataLicense" |
-    "name" |
-    "summary"
+    | "applicationId"
+    | "binaryName"
+    | "copyright"
+    | "description"
+    | "developer"
+    | "genericName"
+    | "homepage"
+    | "license"
+    | "metadataLicense"
+    | "name"
+    | "summary"
 >;
 
 type MetadataSlice = Pick<
@@ -64,13 +67,13 @@ type MetadataSlice = Pick<
 
 type DesktopSlice = Pick<
     DeploySettings,
-    | "desktopActions" |
-    "desktopEntry" |
-    "execArgs" |
-    "execToken" |
-    "fileAssociations" |
-    "isDbusActivatable" |
-    "protocols"
+    | "desktopActions"
+    | "desktopEntry"
+    | "execArgs"
+    | "execToken"
+    | "fileAssociations"
+    | "isDbusActivatable"
+    | "protocols"
 >;
 
 const ISO_DATE_LENGTH = 10;
@@ -174,13 +177,21 @@ const resolveDeploySettings = (request: SettingsRequest): DeploySettings => {
     const deploy = core.identity.deploy;
 
     return {
+        configFile: request.configFile,
         ...identitySlice(core),
         ...metadataSlice(request.root, core),
         ...desktopSlice(deploy),
-        extraFiles: resolveExtraFiles(deploy),
+        extraFiles: resolveExtraFiles(request.root, deploy),
         versions: core.versions,
-        arch: resolveArch(),
-        paths: resolvePaths({ root: request.root, deploy, outDirOverride: request.outDirOverride }),
+        arch: resolveArch(request.arch),
+        paths: resolvePaths({
+            root: request.root,
+            deploy,
+            applicationIcon: request.config.applicationIcon,
+            applicationId: request.config.applicationId,
+            outDirOverride: request.outDirOverride,
+            arch: request.arch,
+        }),
         ...resolveLibraries(request.root, request.config),
         deploy,
     };

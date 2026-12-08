@@ -1,13 +1,7 @@
 import type { DrawerNavigationState, ParamListBase } from "@react-navigation/core";
 import type { ReactNode } from "react";
 import * as Gtk from "@gtkx/gi/gtk";
-import {
-    AdwHeaderBar,
-    AdwOverlaySplitView,
-    AdwToolbarView,
-    AdwViewStack,
-    AdwWindowTitle,
-} from "@gtkx/jsx/adw";
+import { AdwHeaderBar, AdwOverlaySplitView, AdwToolbarView, AdwViewStack, AdwWindowTitle } from "@gtkx/jsx/adw";
 import { GtkButton, GtkScrolledWindow } from "@gtkx/jsx/gtk";
 import { DrawerActions } from "@react-navigation/core";
 import { useCallback, useEffect, useRef } from "react";
@@ -21,7 +15,6 @@ import type {
 import { HeaderBar } from "../shared/header-bar.js";
 import { getFocusedRoute, requireDescriptor } from "../shared/routes.js";
 import { ScenePage } from "../shared/scene-page.js";
-import { useLoadedRoutes } from "../shared/use-loaded-routes.js";
 import { usePopToTopOnBlur } from "../shared/use-pop-to-top-on-blur.js";
 import { DrawerCollapsedContext } from "./drawer-collapsed-context.js";
 import { DrawerItemList } from "./drawer-item-list.js";
@@ -40,23 +33,24 @@ type DrawerHeaderProps = {
 
 type DrawerPageProps = {
     descriptor: DrawerDescriptor;
+    isFocused: boolean;
     isLoaded: boolean;
 };
 
 const PACK_TYPES = { start: Gtk.PackType.START, end: Gtk.PackType.END } as const;
 
 const useSidebarSync = (navigation: DrawerNavigationHelpers): ((isShown: boolean | null) => void) =>
-    useCallback((isShown: boolean | null) => {
-        const current = navigation.getState();
-        const isOpen = getDrawerStatus(current) === "open";
+    useCallback(
+        (isShown: boolean | null) => {
+            if (isShown === null) {
+                return;
+            }
 
-        if (isShown === null || isShown === isOpen) {
-            return;
-        }
-
-        const action = isShown ? DrawerActions.openDrawer() : DrawerActions.closeDrawer();
-        navigation.dispatch({ ...action, target: current.key });
-    }, [navigation]);
+            const action = isShown ? DrawerActions.openDrawer() : DrawerActions.closeDrawer();
+            navigation.dispatch({ ...action, target: navigation.getState().key });
+        },
+        [navigation],
+    );
 
 const useCloseOnNavigate = (
     state: DrawerNavigationState<ParamListBase>,
@@ -70,14 +64,14 @@ const useCloseOnNavigate = (
         const hasChanged = previousKeyRef.current !== focusedKey;
         previousKeyRef.current = focusedKey;
 
-        if (hasChanged && isCollapsed && getDrawerStatus(navigation.getState()) === "open") {
+        if (hasChanged && isCollapsed) {
             navigation.dispatch({ ...DrawerActions.closeDrawer(), target: navigation.getState().key });
         }
     }, [focusedKey, isCollapsed, navigation]);
 };
 
 const DrawerContent = (props: DrawerContentProps): ReactNode => (
-    <AdwToolbarView topBar={<AdwHeaderBar />}>
+    <AdwToolbarView top={<AdwHeaderBar />}>
         <GtkScrolledWindow hscrollbarPolicy={Gtk.PolicyType.NEVER}>
             <DrawerItemList {...props} />
         </GtkScrolledWindow>
@@ -115,13 +109,14 @@ const DrawerHeader = ({ descriptor, navigation }: DrawerHeaderProps): ReactNode 
     );
 };
 
-const DrawerPage = ({ descriptor, isLoaded }: DrawerPageProps): ReactNode => {
+const DrawerPage = ({ descriptor, isFocused, isLoaded }: DrawerPageProps): ReactNode => {
     const { route, options } = descriptor;
 
     return (
         <ScenePage
             name={route.key}
             title={options.title ?? route.name}
+            isFocused={isFocused}
             isLoaded={isLoaded || options.lazy === false}
             render={() => descriptor.render()}
         />
@@ -132,7 +127,6 @@ const DrawerView = ({ state, navigation, descriptors, drawerContent, ...config }
     const { collapsed = false, sidebarPosition = "start", pinSidebar, minSidebarWidth, maxSidebarWidth } = config;
     const focused = getFocusedRoute(state);
     const descriptor = requireDescriptor(descriptors, focused.key);
-    const loaded = useLoadedRoutes(focused.key, state.preloadedRouteKeys);
     const onShowSidebarChanged = useSidebarSync(navigation);
     const contentProps = { state, navigation, descriptors };
     const sidebar = drawerContent === undefined ? <DrawerContent {...contentProps} /> : drawerContent(contentProps);
@@ -152,13 +146,14 @@ const DrawerView = ({ state, navigation, descriptors, drawerContent, ...config }
                 onNotifyShowSidebar={onShowSidebarChanged}
                 sidebar={<>{sidebar}</>}
             >
-                <AdwToolbarView topBar={<DrawerHeader descriptor={descriptor} navigation={navigation} />}>
+                <AdwToolbarView top={<DrawerHeader descriptor={descriptor} navigation={navigation} />}>
                     <AdwViewStack visibleChildName={focused.key}>
                         {state.routes.map((route) => (
                             <DrawerPage
                                 key={route.key}
                                 descriptor={requireDescriptor(descriptors, route.key)}
-                                isLoaded={loaded.has(route.key)}
+                                isFocused={route.key === focused.key}
+                                isLoaded={route.key === focused.key || state.preloadedRouteKeys.includes(route.key)}
                             />
                         ))}
                     </AdwViewStack>

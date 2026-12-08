@@ -7,78 +7,49 @@ use napi::Env;
 use napi::bindgen_prelude::Unknown;
 use napi_derive::napi;
 
+use crate::handle::Handle;
 use crate::{ffi, value};
 
+mod admission;
 mod array;
 mod bigint;
-mod boolean;
 mod boxed;
 mod buffer;
+mod bytes;
 mod callback;
-mod enum_flags;
 mod fundamental;
 mod hashtable;
-mod lease;
+mod match_info;
 mod numeric;
 mod object;
 mod prelude;
 mod r#ref;
-mod resource;
-mod string;
 mod r#struct;
-mod unichar;
+mod view_lending;
 mod void;
 
-pub use array::{ArrayBounds, ArrayCodec, ArrayKind};
+pub(crate) use admission::{validate_call_signature, validate_callback_signature};
+pub use array::{ArrayBounds, ArrayCodec, ArrayKind, ElementOwnership};
 pub use bigint::BigIntCodec;
-pub use boolean::BooleanCodec;
-pub use boxed::BoxedCodec;
+pub use boxed::{BoxedCodec, BoxedTypeSource, Lending};
 pub use buffer::BufferCodec;
+pub use bytes::{BytesCodec, bytes_to_glib_full, read_bytes};
 pub use callback::{CallbackCodec, CallbackScope, DestroyNotifyKind};
-pub use enum_flags::{EnumFlagsCodec, EnumFlagsKind};
+pub(crate) use callback::{CallbackReleasePolicy, validate_callback_outputs};
 pub use fundamental::FundamentalCodec;
 pub use hashtable::{HashTableCodec, HashTableEntryCodec};
-pub(crate) use lease::{LeaseAction, LeaseCodec};
-pub use numeric::{FloatCodec, IntegerCodec, lossless_f64};
+pub use match_info::MatchInfoCodec;
+pub use numeric::{FloatCodec, IntegerCodec};
 pub use object::ObjectCodec;
 pub(crate) use object::{
     acquire_construction_ref, release_construction_ref, tracked_gobject_value,
 };
 pub use r#ref::RefCodec;
-pub(crate) use resource::{PreparedResourceResult, ResourceAction, ResourceCodec};
-pub use string::{StringCodec, str_to_glib_full};
 pub use r#struct::StructCodec;
-pub use unichar::UnicharCodec;
+pub(crate) use view_lending::{
+    ViewAccess, ViewScope, keep_lent_originals, lends_javascript_memory,
+};
 pub use void::VoidCodec;
-
-pub(crate) trait IntegerBacked {
-    fn ffi_codec(&self) -> IntegerCodec;
-}
-
-macro_rules! forward_ffi_encoder {
-    () => {
-        fn libffi_type(&self) -> ::libffi::middle::Type {
-            $crate::ffi::codec::Encoder::libffi_type(&$crate::ffi::codec::IntegerBacked::ffi_codec(
-                self,
-            ))
-        }
-
-        fn call_cif(
-            &self,
-            cif: &::libffi::middle::Cif,
-            ptr: ::libffi::middle::CodePtr,
-            args: &[::libffi::middle::Arg<'_>],
-        ) -> ::anyhow::Result<$crate::ffi::Stash> {
-            $crate::ffi::codec::Encoder::call_cif(
-                &$crate::ffi::codec::IntegerBacked::ffi_codec(self),
-                cif,
-                ptr,
-                args,
-            )
-        }
-    };
-}
-pub(crate) use forward_ffi_encoder;
 
 /// Ownership transfer mode for a marshalled value: `borrowed` leaves the native side owning it,
 /// `full` transfers ownership (and the responsibility to free it) across the FFI boundary.
@@ -186,9 +157,18 @@ impl SlotInit {
 #[enum_dispatch]
 pub trait Encoder {
     fn encode(&self, _env: &Env, value: Unknown<'_>) -> anyhow::Result<ffi::Stash> {
-        let ptr = value::handle_ptr(value, self.object_ptr_context())?;
+        let ptr = self.checked_handle_ptr(value, self.object_ptr_context(), |_| Ok(()))?;
+        if let Some((_, size)) = self.value_layout() {
+            anyhow::ensure!(!ptr.is_null(), "A record passed by value cannot be null");
+            value::handle_ptr_checked(value, "Record value", |handle| handle.check_range(0, size))?;
+            return Ok(ffi::Stash::Inline(ptr));
+        }
+        if ptr.is_null() {
+            return Ok(ffi::Stash::Ptr(ptr));
+        }
+        let release = self.transfer_release()?;
         let transferred = unsafe { self.ref_for_transfer(ptr)? };
-        match self.transfer_release() {
+        match release {
             Some(release) if !transferred.is_null() => {
                 Ok(prelude::full_transfer_stash(transferred, release))
             }
@@ -204,12 +184,44 @@ pub trait Encoder {
         "object"
     }
 
-    fn transfer_release(&self) -> Option<ffi::ReleaseKind> {
+    /// Rejects a handle that does not reference an instance of the type this codec marshals. The
+    /// default accepts anything, for a codec whose value carries no type of its own.
+    fn check_instance(&self, _handle: &Handle) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn checked_handle_ptr<C>(
+        &self,
+        value: Unknown<'_>,
+        context: &str,
+        check: C,
+    ) -> anyhow::Result<*mut c_void>
+    where
+        C: FnOnce(&Handle) -> anyhow::Result<()>,
+    {
+        value::handle_ptr_checked(value, context, |handle| {
+            self.check_instance(handle)?;
+            check(handle)
+        })
+    }
+
+    fn owned_release(&self) -> anyhow::Result<Option<ffi::ReleaseKind>> {
+        Ok(None)
+    }
+
+    fn transfer_release(&self) -> anyhow::Result<Option<ffi::ReleaseKind>> {
+        self.owned_release()
+    }
+
+    fn value_layout(&self) -> Option<(&[Codec], usize)> {
         None
     }
 
     fn libffi_type(&self) -> libffi::Type {
-        libffi::Type::pointer()
+        self.value_layout()
+            .map_or_else(libffi::Type::pointer, |(fields, _)| {
+                libffi::Type::structure(fields.iter().map(Encoder::libffi_type))
+            })
     }
 
     fn append_ffi_arg_types(&self, types: &mut Vec<libffi::Type>) {
@@ -424,80 +436,40 @@ pub enum Codec {
     Integer(IntegerCodec),
     BigInt(BigIntCodec),
     Float(FloatCodec),
-    EnumFlags(EnumFlagsCodec),
-    String(StringCodec),
+    Bytes(BytesCodec),
     Void(VoidCodec),
-    Boolean(BooleanCodec),
     Object(ObjectCodec),
     Boxed(BoxedCodec),
+    MatchInfo(MatchInfoCodec),
     Struct(StructCodec),
     Fundamental(FundamentalCodec),
     Array(ArrayCodec),
     Buffer(BufferCodec),
     HashTable(HashTableCodec),
-    Lease(LeaseCodec),
-    Resource(ResourceCodec),
     Callback(CallbackCodec),
     Ref(RefCodec),
-    Unichar(UnicharCodec),
 }
 
 impl Codec {
-    pub(crate) fn contains_lease(&self) -> bool {
+    pub(crate) fn validate_outbound_hash_tables(&self) -> anyhow::Result<()> {
         match self {
-            Self::Lease(_) => true,
-            Self::Array(array) => array.item_codec.contains_lease(),
-            Self::HashTable(table) => {
-                table.key_codec.contains_lease() || table.value_codec.contains_lease()
-            }
+            Self::HashTable(table) => table.validate_outbound_hash_tables(),
+            Self::Array(array) => array.item_codec.validate_outbound_hash_tables(),
+            Self::Ref(reference) => reference.inner_codec().validate_outbound_hash_tables(),
             Self::Callback(callback) => {
-                callback.arg_codecs.iter().any(Self::contains_lease)
-                    || callback.return_codec.contains_lease()
+                validate_callback_outputs(&callback.arg_codecs, &callback.return_codec)
             }
-            Self::Ref(reference) => reference.inner_codec().contains_lease(),
-            Self::Integer(_)
-            | Self::BigInt(_)
-            | Self::Float(_)
-            | Self::EnumFlags(_)
-            | Self::String(_)
-            | Self::Void(_)
-            | Self::Boolean(_)
-            | Self::Object(_)
-            | Self::Boxed(_)
-            | Self::Struct(_)
-            | Self::Fundamental(_)
-            | Self::Buffer(_)
-            | Self::Resource(_)
-            | Self::Unichar(_) => false,
+            _ => Ok(()),
         }
     }
 
-    pub(crate) fn contains_resource(&self) -> bool {
+    pub(crate) fn field_size(&self) -> Option<usize> {
         match self {
-            Self::Resource(_) => true,
-            Self::Array(array) => array.item_codec.contains_resource(),
-            Self::HashTable(table) => {
-                table.key_codec.contains_resource() || table.value_codec.contains_resource()
-            }
-            Self::Callback(callback) => {
-                callback.arg_codecs.iter().any(Self::contains_resource)
-                    || callback.return_codec.contains_resource()
-            }
-            Self::Ref(reference) => reference.inner_codec().contains_resource(),
-            Self::Integer(_)
-            | Self::BigInt(_)
-            | Self::Float(_)
-            | Self::EnumFlags(_)
-            | Self::String(_)
-            | Self::Void(_)
-            | Self::Boolean(_)
-            | Self::Object(_)
-            | Self::Boxed(_)
-            | Self::Struct(_)
-            | Self::Fundamental(_)
-            | Self::Buffer(_)
-            | Self::Lease(_)
-            | Self::Unichar(_) => false,
+            Self::Struct(codec) if codec.inline => codec.size,
+            Self::Boxed(codec) if codec.inline => codec.size,
+            Self::Fundamental(codec) if codec.inline => None,
+            Self::Void(_) => Some(0),
+            _ => Some(unsafe { (*self.libffi_type().as_raw_ptr()).size }),
         }
     }
 
@@ -506,8 +478,9 @@ impl Codec {
         match self {
             Self::Object(codec) => codec.ownership,
             Self::Boxed(codec) => codec.ownership,
+            Self::MatchInfo(codec) => codec.ownership,
             Self::Struct(codec) => codec.ownership,
-            Self::String(codec) => codec.ownership,
+            Self::Bytes(codec) => codec.ownership,
             Self::Array(codec) => codec.ownership,
             Self::HashTable(codec) => codec.ownership,
             Self::Fundamental(codec) => codec.ownership,
@@ -515,14 +488,9 @@ impl Codec {
             Self::Integer(_)
             | Self::BigInt(_)
             | Self::Float(_)
-            | Self::EnumFlags(_)
             | Self::Void(_)
-            | Self::Boolean(_)
             | Self::Buffer(_)
-            | Self::Lease(_)
-            | Self::Resource(_)
-            | Self::Callback(_)
-            | Self::Unichar(_) => Ownership::Borrowed,
+            | Self::Callback(_) => Ownership::Borrowed,
         }
     }
 
@@ -532,23 +500,47 @@ impl Codec {
             self,
             Codec::Object(_)
                 | Codec::Boxed(_)
+                | Codec::MatchInfo(_)
                 | Codec::Struct(_)
                 | Codec::Fundamental(_)
-                | Codec::Resource(_)
         )
     }
 
     #[must_use]
     pub fn is_scalar(&self) -> bool {
-        matches!(
-            self,
-            Codec::Integer(_)
-                | Codec::BigInt(_)
-                | Codec::Float(_)
-                | Codec::EnumFlags(_)
-                | Codec::Boolean(_)
-                | Codec::Unichar(_)
-        )
+        matches!(self, Codec::Integer(_) | Codec::BigInt(_) | Codec::Float(_))
+    }
+
+    /// Whether an argument encoded by this codec can hand the callee a view's memory.
+    fn can_lend_view(&self) -> bool {
+        match self {
+            Self::Buffer(_) | Self::Array(_) => true,
+            Self::Ref(reference) => matches!(reference.inner_codec(), Self::Array(_)),
+            _ => false,
+        }
+    }
+
+    /// Whether a callee handed this value can run JavaScript: a callback, an object whose signal
+    /// handlers, vfunc overrides or finalizer can be JavaScript, or a record or container that can
+    /// hold either.
+    fn reaches_javascript(&self) -> bool {
+        match self {
+            Self::Callback(_)
+            | Self::Object(_)
+            | Self::Fundamental(_)
+            | Self::Boxed(_)
+            | Self::Struct(_)
+            | Self::MatchInfo(_)
+            | Self::HashTable(_) => true,
+            Self::Array(array) => array.item_codec.reaches_javascript(),
+            Self::Ref(reference) => reference.inner_codec().reaches_javascript(),
+            Self::Integer(_)
+            | Self::BigInt(_)
+            | Self::Float(_)
+            | Self::Bytes(_)
+            | Self::Void(_)
+            | Self::Buffer(_) => false,
+        }
     }
 }
 
@@ -558,25 +550,18 @@ impl std::fmt::Display for Codec {
             Self::Integer(kind) => write!(f, "Integer({kind:?})"),
             Self::BigInt(kind) => write!(f, "BigInt({kind:?})"),
             Self::Float(kind) => write!(f, "Float({kind:?})"),
-            Self::EnumFlags(t) => match t.kind {
-                EnumFlagsKind::Enum => write!(f, "Enum({})", t.get_type_fn_name),
-                EnumFlagsKind::Flags => write!(f, "Flags({})", t.get_type_fn_name),
-            },
-            Self::String(_) => write!(f, "String"),
+            Self::Bytes(_) => write!(f, "Bytes"),
             Self::Void(_) => write!(f, "Void"),
-            Self::Boolean(_) => write!(f, "Boolean"),
             Self::Object(_) => write!(f, "Object"),
             Self::Boxed(t) => write!(f, "Boxed({})", t.type_name),
+            Self::MatchInfo(_) => write!(f, "MatchInfo"),
             Self::Struct(t) => write!(f, "Struct({})", t.ownership),
-            Self::Fundamental(t) => write!(f, "Fundamental({})", t.unref_fn_name),
+            Self::Fundamental(t) => write!(f, "Fundamental({})", t.unref_label),
             Self::Array(_) => write!(f, "Array"),
             Self::Buffer(_) => write!(f, "Buffer"),
             Self::HashTable(_) => write!(f, "HashTable"),
-            Self::Lease(t) => write!(f, "Lease({})", t.inner_codec()),
-            Self::Resource(t) => write!(f, "Resource({})", t.inner_codec()),
             Self::Callback(_) => write!(f, "Callback"),
             Self::Ref(t) => write!(f, "Ref({})", t.inner_codec()),
-            Self::Unichar(_) => write!(f, "Unichar"),
         }
     }
 }

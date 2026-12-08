@@ -16,7 +16,7 @@ const REGISTRY_ID = 2;
 const FIRST_CLIENT_ID = 3;
 const HEADER_SIZE = 8;
 const WORD_SIZE = 4;
-const OPCODE_MASK = 0xFF_FF;
+const OPCODE_MASK = 0xff_ff;
 const DISPLAY_ERROR = 0;
 const DISPLAY_SYNC = 0;
 const DISPLAY_GET_REGISTRY = 1;
@@ -50,7 +50,7 @@ const encodeArgument = (argument: number | string): Buffer => {
 };
 
 const sendRequest = (state: WireState, objectId: number, opcode: number, args: (number | string)[]): void => {
-    const body = Buffer.concat(args.map((argument) => encodeArgument(argument)));
+    const body = Buffer.concat(args.map(encodeArgument));
     const header = Buffer.alloc(HEADER_SIZE);
     header.writeUInt32LE(objectId, 0);
     header.writeUInt32LE(((body.length + HEADER_SIZE) << 16) | opcode, WORD_SIZE);

@@ -2,32 +2,42 @@ import type { StoreOptions } from "@gtkx/codegen";
 import type { ConfigLoader } from "@gtkx/config";
 import type { Plugin, UserConfig } from "vite";
 import { discoverGirNamespaces, resolveGirPath, resolveStore } from "@gtkx/codegen";
-import { createConfigLoader } from "@gtkx/config/internal";
+import { storeViewDir } from "@gtkx/codegen/internal";
+import { createConfigLoader, viteProjectRoot } from "@gtkx/config/internal";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+
+type ProjectSettings = {
+    girPath: string[];
+    isCodegenDisabled: boolean;
+};
 
 type PluginState = {
     root: string;
     loadConfig: ConfigLoader;
-    girPath: string[] | null;
+    settings: ProjectSettings | null;
 };
 
 type GeneratedModule = {
     source: string;
     kind: string;
-    namespace: string | null;
+    namespace: string;
     importer: string;
 };
 
 const GENERATED_MODULE_PATTERN = /^@gtkx\/(gi|jsx)\/([a-z0-9]+)$/;
+const DEFAULT_LIBRARY_NAMESPACES: Set<string> = new Set(["adw", "gtk"]);
 
-const girSearchPaths = async (state: PluginState): Promise<string[]> => {
-    if (state.girPath === null) {
+const loadProjectSettings = async (state: PluginState): Promise<ProjectSettings> => {
+    if (state.settings === null) {
         const { config } = await state.loadConfig.load(state.root);
-        state.girPath = resolveGirPath(config.girPath);
+        state.settings = {
+            girPath: resolveGirPath(config.girPath, state.root),
+            isCodegenDisabled: config.codegen === false,
+        };
     }
 
-    return state.girPath;
+    return state.settings;
 };
 
 const getNamespace = (identifier: string): string => identifier.slice(0, identifier.indexOf("-")).toLowerCase();
@@ -36,10 +46,6 @@ const findGirIdentifier = (girPath: string[], namespace: string): string | undef
     discoverGirNamespaces(girPath).find((identifier) => getNamespace(identifier) === namespace);
 
 const parseGeneratedModule = (source: string, importer: string | undefined): GeneratedModule | null => {
-    if (source === "@gtkx/jsx") {
-        return { source, kind: "jsx", namespace: null, importer: importer ?? "the project's sources" };
-    }
-
     const matched = GENERATED_MODULE_PATTERN.exec(source);
     const kind = matched?.[1];
     const namespace = matched?.[2];
@@ -74,21 +80,15 @@ const hasStoreModule = (storeDir: string, exportKey: string): boolean => {
 };
 
 const unreachableStoreError = (generated: GeneratedModule, options: StoreOptions): Error => {
-    const provided = generated.namespace === null ? "its index module" : `"${generated.namespace}"`;
+    const provided = `"${generated.namespace}"`;
 
     return new Error(
         `Cannot resolve "${generated.source}": the generated store in ${options.storeDir} does provide ` +
-        `${provided}, but its link at ${options.linkDir} is not on the module resolution path of ` +
-        `${generated.importer}. Codegen writes the store into the node_modules the installed @gtkx packages ` +
-        "resolve from; install them where the importing file reaches them, then run gtkx codegen again.",
+            `${provided}, but its link at ${options.linkDir} is not on the module resolution path of ` +
+            `${generated.importer}. Codegen writes the store into the node_modules the installed @gtkx packages ` +
+            "resolve from; install them where the importing file reaches them, then run gtkx codegen again.",
     );
 };
-
-const missingIndexError = (generated: GeneratedModule): Error =>
-    new Error(
-        `Cannot resolve "${generated.source}": the binding store has no index module. ` +
-        "Run gtkx codegen to regenerate the store.",
-    );
 
 const undeclaredLibraryError = (source: string, namespace: string, girPath: string[]): Error => {
     const identifier = findGirIdentifier(girPath, namespace);
@@ -96,38 +96,85 @@ const undeclaredLibraryError = (source: string, namespace: string, girPath: stri
     if (identifier === undefined) {
         return new Error(
             `Cannot resolve "${source}": the binding store has no "${namespace}" module, and no ` +
-            `GIR data for it was found in [${girPath.join(", ")}]. If "${namespace}" is a library, ` +
-            "install its gobject-introspection data package and add its GIR identifier to `libraries` in " +
-            "gtkx.config.ts. Otherwise run gtkx codegen to regenerate the store.",
+                `GIR data for it was found in [${girPath.join(", ")}]. If "${namespace}" is a library, install ` +
+                "its gobject-introspection data package. Adw-1 is bound by default and pulls in Gtk-4.0; add only other " +
+                "GIR identifiers to `libraries` in gtkx.config.ts. Otherwise run gtkx codegen to regenerate the store.",
+        );
+    }
+
+    if (DEFAULT_LIBRARY_NAMESPACES.has(namespace)) {
+        return new Error(
+            `Cannot resolve "${source}": the "${identifier}" bindings have not been generated. ` +
+                "The Adwaita and GTK namespaces are generated implicitly; run gtkx dev or gtkx build again.",
         );
     }
 
     return new Error(
         `Cannot resolve "${source}": the "${identifier}" bindings have not been generated. ` +
-        `Add "${identifier}" to \`libraries\` in gtkx.config.ts, then run gtkx dev or gtkx build again.`,
+            `Add "${identifier}" to \`libraries\` in gtkx.config.ts, then run gtkx dev or gtkx build again.`,
     );
 };
 
-const unresolvedModuleError = async (state: PluginState, generated: GeneratedModule): Promise<Error> => {
+const reusedStoreError = (source: string, namespace: string, girPath: string[]): Error => {
+    const identifier = findGirIdentifier(girPath, namespace) ?? namespace;
+    const remedy = DEFAULT_LIBRARY_NAMESPACES.has(namespace)
+        ? "Run gtkx codegen in the project that generates the binding store"
+        : `Add "${identifier}" to \`libraries\` in the project that generates the binding store and run gtkx codegen there`;
+
+    return new Error(
+        `Cannot resolve "${source}": the installed binding store has no "${identifier}" bindings, and this ` +
+            "project reuses that store without generating bindings (`codegen: false`), so its own `libraries` " +
+            `are not generated. ${remedy}, or remove \`codegen: false\` from gtkx.config.ts.`,
+    );
+};
+
+const unsharedLibraryError = (source: string, namespace: string, girPath: string[]): Error => {
+    const identifier = findGirIdentifier(girPath, namespace) ?? namespace;
+
+    return new Error(
+        `Cannot resolve "${source}": "${identifier}" is not in this project's \`libraries\`. Another project ` +
+            "sharing the generated bindings declares it, but each project can import only the libraries it " +
+            `declares and their dependencies. Add "${identifier}" to \`libraries\` in gtkx.config.ts, then run ` +
+            "gtkx dev or gtkx build again.",
+    );
+};
+
+const isOutsideView = (root: string, options: StoreOptions, namespace: string): boolean => {
+    const viewDir = storeViewDir(root, options);
+
+    return viewDir !== null && !existsSync(join(viewDir, namespace, "index.js"));
+};
+
+const unresolvedModuleError = async (
+    state: PluginState,
+    generated: GeneratedModule,
+    resolverError?: unknown,
+): Promise<unknown> => {
     const options = getStoreOptions(state.root, generated.kind);
-    const exportKey = generated.namespace === null ? "." : `./${generated.namespace}`;
+    const exportKey = `./${generated.namespace}`;
 
-    if (options !== null && hasStoreModule(options.storeDir, exportKey)) {
-        return unreachableStoreError(generated, options);
+    if (options === null || !hasStoreModule(options.storeDir, exportKey)) {
+        const { girPath, isCodegenDisabled } = await loadProjectSettings(state);
+
+        return isCodegenDisabled
+            ? reusedStoreError(generated.source, generated.namespace, girPath)
+            : undeclaredLibraryError(generated.source, generated.namespace, girPath);
     }
 
-    if (generated.namespace === null) {
-        return missingIndexError(generated);
+    if (isOutsideView(state.root, options, generated.namespace)) {
+        const { girPath } = await loadProjectSettings(state);
+
+        return unsharedLibraryError(generated.source, generated.namespace, girPath);
     }
 
-    return undeclaredLibraryError(generated.source, generated.namespace, await girSearchPaths(state));
+    return resolverError ?? unreachableStoreError(generated, options);
 };
 
 function gtkxUndeclaredLibrary(loadConfig: ConfigLoader = createConfigLoader()): Plugin {
     const state: PluginState = {
         root: "",
         loadConfig,
-        girPath: null,
+        settings: null,
     };
 
     return {
@@ -135,23 +182,31 @@ function gtkxUndeclaredLibrary(loadConfig: ConfigLoader = createConfigLoader()):
         enforce: "pre",
 
         config(config: UserConfig) {
-            state.root = config.root ?? process.cwd();
+            state.root = viteProjectRoot(config);
         },
 
-        async resolveId(source, importer, options) {
-            const generated = parseGeneratedModule(source, importer);
+        resolveId: {
+            filter: { id: GENERATED_MODULE_PATTERN },
 
-            if (generated === null) {
-                return;
-            }
+            async handler(source, importer, options) {
+                const generated = parseGeneratedModule(source, importer);
 
-            const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+                if (generated === null) {
+                    return;
+                }
 
-            if (resolved !== null) {
-                return;
-            }
+                const resolved = await this.resolve(source, importer, { ...options, skipSelf: true }).catch(
+                    async (error: unknown) => {
+                        throw await unresolvedModuleError(state, generated, error);
+                    },
+                );
 
-            throw await unresolvedModuleError(state, generated);
+                if (resolved !== null) {
+                    return;
+                }
+
+                throw await unresolvedModuleError(state, generated);
+            },
         },
     };
 }

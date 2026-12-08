@@ -1,46 +1,48 @@
 import * as Gdk from "@gtkx/gi/gdk";
+import * as Gsk from "@gtkx/gi/gsk";
 import * as Gtk from "@gtkx/gi/gtk";
 import { GtkBox, GtkFrame, GtkImage, GtkLabel, GtkListBox, GtkListBoxRow, GtkScrolledWindow } from "@gtkx/jsx/gtk";
-import { path as aliasPath } from "#data/demos/gestures/cursors/alias_cursor.png";
-import { path as allResizePath } from "#data/demos/gestures/cursors/all_resize_cursor.png";
-import { path as allScrollPath } from "#data/demos/gestures/cursors/all_scroll_cursor.png";
-import { path as cellPath } from "#data/demos/gestures/cursors/cell_cursor.png";
-import { path as colResizePath } from "#data/demos/gestures/cursors/col_resize_cursor.png";
-import { path as contextMenuPath } from "#data/demos/gestures/cursors/context_menu_cursor.png";
-import { path as copyPath } from "#data/demos/gestures/cursors/copy_cursor.png";
-import { path as crosshairPath } from "#data/demos/gestures/cursors/crosshair_cursor.png";
-import { path as defaultPath } from "#data/demos/gestures/cursors/default_cursor.png";
-import { path as dndAskPath } from "#data/demos/gestures/cursors/dnd_ask_cursor.png";
-import { path as eResizePath } from "#data/demos/gestures/cursors/e_resize_cursor.png";
-import { path as ewResizePath } from "#data/demos/gestures/cursors/ew_resize_cursor.png";
-import { path as grabPath } from "#data/demos/gestures/cursors/grab_cursor.png";
-import { path as grabbingPath } from "#data/demos/gestures/cursors/grabbing_cursor.png";
-import { path as gtkLogoPath } from "#data/demos/gestures/cursors/gtk_logo_cursor.png";
-import { path as helpPath } from "#data/demos/gestures/cursors/help_cursor.png";
-import { path as movePath } from "#data/demos/gestures/cursors/move_cursor.png";
-import { path as nResizePath } from "#data/demos/gestures/cursors/n_resize_cursor.png";
-import { path as neResizePath } from "#data/demos/gestures/cursors/ne_resize_cursor.png";
-import { path as neswResizePath } from "#data/demos/gestures/cursors/nesw_resize_cursor.png";
-import { path as noDropPath } from "#data/demos/gestures/cursors/no_drop_cursor.png";
-import { path as nonePath } from "#data/demos/gestures/cursors/none_cursor.png";
-import { path as notAllowedPath } from "#data/demos/gestures/cursors/not_allowed_cursor.png";
-import { path as nsResizePath } from "#data/demos/gestures/cursors/ns_resize_cursor.png";
-import { path as nwResizePath } from "#data/demos/gestures/cursors/nw_resize_cursor.png";
-import { path as nwseResizePath } from "#data/demos/gestures/cursors/nwse_resize_cursor.png";
-import { path as pointerPath } from "#data/demos/gestures/cursors/pointer_cursor.png";
-import { path as progressPath } from "#data/demos/gestures/cursors/progress_cursor.png";
-import { path as rowResizePath } from "#data/demos/gestures/cursors/row_resize_cursor.png";
-import { path as sResizePath } from "#data/demos/gestures/cursors/s_resize_cursor.png";
-import { path as seResizePath } from "#data/demos/gestures/cursors/se_resize_cursor.png";
-import { path as swResizePath } from "#data/demos/gestures/cursors/sw_resize_cursor.png";
-import { path as textPath } from "#data/demos/gestures/cursors/text_cursor.png";
-import { path as verticalTextPath } from "#data/demos/gestures/cursors/vertical_text_cursor.png";
-import { path as wResizePath } from "#data/demos/gestures/cursors/w_resize_cursor.png";
-import { path as waitPath } from "#data/demos/gestures/cursors/wait_cursor.png";
-import { path as zoomInPath } from "#data/demos/gestures/cursors/zoom_in_cursor.png";
-import { path as zoomOutPath } from "#data/demos/gestures/cursors/zoom_out_cursor.png";
 import type { Demo } from "../types.js";
-import { useCssResource } from "../../use-css-resource.js";
+import gtkLogoSvgPath from "../../../data/demos/drawing/gtk-logo.svg?resource";
+import aliasPath from "../../../data/demos/gestures/cursors/alias_cursor.png?resource";
+import allResizePath from "../../../data/demos/gestures/cursors/all_resize_cursor.png?resource";
+import allScrollPath from "../../../data/demos/gestures/cursors/all_scroll_cursor.png?resource";
+import cellPath from "../../../data/demos/gestures/cursors/cell_cursor.png?resource";
+import colResizePath from "../../../data/demos/gestures/cursors/col_resize_cursor.png?resource";
+import contextMenuPath from "../../../data/demos/gestures/cursors/context_menu_cursor.png?resource";
+import copyPath from "../../../data/demos/gestures/cursors/copy_cursor.png?resource";
+import crosshairPath from "../../../data/demos/gestures/cursors/crosshair_cursor.png?resource";
+import defaultPath from "../../../data/demos/gestures/cursors/default_cursor.png?resource";
+import dndAskPath from "../../../data/demos/gestures/cursors/dnd_ask_cursor.png?resource";
+import eResizePath from "../../../data/demos/gestures/cursors/e_resize_cursor.png?resource";
+import ewResizePath from "../../../data/demos/gestures/cursors/ew_resize_cursor.png?resource";
+import grabPath from "../../../data/demos/gestures/cursors/grab_cursor.png?resource";
+import grabbingPath from "../../../data/demos/gestures/cursors/grabbing_cursor.png?resource";
+import helpPath from "../../../data/demos/gestures/cursors/help_cursor.png?resource";
+import movePath from "../../../data/demos/gestures/cursors/move_cursor.png?resource";
+import nResizePath from "../../../data/demos/gestures/cursors/n_resize_cursor.png?resource";
+import neResizePath from "../../../data/demos/gestures/cursors/ne_resize_cursor.png?resource";
+import neswResizePath from "../../../data/demos/gestures/cursors/nesw_resize_cursor.png?resource";
+import noDropPath from "../../../data/demos/gestures/cursors/no_drop_cursor.png?resource";
+import nonePath from "../../../data/demos/gestures/cursors/none_cursor.png?resource";
+import notAllowedPath from "../../../data/demos/gestures/cursors/not_allowed_cursor.png?resource";
+import nsResizePath from "../../../data/demos/gestures/cursors/ns_resize_cursor.png?resource";
+import nwResizePath from "../../../data/demos/gestures/cursors/nw_resize_cursor.png?resource";
+import nwseResizePath from "../../../data/demos/gestures/cursors/nwse_resize_cursor.png?resource";
+import pointerPath from "../../../data/demos/gestures/cursors/pointer_cursor.png?resource";
+import progressPath from "../../../data/demos/gestures/cursors/progress_cursor.png?resource";
+import rowResizePath from "../../../data/demos/gestures/cursors/row_resize_cursor.png?resource";
+import sResizePath from "../../../data/demos/gestures/cursors/s_resize_cursor.png?resource";
+import seResizePath from "../../../data/demos/gestures/cursors/se_resize_cursor.png?resource";
+import swResizePath from "../../../data/demos/gestures/cursors/sw_resize_cursor.png?resource";
+import textPath from "../../../data/demos/gestures/cursors/text_cursor.png?resource";
+import verticalTextPath from "../../../data/demos/gestures/cursors/vertical_text_cursor.png?resource";
+import wResizePath from "../../../data/demos/gestures/cursors/w_resize_cursor.png?resource";
+import waitPath from "../../../data/demos/gestures/cursors/wait_cursor.png?resource";
+import zoomInPath from "../../../data/demos/gestures/cursors/zoom_in_cursor.png?resource";
+import zoomOutPath from "../../../data/demos/gestures/cursors/zoom_out_cursor.png?resource";
+import gtkLogoPath from "../../../data/demos/gtk_logo_cursor.png?resource";
+import { CssResource } from "../../css-resource.js";
 import cursorsCss from "./cursors.css?raw";
 import sourceCode from "./cursors.tsx?raw";
 
@@ -133,6 +135,25 @@ function getCursorTexture(info: CursorInfo): Gdk.Texture {
     return texture;
 }
 
+const gtkLogoTextureCallback: Gdk.CursorGetTextureCallback = (_cursor, cursorSize, scale) => {
+    const scaledSize = Math.ceil(cursorSize * scale);
+    const display = Gdk.Display.getDefault();
+    const snapshot = Gtk.Snapshot.new();
+    Gtk.Svg.newFromResource(gtkLogoSvgPath).snapshot(snapshot, scaledSize, scaledSize);
+    const node = snapshot.toNode();
+
+    if (display === null || node === null) {
+        return [null, 0, 0, 0, 0];
+    }
+
+    const renderer = Gsk.CairoRenderer.new();
+    renderer.realizeForDisplay(display);
+    const texture = renderer.renderTexture(node, null);
+    renderer.unrealize();
+
+    return [texture, cursorSize, cursorSize, Math.round((18 * cursorSize) / 32), Math.round((2 * cursorSize) / 32)];
+};
+
 const buildCursorVariants = (info: CursorInfo) => {
     const texture = getCursorTexture(info);
     const named = Gdk.Cursor.newFromName(info.name, null);
@@ -140,10 +161,15 @@ const buildCursorVariants = (info: CursorInfo) => {
 
     if (info.name === "gtk-logo") {
         const defaultFallback = Gdk.Cursor.newFromName("default", null);
-        const imageWithDefaultFallback = Gdk.Cursor.newFromTexture(texture, info.hotX, info.hotY, defaultFallback);
-        const imageWithFallback = Gdk.Cursor.newFromTexture(texture, info.hotX, info.hotY, defaultFallback);
+        const callback = Gdk.Cursor.newFromCallback(gtkLogoTextureCallback, defaultFallback);
+        const imageWithFallback = Gdk.Cursor.newFromTexture(
+            texture,
+            info.hotX,
+            info.hotY,
+            Gdk.Cursor.newFromName(info.name, null),
+        );
 
-        return [named, image, imageWithDefaultFallback, imageWithFallback] as const;
+        return [named, image, callback, imageWithFallback] as const;
     }
 
     const namedWithFallback = Gdk.Cursor.newFromName(
@@ -164,26 +190,33 @@ const buildCursorVariants = (info: CursorInfo) => {
 const buildCursorTooltips = (info: CursorInfo): [string, string, string, string] =>
     info.name === "gtk-logo"
         ? [
-                "The \"gtk-logo\" named cursor",
-                "An image cursor for the GTK logo",
-                "An image cursor falling back to the \"default\" cursor",
-                "An image cursor falling back to the \"default\" cursor",
-            ]
+              'The "gtk-logo" named cursor',
+              "An image cursor for the GTK logo",
+              "A callback cursor for the GTK logo",
+              'An image cursor falling back to the "gtk-logo" cursor',
+          ]
         : [
-                `The "${info.name}" named cursor`,
-                "An image cursor",
-                `The "${info.name}" named cursor falling back to an image cursor`,
-                `An image cursor falling back to the "${info.name}" cursor`,
-            ];
+              `The "${info.name}" named cursor`,
+              "An image cursor",
+              `The "${info.name}" named cursor falling back to an image cursor`,
+              `An image cursor falling back to the "${info.name}" cursor`,
+          ];
 
 const CursorPreview = ({ info }: { info: CursorInfo }) => {
     const texture = getCursorTexture(info);
 
-    return <GtkImage paintable={texture} />;
+    return <GtkImage paintable={texture} accessibleLabel={`${info.name} cursor preview`} />;
 };
 
-const CursorFrame = ({ cursor, tooltip }: { cursor: Gdk.Cursor; tooltip: string }) => (
-    <GtkFrame widthRequest={32} heightRequest={32} cssClasses={["cursorbg"]} cursor={cursor} tooltipText={tooltip} />
+const CursorFrame = ({ cursor, tooltip }: { cursor: Gdk.Cursor | null; tooltip: string }) => (
+    <GtkFrame
+        widthRequest={32}
+        heightRequest={32}
+        cssClasses={["cursorbg"]}
+        cursor={cursor}
+        tooltipText={tooltip}
+        accessibleLabel={tooltip}
+    />
 );
 
 const CursorRow = ({ info }: { info: CursorInfo }) => {
@@ -217,24 +250,25 @@ const CursorGroup = ({ rows }: { rows: CursorInfo[] }) => (
 );
 
 function CursorsDemo() {
-    useCssResource(cursorsCss);
-
     return (
-        <GtkScrolledWindow name="scrolled" hscrollbarPolicy={Gtk.PolicyType.NEVER} propagateNaturalHeight hexpand>
-            <GtkBox
-                orientation={Gtk.Orientation.VERTICAL}
-                marginStart={60}
-                marginEnd={60}
-                marginTop={60}
-                marginBottom={60}
-                spacing={10}
-                halign={Gtk.Align.CENTER}
-            >
-                {GROUPS.map((rows) => (
-                    <CursorGroup key={rows[0]?.name ?? ""} rows={rows} />
-                ))}
-            </GtkBox>
-        </GtkScrolledWindow>
+        <>
+            <CssResource css={cursorsCss} />
+            <GtkScrolledWindow name="scrolled" hscrollbarPolicy={Gtk.PolicyType.NEVER} propagateNaturalHeight hexpand>
+                <GtkBox
+                    orientation={Gtk.Orientation.VERTICAL}
+                    marginStart={60}
+                    marginEnd={60}
+                    marginTop={60}
+                    marginBottom={60}
+                    spacing={10}
+                    halign={Gtk.Align.CENTER}
+                >
+                    {GROUPS.map((rows) => (
+                        <CursorGroup key={rows[0]?.name ?? ""} rows={rows} />
+                    ))}
+                </GtkBox>
+            </GtkScrolledWindow>
+        </>
     );
 }
 

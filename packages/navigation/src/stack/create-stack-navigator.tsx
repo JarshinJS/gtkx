@@ -46,7 +46,7 @@ const createStackScreen: StaticScreenFactory<StackTypeBag> = createScreenFactory
 
 /** Renders the screens of a {@link createStackNavigator} as pages of an `AdwNavigationView`. */
 function StackNavigator({ popOnEscape, ...options }: StackNavigatorProps): ReactNode {
-    const { state, describe, descriptors, navigation, NavigationContent } = useNavigationBuilder<
+    const { state, describe, descriptors, navigation, render } = useNavigationBuilder<
         StackNavigationState<ParamListBase>,
         StackRouterOptions,
         StackActionHelpers<ParamListBase>,
@@ -54,16 +54,14 @@ function StackNavigator({ popOnEscape, ...options }: StackNavigatorProps): React
         StackNavigationEventMap
     >(StackRouter, options);
 
-    return (
-        <NavigationContent>
-            <StackView
-                popOnEscape={popOnEscape}
-                state={state}
-                navigation={navigation}
-                descriptors={descriptors}
-                describe={describe}
-            />
-        </NavigationContent>
+    return render(
+        <StackView
+            popOnEscape={popOnEscape}
+            state={state}
+            navigation={navigation}
+            descriptors={descriptors}
+            describe={describe}
+        />,
     );
 }
 
@@ -72,7 +70,17 @@ function createStackNavigator<
     const ParamList extends ParamListBase,
     const NavigatorID extends string | undefined = string | undefined,
     const TypeBag extends NavigatorTypeBagBase = StackTypeBag<ParamList, NavigatorID>,
-    const Config extends StaticConfig<TypeBag> | undefined = undefined,
+>(): TypedNavigator<TypeBag, undefined>;
+/** Creates a stack navigator rendered with `AdwNavigationView`: pushes and pops animate like native Adwaita pages. */
+function createStackNavigator<
+    const ParamList extends ParamListBase,
+    const NavigatorID extends string | undefined = string | undefined,
+    const TypeBag extends NavigatorTypeBagBase = StackTypeBag<ParamList, NavigatorID>,
+    const Config extends StaticConfig<TypeBag> = StaticConfig<TypeBag>,
+>(config: Config): TypedNavigator<TypeBag, Config>;
+function createStackNavigator<
+    const TypeBag extends NavigatorTypeBagBase,
+    const Config extends StaticConfig<TypeBag> | undefined,
 >(config?: Config): TypedNavigator<TypeBag, Config> {
     return createNavigatorFactory(StackNavigator)(config) as TypedNavigator<TypeBag, Config>;
 }

@@ -1,9 +1,4 @@
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { z } from "zod";
-
-type Request = z.infer<typeof RequestSchema>;
-type Response = z.infer<typeof ResponseSchema>;
 
 type SerializedWidget = {
     id: string;
@@ -25,11 +20,7 @@ type SerializedProperty = {
     note?: string;
 };
 
-type AppInfo = {
-    applicationId: string;
-    pid: number;
-    projectRoot?: string;
-};
+type AppInfo = z.output<typeof RegisterParamsSchema>;
 
 type ServerRequestParams<Method extends keyof typeof ServerRequestParamsSchemas> = z.infer<
     (typeof ServerRequestParamsSchemas)[Method]
@@ -37,47 +28,12 @@ type ServerRequestParams<Method extends keyof typeof ServerRequestParamsSchemas>
 
 type ParamsSchema<Output> = z.ZodType<Output>;
 type ServerInitiatedMethod = keyof typeof ServerRequestParamsSchemas;
-type Message = Request | Response;
 
-const RequestSchema: z.ZodObject<
-    {
-        id: z.ZodString;
-        method: z.ZodString;
-        params: z.ZodOptional<z.ZodUnknown>;
-    }
-> = z.object({
-    id: z.string(),
-    method: z.string(),
-    params: z.unknown().optional(),
-});
-
-const ErrorSchema: z.ZodObject<
-    { code: z.ZodNumber; message: z.ZodString; data: z.ZodOptional<z.ZodUnknown> }
-> = z.object({
-    code: z.number(),
-    message: z.string(),
-    data: z.unknown().optional(),
-});
-
-const ResponseSchema: z.ZodObject<
-    {
-        id: z.ZodString;
-        result: z.ZodOptional<z.ZodUnknown>;
-        error: z.ZodOptional<typeof ErrorSchema>;
-    }
-> = z.object({
-    id: z.string(),
-    result: z.unknown().optional(),
-    error: ErrorSchema.optional(),
-});
-
-const RegisterParamsSchema: z.ZodObject<
-    {
-        applicationId: z.ZodString;
-        pid: z.ZodNumber;
-        projectRoot: z.ZodOptional<z.ZodString>;
-    }
-> = z.object({
+const RegisterParamsSchema: z.ZodObject<{
+    applicationId: z.ZodString;
+    pid: z.ZodNumber;
+    projectRoot: z.ZodOptional<z.ZodString>;
+}> = z.object({
     applicationId: z.string(),
     pid: z.number(),
     projectRoot: z.string().optional(),
@@ -90,61 +46,78 @@ const widgetIdParams: z.ZodObject<{ widgetId: z.ZodString }> = z.object({
 });
 
 const DEFAULT_SUBTREE_DEPTH = 8;
+/** How long an app's MCP client waits after losing or failing to reach the server before connecting again. */
+const RECONNECT_DELAY_MS = 2000;
 const MAX_SUBTREE_WIDGETS = 30;
 
-const widgetPropsParams: z.ZodObject<
-    {
-        widgetId: z.ZodString;
-        properties: z.ZodOptional<z.ZodArray<z.ZodString>>;
-        maxDepth: z.ZodOptional<z.ZodNumber>;
-    }
-> = z.object({
+const widgetPropsParams: z.ZodObject<{
+    widgetId: z.ZodString;
+    properties: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    maxDepth: z.ZodOptional<z.ZodNumber>;
+}> = z.object({
     widgetId: z.string(),
     properties: z.array(z.string()).optional(),
     maxDepth: z.number().int().nonnegative().optional(),
 });
 
-const treeParams: z.ZodObject<
-    { rootId: z.ZodOptional<z.ZodString>; maxDepth: z.ZodOptional<z.ZodNumber> }
-> = z.object({
+const treeParams: z.ZodObject<{ rootId: z.ZodOptional<z.ZodString>; maxDepth: z.ZodOptional<z.ZodNumber> }> = z.object({
     rootId: z.string().optional(),
     maxDepth: z.number().int().nonnegative().optional(),
 });
 
 const queryOptionsSchema: z.ZodObject<
-    { name: z.ZodOptional<z.ZodString>; exact: z.ZodOptional<z.ZodBoolean>; timeout: z.ZodOptional<z.ZodNumber> }
-> = z.object({
-    name: z.string().optional(),
-    exact: z.boolean().optional(),
-    timeout: z.number().optional(),
+    {
+        name: z.ZodOptional<z.ZodString>;
+        exact: z.ZodOptional<z.ZodBoolean>;
+        timeout: z.ZodOptional<z.ZodNumber>;
+    },
+    z.core.$strict
+> = z.strictObject({
+    name: z.string().optional().describe('With by:"role", the accessible name the widget must also have.'),
+    exact: z
+        .boolean()
+        .optional()
+        .describe(
+            "When true (the default), the value and name must match whole and case-sensitively; when false, " +
+                "they match case-insensitively as substrings.",
+        ),
+    timeout: z.number().optional().describe("Milliseconds to keep retrying while nothing matches (default: 1000)."),
 });
 
-const queryParams: z.ZodObject<
-    {
-        by: z.ZodEnum<{ role: "role"; text: "text"; name: "name"; labelText: "labelText" }>;
-        value: z.ZodUnion<[z.ZodString, z.ZodNumber]>;
-        options: z.ZodOptional<typeof queryOptionsSchema>;
-    }
-> = z.object({
+const queryParams: z.ZodObject<{
+    by: z.ZodEnum<{ role: "role"; text: "text"; name: "name"; labelText: "labelText" }>;
+    value: z.ZodUnion<[z.ZodString, z.ZodNumber]>;
+    options: z.ZodOptional<typeof queryOptionsSchema>;
+}> = z.object({
     by: z.enum(["role", "text", "name", "labelText"]),
     value: z.union([z.string(), z.number()]),
     options: queryOptionsSchema.optional(),
 });
 
-const typeParams: z.ZodObject<
-    { widgetId: z.ZodString; text: z.ZodString; clear: z.ZodOptional<z.ZodBoolean> }
-> = z.object({ widgetId: z.string(), text: z.string(), clear: z.boolean().optional() });
+const typeParams: z.ZodObject<{ widgetId: z.ZodString; text: z.ZodString; clear: z.ZodOptional<z.ZodBoolean> }> =
+    z.object({ widgetId: z.string(), text: z.string(), clear: z.boolean().optional() });
 
-const fireEventParams: z.ZodObject<
-    { widgetId: z.ZodString; signal: z.ZodString; args: z.ZodOptional<z.ZodArray<z.ZodUnknown>> }
-> = z.object({ widgetId: z.string(), signal: z.string(), args: z.array(z.unknown()).optional() });
-
-const screenshotParams: z.ZodObject<
-    { windowId: z.ZodOptional<z.ZodString>; path: z.ZodOptional<z.ZodString> }
-> = z.object({
-    windowId: z.string().optional(),
-    path: z.string().optional(),
+const pressKeysParams: z.ZodObject<{ widgetId: z.ZodOptional<z.ZodString>; keys: z.ZodString }> = z.object({
+    widgetId: z.string().optional(),
+    keys: z.string(),
 });
+
+const pointerParams: z.ZodObject<{ widgetId: z.ZodString; input: z.ZodString }> = z.object({
+    widgetId: z.string(),
+    input: z.string(),
+});
+
+const fireEventParams: z.ZodObject<{
+    widgetId: z.ZodString;
+    signal: z.ZodString;
+    args: z.ZodOptional<z.ZodArray<z.ZodUnknown>>;
+}> = z.object({ widgetId: z.string(), signal: z.string(), args: z.array(z.unknown()).optional() });
+
+const screenshotParams: z.ZodObject<{ windowId: z.ZodOptional<z.ZodString>; path: z.ZodOptional<z.ZodString> }> =
+    z.object({
+        windowId: z.string().optional(),
+        path: z.string().optional(),
+    });
 
 const ServerRequestParamsSchemas: {
     "app.getWindows": typeof emptyParams;
@@ -153,6 +126,8 @@ const ServerRequestParamsSchemas: {
     "widget.getProps": typeof widgetPropsParams;
     "widget.click": typeof widgetIdParams;
     "widget.type": typeof typeParams;
+    "widget.pressKeys": typeof pressKeysParams;
+    "widget.pointer": typeof pointerParams;
     "widget.fireEvent": typeof fireEventParams;
     "widget.screenshot": typeof screenshotParams;
 } = {
@@ -162,38 +137,31 @@ const ServerRequestParamsSchemas: {
     "widget.getProps": widgetPropsParams,
     "widget.click": widgetIdParams,
     "widget.type": typeParams,
+    "widget.pressKeys": pressKeysParams,
+    "widget.pointer": pointerParams,
     "widget.fireEvent": fireEventParams,
     "widget.screenshot": screenshotParams,
 };
 
-const DEFAULT_SOCKET_PATH: string = join(getRuntimeDir(), "gtkx-mcp.sock");
-
-function getRuntimeDir(): string {
-    return process.env.XDG_RUNTIME_DIR ?? tmpdir();
-}
-
 export {
     DEFAULT_SUBTREE_DEPTH,
+    RECONNECT_DELAY_MS,
     MAX_SUBTREE_WIDGETS,
-    RequestSchema,
-    ResponseSchema,
     RegisterParamsSchema,
     widgetIdParams,
     widgetPropsParams,
     treeParams,
     queryParams,
     typeParams,
+    pressKeysParams,
+    pointerParams,
     fireEventParams,
     screenshotParams,
     ServerRequestParamsSchemas,
-    DEFAULT_SOCKET_PATH,
-    type Request,
-    type Response,
     type SerializedWidget,
     type SerializedProperty,
     type AppInfo,
     type ServerRequestParams,
     type ParamsSchema,
     type ServerInitiatedMethod,
-    type Message,
 };

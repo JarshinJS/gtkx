@@ -1,15 +1,19 @@
-import gtkx from "@gtkx/vitest";
+import { fileURLToPath } from "node:url";
 import { defineConfig, mergeConfig } from "vitest/config";
 import { sourceResolveConfig } from "../../vitest.config.base.js";
 
-export default mergeConfig(
-    sourceResolveConfig,
-    defineConfig({
-        plugins: [gtkx()],
+export default defineConfig(
+    mergeConfig(sourceResolveConfig, {
+        root: fileURLToPath(new URL(".", import.meta.url)),
         test: {
             name: "cli",
-            testTimeout: 600_000,
-            hookTimeout: 600_000,
+            include: ["tests/**/*.test.ts"],
+            setupFiles: ["./tests/setup.ts"],
+            pool: "forks",
+            server: { deps: { external: [/\/packages\/config\/src\//] } },
+            disableConsoleIntercept: true,
+            testTimeout: 120_000,
+            hookTimeout: 120_000,
         },
     }),
 );

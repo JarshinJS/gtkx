@@ -1,26 +1,29 @@
 import type { UserConfig } from "vite";
 import type { Plugin } from "vitest/config";
-import { resolveDataDir } from "../internal/data-dir.js";
+import type { ConfigLoader } from "@gtkx/config";
+import { viteProjectRoot } from "@gtkx/config/internal";
+import type { RetainedStagingDir } from "../internal/staging-dir.js";
+import { projectImportDirs } from "../internal/source-imports.js";
 import { prependSchemaDir, stageAndCompileProjectSchemas } from "../settings/schema.js";
 
-function gtkxSettingsWorkerEnv(): Plugin {
+function gtkxSettingsWorkerEnv(staging: RetainedStagingDir, loadConfig: ConfigLoader): Plugin {
     return {
         name: "gtkx:settings-worker-env",
         enforce: "pre",
 
-        config(config: UserConfig) {
-            const root = config.root ?? process.cwd();
-            const dir = stageAndCompileProjectSchemas(root, resolveDataDir(root));
+        async config(config: UserConfig) {
+            const loaded = await loadConfig.load(viteProjectRoot(config));
+            const dir = stageAndCompileProjectSchemas(loaded.root, staging, projectImportDirs(loaded.root));
 
             if (dir === null) {
                 return;
             }
 
-            process.env.GTKX_DEV_SCHEMA_DIR = dir;
+            const existing = config.test?.env?.GSETTINGS_SCHEMA_DIR ?? process.env.GSETTINGS_SCHEMA_DIR;
 
             return {
                 test: {
-                    env: { GSETTINGS_SCHEMA_DIR: prependSchemaDir(dir, process.env.GSETTINGS_SCHEMA_DIR) },
+                    env: { GSETTINGS_SCHEMA_DIR: prependSchemaDir(dir, existing) },
                 },
             };
         },

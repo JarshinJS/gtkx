@@ -3,15 +3,18 @@ import * as Gtk from "@gtkx/gi/gtk";
 import { GtkColumnView, GtkColumnViewColumn, GtkCustomSorter, GtkSignalListItemFactory } from "@gtkx/jsx/gtk";
 import { useSignal } from "@gtkx/react";
 import { omit } from "@gtkx/utils";
-import { useLayoutEffect, useRef } from "react";
+import { useMemo, useRef } from "react";
 import type { CellSize } from "./internal/cells.js";
 import type { Collection } from "./internal/collection.js";
 import type { ColumnViewColumn, ColumnViewProps, ExpanderDescriptions, SortProps } from "./types.js";
 import { ItemPortals, useItemCells, useRowProps, useSectionHeader } from "./internal/cells.js";
+import { useControlledSync } from "./internal/controlled-sync.js";
 import { useCollection } from "./internal/use-collection.js";
+import { showFirstHeader } from "./internal/first-header.js";
 import { useWidgetRef } from "./internal/use-widget-ref.js";
 
 type SortTarget = { view: Gtk.ColumnView; column: Gtk.ColumnViewColumn | null };
+type SortRequest = Pick<SortProps, "sortColumn" | "sortOrder">;
 
 type ColumnCellsProps = {
     column: ColumnViewColumn<never>;
@@ -29,6 +32,7 @@ type ColumnListProps = Omit<ColumnCellsProps, "column" | "hasExpander"> & {
 const COLUMN_VIEW_PROPS = [
     "items",
     "sections",
+    "isFlat",
     "renderHeader",
     "rowProps",
     "columns",
@@ -42,12 +46,14 @@ const COLUMN_VIEW_PROPS = [
     "sortOrder",
     "onSortChanged",
     "estimatedItemHeight",
-    "children",
     "ref",
 ] as const satisfies (keyof ColumnViewProps)[];
 
-const expanderIndexFor = (columns: ColumnViewColumn<never>[]): number =>
-    columns.findIndex((column) => column.visible !== false);
+const expanderIndexFor = (columns: ColumnViewColumn<never>[]): number => {
+    const marked = columns.findIndex((column) => column.hasExpander === true && column.visible !== false);
+
+    return marked === -1 ? columns.findIndex((column) => column.visible !== false) : marked;
+};
 
 const columnById = (view: Gtk.ColumnView, id: string): Gtk.ColumnViewColumn | null => {
     const columns = view.getColumns();
@@ -92,16 +98,18 @@ const applySort = (
     }
 };
 
-const emitSortChanged = (
+const didEmitSortChanged = (
     sorter: Gtk.ColumnViewSorter | null,
     sorting: RefObject<boolean>,
     sort: SortProps,
-): void => {
+): boolean => {
     if (sorter === null || sorting.current) {
-        return;
+        return false;
     }
 
     sort.onSortChanged?.(sorter.getPrimarySortColumn()?.getId() ?? null, sorter.getPrimarySortOrder());
+
+    return true;
 };
 
 const syncSort = (
@@ -123,16 +131,24 @@ const useColumnSorting = (view: Gtk.ColumnView | null, sort: SortProps, columns:
     const sorting = useRef(false);
     const sorter = view?.getSorter() ?? null;
     const columnSorter = sorter instanceof Gtk.ColumnViewSorter ? sorter : null;
-
-    useSignal(columnSorter, "changed", (): void => {
-        emitSortChanged(columnSorter, sorting, sort);
+    const { sortColumn, sortOrder } = sort;
+    const request = useMemo<SortRequest>(() => ({ sortColumn, sortOrder }), [sortColumn, sortOrder]);
+    const markDrift = useControlledSync({
+        value: request,
+        source: columns,
+        target: view,
+        apply: (value) => {
+            syncSort(sorting, view, value.sortColumn, value.sortOrder);
+        },
     });
 
-    const { sortColumn, sortOrder } = sort;
+    useSignal(columnSorter, "changed", (): void => {
+        const didEmit = didEmitSortChanged(columnSorter, sorting, sort);
 
-    useLayoutEffect(() => {
-        syncSort(sorting, view, sortColumn, sortOrder);
-    }, [view, sortColumn, sortOrder, columns]);
+        if (sortColumn !== undefined && didEmit) {
+            markDrift();
+        }
+    });
 };
 
 const ColumnCells = ({
@@ -144,7 +160,7 @@ const ColumnCells = ({
     size,
 }: ColumnCellsProps): ReactNode => {
     const cells = useItemCells(size);
-    const rest = omit(column, ["id", "renderCell", "isSortable"]);
+    const rest = omit(column, ["id", "renderCell", "isSortable", "hasExpander"]);
 
     return (
         <>
@@ -182,18 +198,25 @@ const ColumnList = ({ columns, collection, expandedIds, expanderDescriptions, si
     ));
 };
 
+/** Call signature of {@link ColumnView}, generic in the item value, section value and item id types. */
+type ColumnViewComponent = <T = unknown, S = unknown, I extends string = string>(
+    props: ColumnViewProps<T, S, I>,
+) => ReactNode;
+
 /**
  * Renders a Gtk.ColumnView from declarative items or sections and a columns array,
  * with controlled selection, expansion, and sorting, per-column header menus,
  * section header rendering, and per-row props such as a screen-reader label.
  */
-function ColumnView<T = unknown, S = unknown>(props: ColumnViewProps<T, S>): ReactNode {
+const ColumnView: ColumnViewComponent = ColumnViewImpl as ColumnViewComponent;
+
+function ColumnViewImpl(props: ColumnViewProps): ReactNode {
     const { renderHeader, rowProps, columns, expandedIds, expanderDescriptions } = props;
     const { sortColumn, sortOrder, onSortChanged, ref } = props;
     const rest = omit(props, COLUMN_VIEW_PROPS);
     const size = { width: -1, height: props.estimatedItemHeight ?? -1 };
     const [view, refCallback] = useWidgetRef<Gtk.ColumnView>(ref);
-    const { collection, selection } = useCollection(props);
+    const { collection, selection } = useCollection({ ...props, onSectionsFilled: () => showFirstHeader(view) });
     const header = useSectionHeader(renderHeader, collection, size);
     const rows = useRowProps(rowProps, collection, expandedIds);
     const columnList = columns as ColumnViewColumn<never>[];

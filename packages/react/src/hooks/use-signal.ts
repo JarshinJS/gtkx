@@ -1,25 +1,7 @@
 import type * as GObject from "@gtkx/gi/gobject";
-import type { SignalHandler } from "@gtkx/runtime";
-import { useLayoutEffect } from "react";
-import { type RefProp, resolveRefProp } from "../utils/ref-prop.js";
-import { useLatestRef } from "./use-latest-ref.js";
-
-/** The signal map `T` declares, from signal name to handler signature. */
-type Signals<T extends GObject.Object> = NonNullable<T["__signals__"]>;
-/** Every signal name `T` declares, on its own or narrowed by a `::detail` suffix. */
-type SignalName<T extends GObject.Object> = keyof Signals<T> | `${keyof Signals<T> & string}::${string}`;
-
-/**
- * The handler signature `T` declares for signal `S`, looked up through any `::detail` suffix and
- * falling back to an untyped `SignalHandler` when the object declares no such signal.
- */
-type TypedSignalHandler<T extends GObject.Object, S extends string> = S extends keyof Signals<T>
-    ? Signals<T>[S]
-    : S extends `${infer TBase}::${string}`
-        ? TBase extends keyof Signals<T>
-            ? Signals<T>[TBase]
-            : SignalHandler
-        : SignalHandler;
+import type { SignalMap, SignalName } from "@gtkx/runtime/internal";
+import { offSignal, onSignal, type SignalHandler } from "@gtkx/runtime";
+import { useEffectEvent, useLayoutEffect } from "react";
 
 /** Options for {@link useSignal}. */
 type UseSignalOptions = {
@@ -32,38 +14,42 @@ type UseSignalOptions = {
 /**
  * Connects a handler to a GObject signal for the lifetime of the component, reconnecting when the object changes.
  *
- * Each emission runs the handler from the latest committed render, so it does not have to be stable and a
- * changing handler never reconnects the signal.
+ * Each emission runs the handler from the latest committed render, so it does not have to be stable and a changing
+ * handler never reconnects the signal. Pass the instance itself, such as state set from a callback ref; a mutable ref
+ * object is not a subscription target. A registered class's declared signals are accepted by name; annotate the
+ * handler's parameters.
  *
  * @param signal The signal name, optionally with a `::detail` suffix.
  * @param options `isAfter` runs the handler after the default handler; `isImmediate` also invokes it on connect.
  */
-function useSignal<T extends GObject.Object, S extends SignalName<T> & string>(
-    object: RefProp<T>,
+function useSignal<T extends Pick<GObject.Object, "__signals__" | "__type__">, S extends SignalName<T>>(
+    object: T | null | undefined,
     signal: S,
-    handler: TypedSignalHandler<T, S>,
+    handler: SignalMap<T>[S],
     { isAfter = false, isImmediate = false }: UseSignalOptions = {},
 ): void {
-    const handlerRef = useLatestRef<SignalHandler>(handler as SignalHandler);
+    const emit = useEffectEvent(handler as SignalHandler);
 
     useLayoutEffect(() => {
-        const resolved = resolveRefProp(object);
-
-        if (!resolved) {
+        if (object == null) {
             return;
         }
 
-        const emit: SignalHandler = (...args) => handlerRef.current(...args);
-        resolved.on(signal, emit, isAfter);
+        onSignal(object, signal, emit, isAfter);
 
-        if (isImmediate) {
-            emit();
+        try {
+            if (isImmediate) {
+                emit();
+            }
+        } catch (error) {
+            offSignal(object, signal, emit);
+            throw error;
         }
 
         return () => {
-            resolved.off(signal, emit);
+            offSignal(object, signal, emit);
         };
-    }, [handlerRef, object, signal, isAfter, isImmediate]);
+    }, [object, signal, isAfter, isImmediate]);
 }
 
 export { useSignal };

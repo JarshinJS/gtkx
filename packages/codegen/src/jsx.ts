@@ -1,5 +1,6 @@
+import type { ElementPropsExport } from "@gtkx/config/elements";
 import type { Library } from "./gir/library.js";
-import type { StoreOptions } from "./store/store-fs.js";
+import type { PreparedStore, StoreOptions } from "./store/store-fs.js";
 import {
     computeJsxFingerprint,
     FINGERPRINT_FILENAME,
@@ -16,11 +17,9 @@ import { generateJsxFiles } from "./store/jsx/pipeline.js";
 type RunJsxCodegenOptions = {
     getLibrary: () => Library;
     jsx: StoreOptions;
-    giStoreDir: string;
-    reactSubexports: string[];
     userComponents: Record<string, ModuleExport>;
     userLazyElements: string[];
-    userProps: Record<string, ModuleExport>;
+    userProps: Record<string, ElementPropsExport>;
     userOmittedProps: OmittedProps;
     isGiRegenerated: boolean;
     isForced: boolean;
@@ -29,18 +28,24 @@ type RunJsxCodegenOptions = {
 type RunJsxCodegenResult = {
     isRegenerated: boolean;
     intrinsicElementCount: number;
+    store?: PreparedStore;
 };
 
 const runJsxCodegen = async (options: RunJsxCodegenOptions): Promise<RunJsxCodegenResult> => {
-    const builtin = await readBuiltinElements(options.reactSubexports, options.giStoreDir);
+    const builtin = await readBuiltinElements();
     const components = { ...builtin.components, ...options.userComponents };
     const lazyElements = [...builtin.lazyElements, ...options.userLazyElements];
-    const props = { ...builtin.props, ...options.userProps };
+    const userProps = Object.fromEntries(
+        Object.entries(options.userProps).map(([name, ref]) => [
+            name,
+            { ...ref, composition: ref.composition ?? "intersection" },
+        ]),
+    );
+    const props = { ...builtin.props, ...userProps };
     const omittedProps = mergeOmittedProps(builtin.omittedProps, options.userOmittedProps);
 
     const fingerprintInput: JsxFingerprintInput = {
         reactVersion: options.jsx.version,
-        reactSubexports: options.reactSubexports,
         components,
         lazyElements,
         props,
@@ -57,30 +62,27 @@ const runJsxCodegen = async (options: RunJsxCodegenOptions): Promise<RunJsxCodeg
 
     const library = options.getLibrary();
 
-    const { namespaces, metadata, intrinsicElementCount, elements } = generateJsxFiles(library, {
-        reactSubexports: options.reactSubexports,
+    const { namespaces, intrinsicElementCount, elements } = generateJsxFiles(library, {
         components,
         lazyElements,
         props,
         omittedProps,
     });
 
-    writeJsxStore({
+    const store = writeJsxStore({
         options: options.jsx,
         namespaces,
-        metadata,
         externalPackages: storeExternalPackages(library),
         rawFiles: [
             {
                 relativePath: FINGERPRINT_FILENAME,
-                content:
-                    `${JSON.stringify(computeJsxFingerprint(fingerprintInput, intrinsicElementCount), null, 2)}\n`,
+                content: `${JSON.stringify(computeJsxFingerprint(fingerprintInput, intrinsicElementCount), null, 2)}\n`,
             },
             { relativePath: ELEMENTS_FILENAME, content: renderGeneratedElements(elements) },
         ],
     });
 
-    return { isRegenerated: true, intrinsicElementCount };
+    return { isRegenerated: true, intrinsicElementCount, store };
 };
 
 const storeExternalPackages = (library: Library): string[] => {

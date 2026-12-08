@@ -1,10 +1,13 @@
 import type { NavigationState } from "@gtkx/navigation";
 import * as Gtk from "@gtkx/gi/gtk";
+import { GtkLabel } from "@gtkx/jsx/gtk";
 import {
     CommonActions,
     createDrawerNavigator,
     createDrawerScreen,
     createNavigationContainerRef,
+    createSplitViewNavigator,
+    createSplitViewScreen,
     createStackNavigator,
     createStackScreen,
     createStaticNavigation,
@@ -12,7 +15,7 @@ import {
     createTabScreen,
 } from "@gtkx/navigation";
 import { act, render, screen, userEvent } from "@gtkx/testing";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
     expectText,
     FirstTabPage,
@@ -51,6 +54,21 @@ const StaticDrawer = createDrawerNavigator({
     },
 });
 
+const StaticSplit = createSplitViewNavigator({
+    screens: {
+        Home: createSplitViewScreen({ screen: StaticHome, options: { title: "Sidebar" } }),
+        Details: createSplitViewScreen({ screen: StaticDetails, options: { title: "Content" } }),
+    },
+});
+
+const DecoratedSplit = createSplitViewNavigator({
+    screenOptions: ({ route }) => ({ title: `${route.name} Pane` }),
+    screens: {
+        Home: StaticHome,
+        Details: { screen: StaticDetails, options: ({ route }) => ({ title: `Details ${route.name}` }) },
+    },
+}).with(({ Navigator }) => <Navigator contentPlaceholder={<GtkLabel>Nothing Selected</GtkLabel>} />);
+
 const GatedStack = createStackNavigator({
     screens: {
         Home: StaticHome,
@@ -69,8 +87,10 @@ const App = createStaticNavigation(RootStack);
 const TypedApp = createStaticNavigation(TypedStack);
 const TabsApp = createStaticNavigation(StaticTabs);
 const DrawerApp = createStaticNavigation(StaticDrawer);
+const SplitApp = createStaticNavigation(StaticSplit);
 const GatedApp = createStaticNavigation(GatedStack);
 const NestedApp = createStaticNavigation(NestedStack);
+const DecoratedSplitApp = createStaticNavigation(DecoratedSplit);
 
 describe("static - navigation", () => {
     it("renders the static stack and navigates from a screen", async () => {
@@ -85,9 +105,16 @@ describe("static - navigation", () => {
     });
 
     it("accepts onStateChange and a ref", async () => {
-        const onStateChange = vi.fn<(state: NavigationState | undefined) => void>();
+        const states: (NavigationState | undefined)[] = [];
         const ref = createNavigationContainerRef();
-        await render(<App onStateChange={onStateChange} ref={ref} />);
+        await render(
+            <App
+                onStateChange={(state) => {
+                    states.push(state);
+                }}
+                ref={ref}
+            />,
+        );
         await screen.findByText("Home Content");
         expect(ref.isReady()).toBe(true);
 
@@ -96,9 +123,9 @@ describe("static - navigation", () => {
         });
 
         await screen.findByText("Details 5");
-        expect(onStateChange).toHaveBeenCalledTimes(1);
+        expect(states).toHaveLength(1);
 
-        expect(onStateChange.mock.calls[0]?.[0]).toMatchObject({
+        expect(states[0]).toMatchObject({
             index: 1,
             routes: [{ name: "Home" }, { name: "Details", params: { id: "5" } }],
         });
@@ -106,6 +133,23 @@ describe("static - navigation", () => {
 });
 
 describe("static - screen factories", () => {
+    it("keeps the static split sidebar while opening and closing content", async () => {
+        const ref = createNavigationContainerRef();
+        await render(<SplitApp ref={ref} />);
+        await userEvent.click(await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Go to details" }));
+        expect(await screen.findByText("Details 42")).toBeVisible();
+        expect(screen.getByText("Home Content")).toBeVisible();
+        await act(() => ref.goBack());
+        expect(screen.queryByText("Details 42")).toBeNull();
+        expect(screen.getByText("Home Content")).toBeVisible();
+    });
+
+    it("types option callbacks and passes props added with with()", async () => {
+        await render(<DecoratedSplitApp />);
+        await expectText("Home Pane");
+        await expectText("Nothing Selected");
+    });
+
     it("applies a createStackScreen config", async () => {
         await render(<TypedApp />);
         await screen.findByText("Typed Home");
@@ -133,11 +177,17 @@ describe("static - screen factories", () => {
 
 describe("static - nesting and gating", () => {
     it("skips a screen whose if callback returns false", async () => {
-        const onUnhandledAction = vi.fn();
-        await render(<GatedApp onUnhandledAction={onUnhandledAction} />);
+        let unhandledActions = 0;
+        await render(
+            <GatedApp
+                onUnhandledAction={() => {
+                    unhandledActions += 1;
+                }}
+            />,
+        );
         await screen.findByText("Home Content");
         await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Go to details" }));
-        expect(onUnhandledAction).toHaveBeenCalledTimes(1);
+        expect(unhandledActions).toBe(1);
         expect(screen.queryByText("Details 42")).toBeNull();
         await screen.findByText("Home Content");
     });

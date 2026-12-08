@@ -1,0 +1,178 @@
+import { watch } from "chokidar";
+import { debounce, type DebouncedFunction } from "es-toolkit";
+import { once } from "node:events";
+import { basename } from "node:path";
+import { use } from "react";
+import { create } from "zustand";
+import { noteName, readNote, readNotes, writeNote } from "./files.js";
+import { type Note, toNote } from "./note.js";
+
+const SAVE_DELAY_MS = 400;
+
+type NoteMap = ReadonlyMap<string, Note>;
+
+type OpenFolder = {
+    path: string;
+    saved: Map<string, string>;
+    save: DebouncedFunction<() => void>;
+};
+
+type FolderEvents = {
+    onSaveError: (name: string) => void;
+    onReplaced: (name: string) => void;
+    onReadError: (name: string) => void;
+};
+
+type NotesState = {
+    folder: OpenFolder | null;
+    read: Promise<void>;
+    notes: NoteMap;
+    open: (path: string, events: FolderEvents) => () => void;
+    edit: (name: string, text: string) => void;
+};
+
+const withNote = (notes: NoteMap, name: string, note: Note | null): NoteMap => {
+    const next = new Map(notes);
+    if (note === null) {
+        next.delete(name);
+    } else {
+        next.set(name, note);
+    }
+
+    return next;
+};
+
+const currentFolder = ({ folder }: NotesState): OpenFolder => {
+    if (folder === null) {
+        throw new Error("No notes folder is open");
+    }
+
+    return folder;
+};
+
+export const useNotesStore = create<NotesState>()((set, get) => ({
+    folder: null,
+    read: Promise.resolve(),
+    notes: new Map(),
+    open: (path, { onSaveError, onReplaced, onReadError }) => {
+        const controller = new AbortController();
+        const { signal } = controller;
+        const saved = new Map<string, string>();
+        const failing = new Set<string>();
+
+        const write = (name: string, text: string): void => {
+            saved.set(name, text);
+            void writeNote(path, name, text).then(
+                () => {
+                    failing.delete(name);
+                },
+                () => {
+                    if (saved.get(name) === text) {
+                        saved.delete(name);
+                    }
+                    if (!failing.has(name)) {
+                        failing.add(name);
+                        onSaveError(name);
+                    }
+                },
+            );
+        };
+
+        const save = debounce(() => {
+            for (const note of get().notes.values()) {
+                if (note.text !== saved.get(note.name)) {
+                    write(note.name, note.text);
+                }
+            }
+        }, SAVE_DELAY_MS);
+
+        const refresh = async (name: string): Promise<void> => {
+            const note = await readNote(path, name);
+            if (signal.aborted || note?.text === saved.get(name)) {
+                return;
+            }
+            const current = get().notes.get(name);
+            if (
+                current !== undefined &&
+                current.text !== saved.get(name) &&
+                current.text !== note?.text
+            ) {
+                onReplaced(name);
+            }
+            if (note === null) {
+                saved.delete(name);
+            } else {
+                saved.set(name, note.text);
+            }
+            set((state) => ({ notes: withNote(state.notes, name, note) }));
+        };
+
+        const leaveOut = (name: string): void => {
+            if (signal.aborted) {
+                return;
+            }
+            saved.delete(name);
+            set((state) => ({ notes: withNote(state.notes, name, null) }));
+            onReadError(name);
+        };
+
+        const failFolder = (error: Error): void => {
+            if (signal.aborted) {
+                return;
+            }
+            const read = Promise.reject(error);
+            void read.catch(() => undefined);
+            set({ read });
+        };
+
+        const load = async (): Promise<void> => {
+            const list = await readNotes(path);
+            if (signal.aborted) {
+                return;
+            }
+            for (const note of list) {
+                saved.set(note.name, note.text);
+            }
+            set({ notes: new Map(list.map((note) => [note.name, note])) });
+            const watcher = watch(path, {
+                ignoreInitial: true,
+                depth: 0,
+                ignored: (file, stats) =>
+                    stats?.isFile() === true &&
+                    noteName(basename(file)) === null,
+            }).on("all", (_event, file) => {
+                const name = noteName(basename(file));
+                if (name !== null) {
+                    void refresh(name).catch(() => leaveOut(name));
+                }
+            });
+            signal.addEventListener("abort", () => void watcher.close());
+            await once(watcher, "ready");
+            watcher.on("error", (error) =>
+                failFolder(
+                    error instanceof Error ? error : new Error(String(error)),
+                ),
+            );
+        };
+
+        set({ folder: { path, saved, save }, read: load(), notes: new Map() });
+
+        return () => {
+            save.flush();
+            controller.abort();
+            set({ folder: null });
+        };
+    },
+    edit: (name, text) => {
+        set((state) => ({
+            notes: withNote(state.notes, name, toNote(name, text, Date.now())),
+        }));
+        currentFolder(get()).save();
+    },
+}));
+
+export const useNotes = <T>(select: (state: NotesState) => T): T => {
+    use(useNotesStore((state) => state.read));
+
+    return useNotesStore(select);
+};

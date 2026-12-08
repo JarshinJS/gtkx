@@ -1,75 +1,76 @@
 import type { Library } from "./gir/library.js";
-import type { StoreOptions } from "./store/store-fs.js";
+import type { PreparedStore, StoreOptions } from "./store/store-fs.js";
 import { computeGiFingerprint } from "./fingerprint.js";
 import { externalPackageFor } from "./gir/external-namespaces.js";
-import { namespaceDirectory } from "./gir/namespace.js";
-import { type GiExternalNamespaceInput, type GiNamespaceInput, writeGiStore } from "./store/gi-store.js";
+import { resolveBoundLibraries } from "./gir/libraries.js";
+import { type GirNamespace, namespaceDirectory } from "./gir/namespace.js";
+import { type GiNamespaceInput, writeGiStore } from "./store/gi-store.js";
 import { collectGeneratedLibraries } from "./store/gi/generated-libraries.js";
+import { collectNamespaceIncludes } from "./store/gi/namespace-includes.js";
 import { generateNamespaceModule } from "./store/gi/pipeline.js";
 
 type GiCodegenOptions = {
     gi: StoreOptions;
     libraries: string[];
     girPath: string[];
-    isByteArrayTyped: boolean;
-    isValueUnwrapped: boolean;
-    isFinishTrimmed: boolean;
-    isInoutInPlace: boolean;
 };
 
 type SplitNamespaces = {
     namespaces: GiNamespaceInput[];
-    externalNamespaces: GiExternalNamespaceInput[];
+    externalPackages: string[];
+};
+
+type GiCodegenResult = { namespaces: number; store: PreparedStore };
+
+const generateGiNamespace = (namespace: GirNamespace, library: Library): GiNamespaceInput => {
+    const generated = generateNamespaceModule(namespace, library);
+
+    return {
+        directory: namespaceDirectory(namespace),
+        rawSource: generated.source,
+        rawBootstrapSource: generated.bootstrapSource,
+        girFile: namespace.girFile,
+    };
 };
 
 const splitNamespaces = (library: Library): SplitNamespaces => {
     const namespaces: GiNamespaceInput[] = [];
-    const externalNamespaces: GiExternalNamespaceInput[] = [];
+    const externalPackages: string[] = [];
 
     for (const namespace of library.namespaces.values()) {
         const packageName = externalPackageFor(namespace.name);
 
         if (packageName !== undefined) {
-            externalNamespaces.push({
-                directory: namespaceDirectory(namespace),
-                packageName,
-                girFile: namespace.girFile,
-            });
-
+            externalPackages.push(packageName);
             continue;
         }
 
-        namespaces.push({
-            directory: namespaceDirectory(namespace),
-            rawSource: generateNamespaceModule(namespace, library),
-            girFile: namespace.girFile,
-        });
+        namespaces.push(generateGiNamespace(namespace, library));
     }
 
-    return { namespaces, externalNamespaces };
+    return { namespaces, externalPackages };
 };
 
-const runGiCodegen = (library: Library, options: GiCodegenOptions): number => {
-    const { gi, libraries, girPath, isByteArrayTyped, isValueUnwrapped, isFinishTrimmed, isInoutInPlace } = options;
-    const { namespaces, externalNamespaces } = splitNamespaces(library);
+const runGiCodegen = (library: Library, options: GiCodegenOptions): GiCodegenResult => {
+    const { gi, libraries, girPath } = options;
+    const { namespaces, externalPackages } = splitNamespaces(library);
 
     const fingerprint = computeGiFingerprint({
         girFiles: library.girFiles,
+        typelibFiles: library.typelibFiles,
         libraries: [...libraries],
         girPath: [...girPath],
         storeVersion: gi.version,
-        isByteArrayTyped,
-        isValueUnwrapped,
-        isFinishTrimmed,
-        isInoutInPlace,
+        future: library.future,
     });
 
-    writeGiStore(gi, namespaces, externalNamespaces, {
+    const store = writeGiStore(gi, namespaces, externalPackages, {
         fingerprint,
-        libraries: collectGeneratedLibraries(library.namespaces, libraries),
+        libraries: collectGeneratedLibraries(resolveBoundLibraries(libraries), library.namespaces),
+        includes: collectNamespaceIncludes(library.namespaces.values()),
     });
 
-    return library.namespaces.size;
+    return { namespaces: library.namespaces.size, store };
 };
 
-export { runGiCodegen };
+export { generateGiNamespace, runGiCodegen };

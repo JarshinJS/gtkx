@@ -1,5 +1,6 @@
+import { toCamelIdentifier } from "@gtkx/utils";
 import type { GirFunction } from "../../gir/function.js";
-import type { GirCallable } from "../../gir/parameter.js";
+import type { GirCallable, GirParameter } from "../../gir/parameter.js";
 import type { ModuleContext } from "../../writer/context.js";
 import type { JsDocSpec } from "../../writer/doc.js";
 import { shouldOmitPrimaryReturn } from "../../analysis/descriptor-render.js";
@@ -11,15 +12,54 @@ import {
     renamesWithInstance,
 } from "../../analysis/param-structure.js";
 import { renderJsDoc } from "../../writer/doc.js";
+import { externalFinishOwner } from "./async.js";
 import { annotationSpec, THROWS_TEXT } from "./doc-spec.js";
 import { isCallbackParameter, returnedOutParameters, shouldTrimFinishBoolean } from "./method.js";
 
 type CallableDocOptions = {
+    excludedParameters?: ReadonlySet<GirParameter>;
     finishFn?: GirFunction | undefined;
     renames?: Map<string, string> | undefined;
+    paramDocs?: Map<string, string> | undefined;
 };
 
 const WHITESPACE_RUN_PATTERN = /\s+/g;
+
+const callbackFinishNote = (
+    context: ModuleContext,
+    callable: GirFunction,
+    finishFn: GirFunction | undefined,
+): string | undefined => {
+    if (finishFn !== undefined) {
+        return undefined;
+    }
+
+    const owner = externalFinishOwner(context.library, callable);
+
+    if (owner === undefined) {
+        return undefined;
+    }
+
+    const declared = `${owner.namespaceName}.${owner.typeName}.${toCamelIdentifier(owner.member.name)}`;
+
+    return (
+        `Callback-based: the GIR declares \`${declared}\` as its finish function, on another class, ` +
+        "and no finish method of this class pairs with it. Call it only on the instance that owns the result " +
+        "(`Gio.Task.isValid(result, owner)`); an unrelated instance is not a valid receiver."
+    );
+};
+
+const callableNote = (
+    context: ModuleContext,
+    callable: GirFunction,
+    finishFn: GirFunction | undefined,
+): string | undefined => {
+    const notes = [nulTerminatedNote(context, callable), callbackFinishNote(context, callable, finishFn)].filter(
+        (note): note is string => note !== undefined,
+    );
+
+    return notes.length === 0 ? undefined : notes.join("\n\n");
+};
 
 const nulTerminatedNote = (context: ModuleContext, callable: GirCallable): string | undefined => {
     const parameters = nulTerminatedByteParams(context.library, callable);
@@ -53,8 +93,13 @@ const tupleReturnsText = (primary: string | undefined, outs: InputParameter[]): 
     return bullets.length === 0 ? undefined : `Tuple of:\n\n${bullets.join("\n")}`;
 };
 
-const returnsText = (context: ModuleContext, fn: GirFunction, isPrimaryTrimmed: boolean): string | undefined => {
-    const outs = returnedOutParameters(context, fn);
+const returnsText = (
+    context: ModuleContext,
+    fn: GirFunction,
+    isPrimaryTrimmed: boolean,
+    excludedParameters: ReadonlySet<GirParameter> | undefined,
+): string | undefined => {
+    const outs = returnedOutParameters(context, fn, excludedParameters);
     const isPrimaryOmitted = isPrimaryTrimmed || shouldOmitPrimaryReturn(context.library, fn.returnValue);
     const primary = isPrimaryOmitted ? undefined : fn.returnValue.doc;
 
@@ -89,18 +134,25 @@ const callableSpec = (context: ModuleContext, callable: GirFunction, options: Ca
     params: documentedParameters(
         context.library,
         callable,
-        (parameter) => options.finishFn !== undefined && isCallbackParameter(context, parameter),
+        (parameter) =>
+            options.excludedParameters?.has(parameter) === true ||
+            (options.finishFn !== undefined && isCallbackParameter(context, parameter)),
         options.renames,
-    ),
+    ).map((param) => ({ ...param, doc: options.paramDocs?.get(param.name) ?? param.doc })),
     returns: returnsText(
         context,
         options.finishFn ?? callable,
         options.finishFn !== undefined && shouldTrimFinishBoolean(context, options.finishFn),
+        options.excludedParameters,
     ),
     throws: canCallableThrow(callable, options.finishFn) ? THROWS_TEXT : undefined,
 });
 
 const callableDoc = (context: ModuleContext, callable: GirFunction, options: CallableDocOptions = {}): string =>
-    renderJsDoc(callable.doc, nulTerminatedNote(context, callable), callableSpec(context, callable, options));
+    renderJsDoc(
+        callable.doc,
+        callableNote(context, callable, options.finishFn),
+        callableSpec(context, callable, options),
+    );
 
-export { callableDoc, callableSpec };
+export { callableDoc, callableNote, callableSpec };

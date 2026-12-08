@@ -1,6 +1,7 @@
-import type { ComboRowProps } from "@gtkx/components/adw";
+import type { ComboRowProps } from "@gtkx/components";
 import type * as Adw from "@gtkx/gi/adw";
-import { ComboRow } from "@gtkx/components/adw";
+import * as Pango from "@gtkx/gi/pango";
+import { ComboRow } from "@gtkx/components";
 import { GtkLabel, GtkListBox } from "@gtkx/jsx/gtk";
 import { render, screen, userEvent, waitFor } from "@gtkx/testing";
 import { createRef, type ReactNode, type Ref } from "react";
@@ -10,7 +11,7 @@ type ProbeProps = {
     comboRef: Ref<Adw.ComboRow>;
 };
 
-type ComboShellProps = Omit<ComboRowProps<string, string>, "ref" | "title"> & ProbeProps;
+type ComboShellProps = ComboRowProps<string, string> & ProbeProps;
 
 const items = [
     { id: "title", value: "By title" },
@@ -81,6 +82,11 @@ describe("render - ComboRow", () => {
             expect(screen.getAllByText("By date")).toHaveLength(2);
             expect(screen.getAllByText("By size")).toHaveLength(1);
         });
+        for (const label of screen.getAllByText(/^By /)) {
+            expect(label).toHaveObjectProperty("ellipsize", Pango.EllipsizeMode.END);
+            expect(label).toHaveObjectProperty("maxWidthChars", 20);
+            expect(label).toHaveObjectProperty("widthChars", 1);
+        }
     });
 
     it("updates the row display when selectedId changes", async () => {
@@ -110,10 +116,45 @@ describe("render - ComboRow", () => {
         });
     });
 
+    it("shows the selected item as its subtitle with useSubtitle", async () => {
+        const ref = createRef<Adw.ComboRow>();
+        const { rerender } = await render(<ComboShell comboRef={ref} items={items} selectedId="date" useSubtitle />);
+        expect(ref.current).toHaveObjectProperty("subtitle", "By date");
+        await rerender(<ComboShell comboRef={ref} items={items} selectedId="size" useSubtitle />);
+        expect(ref.current).toHaveObjectProperty("subtitle", "By size");
+        const renamed = items.map((item) => (item.id === "size" ? { ...item, value: "By file size" } : item));
+        await rerender(<ComboShell comboRef={ref} items={renamed} selectedId="size" useSubtitle />);
+        expect(ref.current).toHaveObjectProperty("subtitle", "By file size");
+    });
+
     it("renders custom item templates", async () => {
         const ref = createRef<Adw.ComboRow>();
         await render(<TemplatedComboProbe comboRef={ref} />);
         expect(await screen.findAllByText("Sorted by date")).toHaveLength(1);
         expect(screen.queryAllByText("By date")).toHaveLength(0);
+    });
+});
+
+describe("ComboRow controlled selection", () => {
+    it("restores selectedId after the user selects another item", async () => {
+        const ref = createRef<Adw.ComboRow>();
+        const selectionChanges: (string | null)[] = [];
+        const onSelectionChanged = (id: string | null): void => {
+            selectionChanges.push(id);
+        };
+        await render(
+            <ComboShell comboRef={ref} items={items} selectedId="title" onSelectionChanged={onSelectionChanged} />,
+        );
+
+        if (ref.current === null) {
+            throw new TypeError("Expected a ComboRow");
+        }
+
+        await userEvent.selectOptions(ref.current, 1);
+
+        await waitFor(() => {
+            expect(selectionChanges).toEqual(["date"]);
+            expect(ref.current).toHaveObjectProperty("selected", 0);
+        });
     });
 });

@@ -1,6 +1,18 @@
-import { createLogger, installGracefulShutdown, type Logger } from "@gtkx/utils";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { loadConfig } from "@gtkx/config";
+import {
+    configDependenciesFor,
+    LIBRARY_APPLICATION_ID,
+    type McpSettings,
+    resolveMcpSettings,
+} from "@gtkx/config/internal";
+import { createLogger, errorMessage, installGracefulShutdown, type Logger } from "@gtkx/utils";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseArgs } from "node:util";
 import { z } from "zod";
 import type { ConnectionErrorEvent } from "./transport.js";
 import packageManifest from "../package.json" with { type: "json" };
@@ -8,10 +20,11 @@ import { type AppRegisteredEvent, AppRouter, type AppUnregisteredEvent } from ".
 import { ConnectionRegistry } from "./connection-registry.js";
 import {
     type AppInfo,
-    DEFAULT_SOCKET_PATH,
     DEFAULT_SUBTREE_DEPTH,
     fireEventParams,
     MAX_SUBTREE_WIDGETS,
+    pointerParams,
+    pressKeysParams,
     queryParams,
     screenshotParams,
     treeParams,
@@ -22,43 +35,113 @@ import {
 import {
     buildReferenceTools,
     createReferenceProvider,
+    findProjectRoot,
+    projectRootOf,
     type ReferenceProvider,
     registerReferenceResources,
 } from "./reference.js";
+import { resolveMcpSocketAddress } from "./socket-path.js";
 import { SocketServer } from "./socket-server.js";
-import { defineTool, imageContent, registerTool, textContent, type Tool } from "./tool.js";
+import { selectTools } from "./tool-filter.js";
+import { defineTool, imageContent, registerTool, textContent, textError, type Tool } from "./tool.js";
 
+/** Configuration for an independently managed MCP server. */
 type CreateMcpServerOptions = {
+    /** MCP transport; defaults to the process standard input and output. */
+    transport?: Transport;
+    /**
+     * Directory the server starts in, the current directory by default. The project containing it answers API
+     * reference requests without an explicit root, and only an app from that project takes widget requests without
+     * an application ID; outside a project they go to the first connected app.
+     */
+    cwd?: string;
     socketPath?: string;
     version: string;
+    settings?: McpSettings;
 };
 
+/** Server configuration when running from an application or command entry point. */
+type ServerOptions = {
+    transport?: Transport;
+    socketPath?: string;
+    signal?: AbortSignal;
+    cwd?: string;
+    tools?: string[];
+    isReadOnly?: boolean;
+};
+
+/**
+ * Lifecycle of a server and its application socket. Starting does not fail while another GTKX MCP server owns the
+ * socket: the reference tools work at once, and the widget tools claim the socket on their next call once it is
+ * free.
+ */
 type McpServerHandle = {
     start(): Promise<void>;
     stop(): Promise<void>;
 };
 
 type ServerLifecycle = {
+    transport: Transport | undefined;
+    disconnectStdio: (() => void) | undefined;
     socketServer: SocketServer;
     mcpServer: McpServer;
+    appRouter: AppRouter;
     socketPath: string;
-    isStopped: boolean;
-    isStarted: boolean;
+    isStopRequested: boolean;
+    startup: Promise<void> | null;
+    shutdown: Promise<void> | null;
 };
 
 type AppWindow = { id: string; title: string | null };
-type AppWithWindows = AppInfo & { windows?: AppWindow[] };
+type AppWithWindows = AppInfo & { windows?: AppWindow[]; error?: string };
 
 const { version } = packageManifest;
 const log: Logger = createLogger("mcp");
-const APPLICATION_ID_DESCRIPTION = "Application ID to query. If not specified, uses the first connected app.";
+const DEFAULT_SETTINGS: McpSettings = { tools: [], isReadOnly: false };
+
+const INSTRUCTIONS =
+    "The widget tools drive a GTKX app running under `gtkx dev`: they read " +
+    "its live widget tree, query it by accessible role and name, click and type, and capture screenshots. " +
+    "They wait briefly for a starting app, so start `gtkx dev` before or alongside a widget request. " +
+    "Without `applicationId` they use the app of the project this server started in, and fail when it is not " +
+    "running instead of using another project's app; pass an `applicationId` from `gtkx_list_apps` to drive any " +
+    "running app. One GTKX MCP server at a time drives the apps: while another one owns the app socket, the " +
+    "widget tools fail and say so, and they take the socket over once that server stops. " +
+    "The reference tools answer from the " +
+    "bindings generated for a specific project, so they describe that project's GIR libraries rather than " +
+    "the GNOME platform in general; prefer them over recalled Adwaita or GTK knowledge, which is usually C, " +
+    "PyGObject or GJS and does not apply here.\n\n" +
+    "Widget IDs are valid only while the widget is mounted. After a dialog closes, a list re-renders, or " +
+    "fast refresh patches a component, re-read the tree or re-run the query instead of reusing an ID.\n\n" +
+    "An error the app raises while handling an interaction, such as a render error or an exception from a signal " +
+    "handler, comes back in the tool result, and `gtkx dev` ends the app and starts it again after a saved fix, as " +
+    "it does for any uncaught error. An error from using a tool on the wrong widget, such as typing into a button " +
+    "or clicking one behind an open dialog, comes back only in the tool result, which names what blocks it or the " +
+    "widget to target instead.";
+
+const APPLICATION_ID_DESCRIPTION =
+    "Application ID to query, as `gtkx_list_apps` lists it. If not specified, a server started inside a project " +
+    "uses the app from that project and never another project's: the call fails when no app from the project " +
+    "registers in time. `gtkx storybook` registers its explorer under the project's ID with a `.Storybook` " +
+    "suffix; the project's app is preferred over it, and while the project's app is reconnecting (when this " +
+    "server has just started, or after a `gtkx dev` restart) the tool waits for it instead of using the explorer. " +
+    "A server started outside a project uses the first connected app. The tool waits briefly for the requested " +
+    "app to register.";
+
+const APP_TIMEOUT_DESCRIPTION =
+    "Milliseconds to wait for the requested app to register, or, without `applicationId`, for an app from this " +
+    "server's project, including the time the project's app gets to reconnect before its Storybook explorer is " +
+    "used (default: 10000).";
 
 const WIDGET_ID_DESCRIPTION =
     "Widget ID obtained from `gtkx_get_widget_tree`, `gtkx_query_widgets`, or `gtkx_get_widget_props`. " +
     "IDs are scoped to a single app. An ID stays valid for as long as its widget is mounted and stops " +
     "resolving once the widget is unmounted.";
 
-const applicationIdShape = { applicationId: z.string().optional().describe(APPLICATION_ID_DESCRIPTION) };
+const applicationIdShape = {
+    applicationId: z.string().optional().describe(APPLICATION_ID_DESCRIPTION),
+    appTimeout: z.number().int().nonnegative().optional().describe(APP_TIMEOUT_DESCRIPTION),
+};
 
 const widgetIdShape = {
     ...applicationIdShape,
@@ -70,8 +153,8 @@ const widgetPropsShape = {
     ...describeParams(widgetPropsParams.shape, {
         widgetId: WIDGET_ID_DESCRIPTION,
         properties:
-            "GObject property names to read as well, in kebab-case or camelCase (\"current-breakpoint\" or " +
-            "\"currentBreakpoint\"). Omit for the summary alone.",
+            'GObject property names to read as well, in kebab-case or camelCase ("current-breakpoint" or ' +
+            '"currentBreakpoint"). Omit for the summary alone.',
         maxDepth:
             `How many levels of descendants to include: ${String(DEFAULT_SUBTREE_DEPTH)} by default, and 0 ` +
             `for the widget on its own. At most ${String(MAX_SUBTREE_WIDGETS)} widgets come back whatever ` +
@@ -105,9 +188,12 @@ const listAppsShape = {
 const queryWidgetsShape = {
     ...applicationIdShape,
     ...describeParams(queryParams.shape, {
-        by: "Query type",
-        value: "Value to search for",
-        options: "Additional query options",
+        by:
+            'What to compare value with: "role" the accessible role (such as "button" or "checkbox"), "text" ' +
+            'the text the widget renders, "labelText" its label, and "name" the widget name (the GType name when ' +
+            "none was set), the accessible name, the label and the rendered text.",
+        value: "Value to search for, matched whole unless options.exact is false",
+        options: "Query options",
     }),
 };
 
@@ -120,11 +206,39 @@ const typeShape = {
     }),
 };
 
+const pressKeysShape = {
+    ...applicationIdShape,
+    ...describeParams(pressKeysParams.shape, {
+        widgetId:
+            `${WIDGET_ID_DESCRIPTION} A widget that can take focus, or passes it to a child as a menu button ` +
+            "does to its button, is focused first, as a user would before typing. One that cannot, such as the switch inside a switch row, leaves the window's focus where it " +
+            "is, and the result names its nearest ancestor that can take focus to press the keys on instead. Omit " +
+            "it to press the keys on the focused widget of the active window, or of the first window when none is " +
+            "active.",
+        keys:
+            "Keys to press in order. A plain character presses that key. Name other keys in braces: {Enter}, " +
+            "{Escape}, {Tab}, {Backspace}, {Delete}, {Space}, {ArrowUp}, {ArrowDown}, {ArrowLeft}, {ArrowRight}, " +
+            "{Home}, {End}, {PageUp}, {PageDown} and {F1} to {F12}. Hold a modifier with {Control>}, {Shift>}, " +
+            "{Alt>} or {Meta>} and release it with {/Control} and so on, so Ctrl+S is `{Control>}s{/Control}`.",
+    }),
+};
+
+const pointerShape = {
+    ...applicationIdShape,
+    ...describeParams(pointerParams.shape, {
+        widgetId: WIDGET_ID_DESCRIPTION,
+        input:
+            "One pointer token: [MouseLeft], [MouseRight] or [MouseMiddle] clicks that button, a trailing > " +
+            "presses and holds it ([MouseRight>]) and a leading / releases it ([/MouseRight]). click, down and " +
+            "up are the left button.",
+    }),
+};
+
 const fireEventShape = {
     ...applicationIdShape,
     ...describeParams(fireEventParams.shape, {
         widgetId: WIDGET_ID_DESCRIPTION,
-        signal: "GTK4 signal name to emit",
+        signal: "GObject signal name to emit",
         args: "Arguments to pass to the signal",
     }),
 };
@@ -132,11 +246,20 @@ const fireEventShape = {
 const screenshotShape = {
     ...applicationIdShape,
     ...describeParams(screenshotParams.shape, {
-        windowId: "Window ID to capture. If not specified, captures the first window.",
+        windowId:
+            "Window ID to capture. If not specified, captures the active window, or the first shown window when " +
+            "none is active; hidden windows are never picked.",
         path:
             "Absolute path to write the PNG to on the app's machine. If set, the screenshot is saved there " +
             "in addition to being returned.",
     }),
+    returnImage: z
+        .boolean()
+        .optional()
+        .describe(
+            "Return the PNG as image content (default: true). Set false with `path` to save the image " +
+                "and return only its file location.",
+        ),
 };
 
 function describeParams<Shape extends Record<string, z.ZodType>>(
@@ -151,11 +274,24 @@ function describeParams<Shape extends Record<string, z.ZodType>>(
     return Object.fromEntries(described) as Shape;
 }
 
-const connectStdio = async (mcpServer: McpServer, stop: () => Promise<void>): Promise<void> => {
+const connectStdio = async (mcpServer: McpServer, stop: () => Promise<void>): Promise<() => void> => {
     const transport = new StdioServerTransport();
-    process.stdin.on("end", () => void stop());
-    process.stdin.on("close", () => void stop());
-    await mcpServer.connect(transport);
+    const disconnected = (): void => {
+        void stop().catch((error: unknown) => log.error(String(error)));
+    };
+    const dispose = (): void => {
+        process.stdin.off("end", disconnected);
+        process.stdin.off("close", disconnected);
+    };
+    process.stdin.on("end", disconnected);
+    process.stdin.on("close", disconnected);
+    try {
+        await mcpServer.connect(transport);
+        return dispose;
+    } catch (error) {
+        dispose();
+        throw error;
+    }
 };
 
 const logSocketError = (event: Event): void => {
@@ -171,15 +307,11 @@ const logSocketError = (event: Event): void => {
 
 const appWithWindows = async (appRouter: AppRouter, app: AppInfo): Promise<AppWithWindows> => {
     try {
-        const result = await appRouter.sendToApp<{ windows: AppWindow[] }>(
-            app.applicationId,
-            "app.getWindows",
-            {},
-        );
+        const result = await appRouter.sendToApp<{ windows: AppWindow[] }>(app.applicationId, "app.getWindows", {});
 
         return { ...app, windows: result.windows };
-    } catch {
-        return app;
+    } catch (error) {
+        return { ...app, error: errorMessage(error) };
     }
 };
 
@@ -188,12 +320,14 @@ const listAppsTool = (appRouter: AppRouter): Tool =>
         name: "gtkx_list_apps",
         title: "List apps",
         kind: "readOnly",
-        description: "List all connected GTKX applications and their open windows.",
+        description:
+            "List connected GTKX applications and their open windows. An app whose windows cannot be read, " +
+            "such as one an error stopped under `gtkx dev`, has `error` in place of `windows`. " +
+            "Returns the current snapshot unless waitForApps is true; only the first seconds of a new server " +
+            "session wait for running apps to reconnect.",
         inputSchema: listAppsShape,
         handler: async ({ waitForApps, timeout }) => {
-            if (waitForApps && !appRouter.hasConnectedApps()) {
-                await appRouter.waitForApp(timeout);
-            }
+            await (waitForApps ? appRouter.waitForAnyApp(timeout) : appRouter.waitForStartupReconnect());
 
             const apps = appRouter.getApps();
             const appsWithWindows = await Promise.all(apps.map((app) => appWithWindows(appRouter, app)));
@@ -201,6 +335,28 @@ const listAppsTool = (appRouter: AppRouter): Tool =>
             return textContent(JSON.stringify(appsWithWindows, null, 2));
         },
     });
+
+const screenshotResult = (
+    result: { data: string; mimeType: string; savedPath?: string },
+    shouldReturnImage: boolean,
+): CallToolResult => {
+    if (result.savedPath === undefined) {
+        return shouldReturnImage
+            ? imageContent(result.data, result.mimeType)
+            : textError(
+                  "Nothing to return: `returnImage` was false and no `path` was given, so the screenshot was " +
+                      "neither saved nor returned. Pass `path` to save it, or leave `returnImage` unset.",
+              );
+    }
+
+    const saved = { type: "text", text: `Screenshot saved to ${result.savedPath}` } as const;
+
+    if (!shouldReturnImage) {
+        return { content: [saved] };
+    }
+
+    return { content: [saved, { type: "image", data: result.data, mimeType: result.mimeType }] };
+};
 
 const screenshotTool = (appRouter: AppRouter): Tool =>
     defineTool({
@@ -210,25 +366,18 @@ const screenshotTool = (appRouter: AppRouter): Tool =>
         description:
             "Capture a screenshot of a window. Returns base64-encoded PNG image data, and optionally writes " +
             "the PNG to `path` on the app's machine. You can't target widgets from a screenshot; use " +
-            "`gtkx_get_widget_tree` to find widget IDs for interaction.",
+            "`gtkx_get_widget_tree` to find widget IDs for interaction. A screenshot taken right after an " +
+            "interaction can catch an animation midway; take another once it finishes.",
         inputSchema: screenshotShape,
-        handler: async ({ applicationId, ...params }) => {
+        handler: async ({ applicationId, appTimeout, returnImage, ...params }) => {
             const result = await appRouter.sendToApp<{ data: string; mimeType: string; savedPath?: string }>(
                 applicationId,
                 "widget.screenshot",
                 params,
+                appTimeout,
             );
 
-            if (result.savedPath) {
-                return {
-                    content: [
-                        { type: "text", text: `Screenshot saved to ${result.savedPath}` },
-                        { type: "image", data: result.data, mimeType: result.mimeType },
-                    ],
-                };
-            }
-
-            return imageContent(result.data, result.mimeType);
+            return screenshotResult(result, returnImage !== false);
         },
     });
 
@@ -238,21 +387,18 @@ const widgetPropsTool = (appRouter: AppRouter): Tool =>
         title: "Get widget properties",
         kind: "readOnly",
         description:
-            "Get a fixed summary of one widget by ID: type, accessible role, name, text, sensitivity, " +
-            "visibility, CSS classes, and the same summary for its descendants. The subtree is bounded " +
-            `twice: ${String(DEFAULT_SUBTREE_DEPTH)} levels deep unless \`maxDepth\` says otherwise, and ` +
-            `${String(MAX_SUBTREE_WIDGETS)} widgets in all, filled breadth first. Wherever either bound ` +
-            "cut a branch, that widget carries `hiddenChildren`, the count of its own direct children left " +
-            "out rather than of everything below them; call again with that widget's ID to drill in, or " +
-            "use `gtkx_get_widget_tree` for a wider map. Pass `properties` to read GObject properties too; " +
-            "they come back first in the payload, each under its canonical kebab-case name as " +
-            "`{type, value}`, where an enum or flags value is its GType value name, a 64-bit integer a " +
-            "decimal string, and an object its GType name plus `widgetId` when it is a widget. Asking for " +
-            "a property the widget does not have fails; a value that cannot be marshalled carries a `note` " +
-            "instead.",
+            "Read a widget's type, accessible role, accessible name, text, sensitivity, visibility, CSS classes, " +
+            `and descendants. Defaults to ${String(DEFAULT_SUBTREE_DEPTH)} levels; \`maxDepth\` changes ` +
+            `the depth. Results contain at most ${String(MAX_SUBTREE_WIDGETS)} widgets, in breadth-first ` +
+            "order. `hiddenChildren` counts omitted direct children; query that widget's ID to expand it. " +
+            "Use `gtkx_get_widget_tree` for an overview. Requested GObject `properties` appear first, " +
+            "keyed by canonical kebab-case name with `{type, value}`. Enum/flags values use GType value " +
+            "names, 64-bit integers use decimal strings, boxed values such as `GdkRGBA` use their string " +
+            "form, and objects use their GType name plus `widgetId` for widgets. Unknown properties fail; " +
+            "values that cannot be converted include a `note`.",
         inputSchema: widgetPropsShape,
-        handler: async ({ applicationId, ...params }) => {
-            const result = await appRouter.sendToApp(applicationId, "widget.getProps", params);
+        handler: async ({ applicationId, appTimeout, ...params }) => {
+            const result = await appRouter.sendToApp(applicationId, "widget.getProps", params, appTimeout);
 
             return textContent(JSON.stringify(result, null, 2));
         },
@@ -270,11 +416,16 @@ function buildInspectionTools(appRouter: AppRouter): Tool[] {
                 "types, roles, and properties. For large apps, pass `maxDepth` for a shallow overview and/or " +
                 "`rootId` to render just one subtree instead of the whole (possibly truncated) tree.",
             inputSchema: treeShape,
-            handler: async ({ applicationId, rootId, maxDepth }) => {
-                const result = await appRouter.sendToApp<{ tree: string }>(applicationId, "widget.getTree", {
-                    rootId,
-                    maxDepth,
-                });
+            handler: async ({ applicationId, appTimeout, rootId, maxDepth }) => {
+                const result = await appRouter.sendToApp<{ tree: string }>(
+                    applicationId,
+                    "widget.getTree",
+                    {
+                        rootId,
+                        maxDepth,
+                    },
+                    appTimeout,
+                );
 
                 return textContent(result.tree);
             },
@@ -289,8 +440,8 @@ function buildInspectionTools(appRouter: AppRouter): Tool[] {
                 "children carries `hiddenChildren`, the count of its direct children left out. Read a " +
                 "match's subtree with `gtkx_get_widget_props` or `gtkx_get_widget_tree`.",
             inputSchema: queryWidgetsShape,
-            handler: async ({ applicationId, ...params }) => {
-                const result = await appRouter.sendToApp(applicationId, "widget.query", params);
+            handler: async ({ applicationId, appTimeout, ...params }) => {
+                const result = await appRouter.sendToApp(applicationId, "widget.query", params, appTimeout);
 
                 return textContent(JSON.stringify(result, null, 2));
             },
@@ -300,6 +451,62 @@ function buildInspectionTools(appRouter: AppRouter): Tool[] {
     ];
 }
 
+type ClickResult = { isHandled?: boolean };
+type PressKeysResult = {
+    unhandledKeys?: string[];
+    heldModifiers?: string[];
+    focusWidgetId?: string;
+    focusableAncestorId?: string;
+};
+
+const UNHANDLED_CLICK =
+    "Clicked, but nothing on the widget or its ancestors handled the click. GTK's own handling of clicks, as on a " +
+    "color chooser's swatch, needs a real pointer event, which this tool cannot send. If nothing changed, press " +
+    "{Space} or {Enter} on the widget with gtkx_press_keys.";
+
+const focusRedirectText = ({ focusWidgetId, focusableAncestorId }: PressKeysResult): string | null => {
+    if (focusWidgetId === undefined) {
+        return null;
+    }
+
+    const redirect =
+        `The widget cannot take focus and the window's focus is on widget ID "${focusWidgetId}", so keys that ` +
+        "neither the widget nor its ancestors take, such as {Space} and {Enter}, went to that focused widget instead.";
+
+    return focusableAncestorId === undefined
+        ? `${redirect} No ancestor of the widget can take focus.`
+        : `${redirect} To act on this widget, press the keys on widget ID "${focusableAncestorId}", its nearest ` +
+              "ancestor that can take focus.";
+};
+
+const heldModifiersText = (held: string[] | undefined): string | null => {
+    if (held === undefined || held.length === 0) {
+        return null;
+    }
+
+    return (
+        `${held.join(" and ")} ${held.length === 1 ? "stays" : "stay"} held for later key presses, clicks and ` +
+        `typing until released with \`${held.map((name) => `{/${name}}`).join("")}\`.`
+    );
+};
+
+const pressKeysSummary = (unhandledKeys: string[]): string =>
+    unhandledKeys.length === 0
+        ? "Pressed keys"
+        : `Pressed keys, but nothing on the widget or its ancestors handled ${unhandledKeys.join(", ")}. Check ` +
+          "that the keys went to the intended widget, and use gtkx_type to enter text.";
+
+const pressKeysText = (result: PressKeysResult): string => {
+    const notes = [focusRedirectText(result), heldModifiersText(result.heldModifiers)].filter((note) => note !== null);
+    const summary = pressKeysSummary(result.unhandledKeys ?? []);
+
+    if (notes.length === 0) {
+        return summary;
+    }
+
+    return `${summary}${summary.endsWith(".") ? "" : "."} ${notes.join(" ")}`;
+};
+
 function buildInteractionTools(appRouter: AppRouter): Tool[] {
     return [
         defineTool({
@@ -307,36 +514,98 @@ function buildInteractionTools(appRouter: AppRouter): Tool[] {
             title: "Click widget",
             kind: "action",
             description:
-                "Click a widget through userEvent.click, with no special case per widget. Works with " +
+                "Click a widget through userEvent.click. Works with " +
                 "buttons, checkboxes, switches, list and grid rows, tree expanders, and column headers: a " +
-                "row is selected, an expander toggles its row's expansion, and a header sorts its column.",
+                "row is selected, an expander toggles its row's expansion, and a header sorts its column. A widget " +
+                "a pointer cannot reach, such as one behind an open dialog, is refused with an error naming what " +
+                "blocks it. A widget inside one that cannot receive pointer input, such as a tab overview title, is " +
+                "refused with the widget ID of the ancestor a pointer lands on instead; click that ID. The result " +
+                "says when nothing on the widget or its ancestors handled the click, as with GTK's own widgets " +
+                "such as a color chooser's swatches, which need a real pointer; press {Space} or {Enter} on them " +
+                "with `gtkx_press_keys` instead.",
             inputSchema: widgetIdShape,
-            handler: async ({ applicationId, ...params }) => {
-                await appRouter.sendToApp(applicationId, "widget.click", params);
+            handler: async ({ applicationId, appTimeout, ...params }) => {
+                const result = await appRouter.sendToApp<ClickResult>(
+                    applicationId,
+                    "widget.click",
+                    params,
+                    appTimeout,
+                );
 
-                return textContent("Clicked");
+                return textContent(result.isHandled === false ? UNHANDLED_CLICK : "Clicked");
             },
         }),
         defineTool({
             name: "gtkx_type",
             title: "Type text",
             kind: "action",
-            description: "Type text into an editable widget like Entry or TextView",
+            description:
+                "Type text into an editable widget like Entry or TextView. A newline is typed as text and does " +
+                "not submit; use `gtkx_press_keys` with {Enter} to activate an entry. Typing replaces text that " +
+                "is already selected, as it does for a user: GTK selects an entry's whole text when focus moves " +
+                "into it, such as when a dialog opens on it. Pass `clear` with the full text to set a value. A " +
+                "widget behind an open dialog is refused with an error naming the dialog, and typing while " +
+                "`gtkx_press_keys` holds a modifier is refused with an error naming it.",
             inputSchema: typeShape,
-            handler: async ({ applicationId, ...params }) => {
-                await appRouter.sendToApp(applicationId, "widget.type", params);
+            handler: async ({ applicationId, appTimeout, ...params }) => {
+                await appRouter.sendToApp(applicationId, "widget.type", params, appTimeout);
 
                 return textContent("Typed text");
+            },
+        }),
+        defineTool({
+            name: "gtkx_press_keys",
+            title: "Press keys",
+            kind: "action",
+            description:
+                "Press keys through userEvent.keyboard, as a user would on the keyboard: {Enter} activates an " +
+                "entry and the dialog's default response, {Escape} closes a dialog or popover, and shortcuts " +
+                "such as `{Control>}s{/Control}` run the actions bound to them. Keys reach the widget's own key " +
+                "bindings first, such as arrows in a list or slider; otherwise {Tab}, `{Shift>}{Tab}{/Shift}` and " +
+                "arrows move focus between widgets. {Space} or {Enter} also selects or activates GTK's own " +
+                "widgets, such as a color chooser's swatches. The result names the keys that nothing on the " +
+                "widget or its ancestors handled. A modifier pressed with `{Control>}` stays held across calls " +
+                "until released with `{/Control}`, and the result names the modifiers left held. Use `gtkx_type` " +
+                "to enter text.",
+            inputSchema: pressKeysShape,
+            handler: async ({ applicationId, appTimeout, ...params }) => {
+                const result = await appRouter.sendToApp<PressKeysResult>(
+                    applicationId,
+                    "widget.pressKeys",
+                    params,
+                    appTimeout,
+                );
+
+                return textContent(pressKeysText(result));
+            },
+        }),
+        defineTool({
+            name: "gtkx_pointer",
+            title: "Press pointer button",
+            kind: "action",
+            description:
+                "Press a mouse button on a widget through userEvent.pointer, with one pointer token in `input`. " +
+                "`[MouseRight]` right-clicks: it reaches the click gestures on the " +
+                "widget and its ancestors that listen for the secondary button, such as a `GtkGestureClick` with " +
+                "`button={Gdk.BUTTON_SECONDARY}` that opens a context menu. `[MouseMiddle]` does the same for the " +
+                "middle button, and `[MouseLeft]` clicks like `gtkx_click`. Hold a button with `[MouseRight>]` " +
+                "and release it with `[/MouseRight]`. A widget behind an open dialog is refused with an error " +
+                "naming the dialog.",
+            inputSchema: pointerShape,
+            handler: async ({ applicationId, appTimeout, ...params }) => {
+                await appRouter.sendToApp(applicationId, "widget.pointer", params, appTimeout);
+
+                return textContent(`Applied ${params.input}`);
             },
         }),
         defineTool({
             name: "gtkx_fire_event",
             title: "Fire event",
             kind: "action",
-            description: "Emit a GTK4 signal on a widget. Use this for custom interactions.",
+            description: "Emit a GObject signal on a widget. Use this for custom interactions.",
             inputSchema: fireEventShape,
-            handler: async ({ applicationId, ...params }) => {
-                const result = await appRouter.sendToApp(applicationId, "widget.fireEvent", params);
+            handler: async ({ applicationId, appTimeout, ...params }) => {
+                const result = await appRouter.sendToApp(applicationId, "widget.fireEvent", params, appTimeout);
 
                 return textContent(JSON.stringify(result, null, 2));
             },
@@ -348,49 +617,132 @@ function buildTools(appRouter: AppRouter): Tool[] {
     return [...buildInspectionTools(appRouter), ...buildInteractionTools(appRouter)];
 }
 
-const registerTools = (mcpServer: McpServer, appRouter: AppRouter, provider: ReferenceProvider): void => {
-    for (const tool of [...buildTools(appRouter), ...buildReferenceTools(provider)]) {
+const registerTools = (
+    mcpServer: McpServer,
+    appRouter: AppRouter,
+    provider: ReferenceProvider,
+    settings: McpSettings,
+): void => {
+    const tools = selectTools([...buildTools(appRouter), ...buildReferenceTools(provider)], settings);
+
+    if (tools.length === 0) {
+        log.warn("no tools matched the configured filter; the server is registering none");
+    }
+
+    for (const tool of tools) {
         registerTool(mcpServer, tool);
     }
 };
 
-async function stopServer(state: ServerLifecycle): Promise<void> {
-    if (state.isStopped) {
-        return;
+const stoppedServerError = (): Error => new Error("createMcpServer: a stopped server cannot be started again");
+
+const wasStopRequested = (state: ServerLifecycle): boolean => state.isStopRequested;
+
+function stopServer(state: ServerLifecycle): Promise<void> {
+    if (state.shutdown !== null) {
+        return state.shutdown;
     }
 
-    state.isStopped = true;
-    await state.socketServer.stop();
-    await state.mcpServer.close();
+    state.isStopRequested = true;
+    state.appRouter.dispose();
+    const startup = state.startup;
+    const shutdown = (async (): Promise<void> => {
+        if (startup !== null) {
+            await Promise.allSettled([startup]);
+        }
+
+        state.disconnectStdio?.();
+        await state.socketServer.stop();
+        await state.mcpServer.close();
+    })();
+
+    state.shutdown = shutdown;
+
+    return shutdown;
 }
 
-async function startServer(state: ServerLifecycle): Promise<void> {
-    if (state.isStopped) {
-        throw new Error("createMcpServer: a stopped server cannot be started again");
+function startServer(state: ServerLifecycle): Promise<void> {
+    if (wasStopRequested(state)) {
+        return Promise.reject(stoppedServerError());
     }
 
-    await state.socketServer.start();
-
-    if (state.isStarted) {
-        return;
+    if (state.startup !== null) {
+        return state.startup;
     }
 
-    state.isStarted = true;
-    log.info(`socket server listening on ${state.socketPath}`);
-    await connectStdio(state.mcpServer, () => stopServer(state));
+    const startup = (async (): Promise<void> => {
+        try {
+            await state.appRouter.listen().then(
+                () => log.info(`socket server listening on ${state.socketPath}`),
+                (error: unknown) => log.warn(errorMessage(error)),
+            );
+
+            if (wasStopRequested(state)) {
+                return;
+            }
+
+            if (state.transport === undefined) {
+                state.disconnectStdio = await connectStdio(state.mcpServer, () => stopServer(state));
+            } else {
+                await state.mcpServer.connect(state.transport);
+            }
+        } catch (error) {
+            if (!wasStopRequested(state)) {
+                state.isStopRequested = true;
+                state.appRouter.dispose();
+                await state.socketServer.stop();
+                await state.mcpServer.close();
+            }
+
+            throw error;
+        }
+    })();
+
+    state.startup = startup;
+
+    return startup;
 }
 
-const createServerHandle = (socketServer: SocketServer, mcpServer: McpServer, socketPath: string): McpServerHandle => {
-    const state: ServerLifecycle = { socketServer, mcpServer, socketPath, isStopped: false, isStarted: false };
+const createServerHandle = (
+    socketServer: SocketServer,
+    mcpServer: McpServer,
+    appRouter: AppRouter,
+    socketPath: string,
+    transport: Transport | undefined,
+): McpServerHandle => {
+    const state: ServerLifecycle = {
+        transport,
+        disconnectStdio: undefined,
+        socketServer,
+        mcpServer,
+        appRouter,
+        socketPath,
+        isStopRequested: false,
+        startup: null,
+        shutdown: null,
+    };
 
     return { start: () => startServer(state), stop: () => stopServer(state) };
 };
 
+/** Creates a server that can be started and stopped without owning the process lifecycle. */
 const createMcpServer = (options: CreateMcpServerOptions): McpServerHandle => {
-    const socketPath = options.socketPath ?? DEFAULT_SOCKET_PATH;
+    const socketAddress = resolveMcpSocketAddress(options.socketPath);
+    const socketPath = socketAddress.path;
+
+    if (socketAddress.fallbackDirectory !== null) {
+        log.warn(`MCP socket path exceeds the safe Unix byte budget; using private fallback ${socketPath}`);
+    }
+
+    const workingDirectory = (): string => options.cwd ?? process.cwd();
+    const serverProjectRoot = (): string | undefined => findProjectRoot(workingDirectory());
     const registry = new ConnectionRegistry();
-    const socketServer = new SocketServer(registry, socketPath);
-    const appRouter = new AppRouter(registry);
+    const socketServer = new SocketServer(registry, socketAddress);
+    const appRouter = new AppRouter(registry, {
+        serverProjectRoot,
+        isServerProject: (projectRoot) => projectRootOf(projectRoot) === serverProjectRoot(),
+        openSocket: () => socketServer.start(),
+    });
     registry.addEventListener("error", logSocketError);
 
     appRouter.addEventListener("appRegistered", (event) => {
@@ -402,22 +754,104 @@ const createMcpServer = (options: CreateMcpServerOptions): McpServerHandle => {
         log.info(`app unregistered: ${(event as AppUnregisteredEvent).detail}`);
     });
 
-    const mcpServer = new McpServer({ name: "gtkx-mcp", version: options.version });
-    const referenceProvider = createReferenceProvider({ getAppRoot: () => appRouter.getProjectRoot() });
-    registerTools(mcpServer, appRouter, referenceProvider);
+    const mcpServer = new McpServer({ name: "gtkx-mcp", version: options.version }, { instructions: INSTRUCTIONS });
+    const referenceProvider = createReferenceProvider({
+        getAppRoot: () => appRouter.getProjectRoot(),
+        getWorkingDirectory: workingDirectory,
+    });
+    registerTools(mcpServer, appRouter, referenceProvider, options.settings ?? DEFAULT_SETTINGS);
     registerReferenceResources(mcpServer, referenceProvider);
 
-    return createServerHandle(socketServer, mcpServer, socketPath);
+    return createServerHandle(socketServer, mcpServer, appRouter, socketPath, options.transport);
 };
 
-async function main(): Promise<void> {
-    const server = createMcpServer({ version });
+const configuredSettings = async (cwd: string): Promise<McpSettings> => {
+    try {
+        const { config } = await loadConfig(cwd, { defaultApplicationId: LIBRARY_APPLICATION_ID });
 
-    installGracefulShutdown({
-        onSignal: () => server.stop(),
+        return resolveMcpSettings(config);
+    } catch (error) {
+        if (configDependenciesFor(error).some((path) => existsSync(resolve(cwd, path)))) {
+            throw error;
+        }
+
+        return DEFAULT_SETTINGS;
+    }
+};
+
+const resolveSettings = async (options: ServerOptions): Promise<McpSettings> => {
+    const configured = await configuredSettings(options.cwd ?? process.cwd());
+
+    return {
+        tools: options.tools ?? configured.tools,
+        isReadOnly: options.isReadOnly ?? configured.isReadOnly,
+    };
+};
+
+const splitPatterns = (values: string[]): string[] =>
+    values
+        .flatMap((value) => value.split(","))
+        .map((value) => value.trim())
+        .filter((value) => value.length > 0);
+
+const parseServerArgs = (argv: string[]): ServerOptions => {
+    const { values } = parseArgs({
+        args: argv,
+        options: {
+            tools: { type: "string", multiple: true },
+            "read-only": { type: "boolean" },
+        },
+        allowPositionals: false,
     });
 
-    await server.start();
+    const tools = values.tools === undefined ? undefined : splitPatterns(values.tools);
+
+    return {
+        ...(tools !== undefined && { tools }),
+        ...(values["read-only"] !== undefined && { isReadOnly: values["read-only"] }),
+    };
+};
+
+async function main(options: ServerOptions = {}): Promise<McpServerHandle> {
+    const settings = await resolveSettings(options);
+    options.signal?.throwIfAborted();
+    const server = createMcpServer({
+        version,
+        settings,
+        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+        ...(options.socketPath === undefined ? {} : { socketPath: options.socketPath }),
+        ...(options.transport === undefined ? {} : { transport: options.transport }),
+    });
+    const stop = (): void => {
+        void server.stop().catch((error: unknown) => log.error(String(error)));
+    };
+    const disposeShutdown =
+        options.signal === undefined ? installGracefulShutdown({ onSignal: () => server.stop() }) : undefined;
+    options.signal?.addEventListener("abort", stop, { once: true });
+    try {
+        await server.start();
+    } catch (error) {
+        options.signal?.removeEventListener("abort", stop);
+        disposeShutdown?.();
+        throw error;
+    }
+    return {
+        start: () => server.start(),
+        stop: () => {
+            options.signal?.removeEventListener("abort", stop);
+            disposeShutdown?.();
+            return server.stop();
+        },
+    };
 }
 
-export { log, main };
+export {
+    createMcpServer,
+    type CreateMcpServerOptions,
+    type McpServerHandle,
+    type ServerOptions,
+    log,
+    main,
+    main as runMcpServer,
+    parseServerArgs,
+};

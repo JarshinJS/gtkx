@@ -29,6 +29,12 @@ type TabNavigationOptions = HeaderOptions & {
     header?: (props: TabHeaderProps) => ReactNode;
     /** Label shown in the view switcher; defaults to `title`, then to the route name. */
     tabBarLabel?: string;
+    /**
+     * Whether underscores in the tab label indicate mnemonics, in either switcher position, so
+     * `tabBarLabel: "_World"` selects the tab with Alt+W; defaults to `false`. Header titles stay plain text, so put
+     * the mnemonic in `tabBarLabel` and keep `title` plain.
+     */
+    useUnderline?: boolean;
     /** Icon name shown in the view switcher. */
     tabBarIcon?: string;
     /** Badge number shown in the view switcher; `0` hides the badge. */
@@ -45,7 +51,12 @@ type TabNavigationOptions = HeaderOptions & {
 
 /** Props of the tab navigator beyond the options every navigator shares. */
 type TabNavigationConfig = {
-    /** Where the view switcher sits: in the header bar or in a bar below the content; defaults to `"top"`. */
+    /**
+     * Where the view switcher sits: in the header bar or in a bar below the content; defaults to `"top"`. A top
+     * switcher takes the header's title widget, and a `headerTitle` replaces it, so to supply `headerTitle`, move the
+     * switcher to the bottom or place it through a custom `header`. Hiding the header leaves a top switcher visible on
+     * its own.
+     */
     tabBarPosition?: "top" | "bottom";
 };
 
@@ -61,7 +72,8 @@ type TabNavigationProp<
     TabNavigationState<ParamList>,
     TabNavigationOptions,
     TabNavigationEventMap
-> & TabActionHelpers<ParamList>;
+> &
+    TabActionHelpers<ParamList>;
 
 /** Props a tab screen component receives. */
 type TabScreenProps<
@@ -103,8 +115,8 @@ type TabNavigatorProps = DefaultNavigatorOptions<
     TabNavigationEventMap,
     TabNavigationProp<ParamListBase>
 > &
-TabRouterOptions &
-TabNavigationConfig;
+    TabRouterOptions &
+    TabNavigationConfig;
 
 export type {
     TabDescriptor,

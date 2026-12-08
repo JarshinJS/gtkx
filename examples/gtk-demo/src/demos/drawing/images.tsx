@@ -1,67 +1,95 @@
 import * as Gdk from "@gtkx/gi/gdk";
-import * as Gio from "@gtkx/gi/gio";
 import * as Gtk from "@gtkx/gi/gtk";
-import { GtkBox, GtkFrame, GtkImage, GtkLabel, GtkPicture, GtkSwitch, GtkToggleButton, GtkVideo } from "@gtkx/jsx/gtk";
+import { GThemedIcon } from "@gtkx/jsx/gio";
+import {
+    GtkBox,
+    GtkFrame,
+    GtkImage,
+    GtkLabel,
+    GtkPicture,
+    GtkSvg,
+    GtkSwitch,
+    GtkToggleButton,
+    GtkVideo,
+    GtkWidgetPaintable,
+} from "@gtkx/jsx/gtk";
 import { useParentWindow } from "@gtkx/react";
-import { useMemo, useState } from "react";
-import { path as animatedSvgPath } from "#data/demos/drawing/animated.gpa";
-import { path as gtkLogoSvgPath } from "#data/demos/drawing/gtk-logo.svg";
-import { path as statefulSvgPath } from "#data/demos/drawing/stateful.gpa";
-import { path as floppybuddyGifPath } from "#data/demos/gestures/floppybuddy.gif";
-import gtkLogoWebmUri from "#data/demos/media/gtk-logo.webm";
+import { useEffect, useState } from "react";
 import type { Demo } from "../types.js";
+import animatedSvgPath from "../../../data/demos/drawing/animated.gpa?resource";
+import floppyBuddyWebmPath from "../../../data/demos/drawing/floppybuddy.webm?resource";
+import gtkLogoSvgPath from "../../../data/demos/drawing/gtk-logo.svg?resource";
+import statefulSvgPath from "../../../data/demos/drawing/stateful.gpa?resource";
 import sourceCode from "./images.tsx?raw";
 
 const imagesDemo: Demo = {
     id: "images",
     title: "Images",
     description:
-        "GtkImage and GtkPicture are used to display an image; the image can be in a number of formats.\n\n" +
-        "GtkImage is the widget used to display icons or images that should be sized and styled like an icon, " +
-        "while GtkPicture is used for images that should be displayed as-is.\n\n" +
-        "This demo code shows some of the more obscure cases, in the simple case a call to " +
-        "gtk_picture_new_for_file() or gtk_image_new_from_icon_name() is all you need.",
+        "GTKX can display resources, animated paintables, video and snapshots of existing widgets. GtkImage " +
+        "fits icon-sized content, while GtkPicture lets visual content scale with its available space.",
     keywords: ["GdkPaintable", "GtkWidgetPaintable"],
     component: ImagesDemo,
     sourceCode,
 };
 
-const loadSvgPaintable = (resourcePath: string): Gtk.Svg => {
-    const bytes = Gio.resourcesLookupData(resourcePath, Gio.ResourceLookupFlags.NONE);
+function useAnimationStream(): Gtk.MediaFile | null {
+    const [animation, setAnimation] = useState<Gtk.MediaFile | null>(null);
 
-    return Gtk.Svg.newFromBytes(bytes);
-};
+    useEffect(() => {
+        let isActive = true;
+        let paintable: Gtk.MediaFile | undefined;
 
-const createGifPaintable = (): Gtk.MediaFile | null => {
-    try {
-        const mediaFile = Gtk.MediaFile.newForResource(floppybuddyGifPath);
-        mediaFile.play();
+        queueMicrotask(() => {
+            if (!isActive) {
+                return;
+            }
 
-        return mediaFile;
-    } catch (error) {
-        const dialog = new Gtk.AlertDialog();
-        dialog.setMessage(`Failure loading GIF '${floppybuddyGifPath}': ${String(error)}`);
-        dialog.show(null);
+            paintable = Gtk.MediaFile.newForResource(floppyBuddyWebmPath);
+            setAnimation(paintable);
+        });
 
-        return null;
-    }
-};
+        return () => {
+            isActive = false;
+            paintable?.pause();
+            paintable?.clear();
+        };
+    }, []);
 
-const SvgImage = ({ name, svg }: { name?: string; svg: Gtk.Svg }) => (
+    return animation;
+}
+
+const SvgImage = ({
+    accessibleLabel,
+    name,
+    resource,
+    state,
+}: {
+    accessibleLabel: string;
+    name?: string;
+    resource: string;
+    state?: number;
+}) => (
     <GtkImage
+        accessibleLabel={accessibleLabel}
         name={name}
-        paintable={svg}
+        paintable={<GtkSvg resource={resource} state={state} />}
         pixelSize={128}
-        onRealize={(image) => {
+        onMap={(image) => {
             const clock = image.getFrameClock();
+            const svg = image.getPaintable();
 
-            if (clock) {
+            if (clock && svg instanceof Gtk.Svg) {
                 svg.setFrameClock(clock);
                 svg.play();
             }
         }}
-        onUnrealize={() => {
-            svg.pause();
+        onUnmap={(image) => {
+            const svg = image.getPaintable();
+
+            if (svg instanceof Gtk.Svg) {
+                svg.pause();
+            }
         }}
     />
 );
@@ -76,31 +104,36 @@ const ImagesPanel = ({ title, children }: { title: string; children: React.React
 );
 
 const SymbolicIconPanel = () => {
-    const [symbolicIcon] = useState(() =>
-        Gio.ThemedIcon.newWithDefaultFallbacks("battery-level-10-charging-symbolic"));
-
     return (
         <ImagesPanel title="Symbolic themed icon">
-            <GtkImage gicon={symbolicIcon} iconSize={Gtk.IconSize.LARGE} />
+            <GtkImage
+                accessibleLabel="Battery at 10%, charging"
+                gicon={<GThemedIcon name="battery-level-10-charging-symbolic" useDefaultFallbacks />}
+                iconSize={Gtk.IconSize.LARGE}
+            />
         </ImagesPanel>
     );
 };
 
 const StatefulIconPanel = () => {
-    const [svg] = useState(() => loadSvgPaintable(statefulSvgPath));
     const [isOn, setIsOn] = useState(false);
 
     return (
         <GtkBox orientation={Gtk.Orientation.VERTICAL} spacing={8}>
             <ImagesPanel title="Stateful icon">
-                <SvgImage name="stateful-icon-image" svg={svg} />
+                <SvgImage
+                    accessibleLabel={isOn ? "Cross" : "Checkmark"}
+                    name="stateful-icon-image"
+                    resource={statefulSvgPath}
+                    state={isOn ? 1 : 0}
+                />
             </ImagesPanel>
             <GtkSwitch
+                accessibleLabel="Stateful icon state"
                 halign={Gtk.Align.START}
                 active={isOn}
                 onStateSet={(value) => {
                     setIsOn(value);
-                    svg.setState(value ? 1 : 0);
 
                     return Gdk.EVENT_STOP;
                 }}
@@ -110,24 +143,23 @@ const StatefulIconPanel = () => {
 };
 
 const PathAnimationPanel = () => {
-    const [svg] = useState(() => loadSvgPaintable(animatedSvgPath));
-
     return (
         <ImagesPanel title="Path animation">
-            <SvgImage name="path-animation-image" svg={svg} />
+            <SvgImage accessibleLabel="Animated path" name="path-animation-image" resource={animatedSvgPath} />
         </ImagesPanel>
     );
 };
 
-const ResourcesColumn = ({ gifPaintable }: { gifPaintable: Gtk.MediaFile | null }) => (
+const ResourcesColumn = ({ animation }: { animation: Gtk.MediaFile | null }) => (
     <GtkBox orientation={Gtk.Orientation.VERTICAL} spacing={8}>
         <ImagesPanel title="Image from a resource">
-            <GtkImage resource={gtkLogoSvgPath} iconSize={Gtk.IconSize.LARGE} />
+            <GtkImage accessibleLabel="GTK logo" resource={gtkLogoSvgPath} iconSize={Gtk.IconSize.LARGE} />
         </ImagesPanel>
         <ImagesPanel title="Animation from a resource">
             <GtkPicture
-                name="gif-picture"
-                paintable={gifPaintable}
+                name="animation-picture"
+                accessibleLabel="Animated Floppy Buddy"
+                paintable={animation}
                 canShrink
                 widthRequest={150}
                 heightRequest={150}
@@ -137,34 +169,44 @@ const ResourcesColumn = ({ gifPaintable }: { gifPaintable: Gtk.MediaFile | null 
     </GtkBox>
 );
 
-const VideoColumn = ({ widgetPaintable }: { widgetPaintable: Gtk.WidgetPaintable | null }) => {
-    const videoFile = Gio.File.newForUri(gtkLogoWebmUri);
-
-    return (
+const VideoColumn = ({
+    animation,
+    parentWindow,
+}: {
+    animation: Gtk.MediaFile | null;
+    parentWindow: Gtk.Window | null;
+}) => (
+    <GtkBox orientation={Gtk.Orientation.VERTICAL} spacing={8}>
+        <ImagesPanel title="Displaying video">
+            <GtkVideo
+                name="animation-video"
+                accessibleLabel="Floppy Buddy video"
+                autoplay
+                loop
+                widthRequest={200}
+                heightRequest={150}
+                mediaStream={animation}
+            />
+        </ImagesPanel>
         <GtkBox orientation={Gtk.Orientation.VERTICAL} spacing={8}>
-            <ImagesPanel title="Displaying video">
-                <GtkVideo name="logo-video" autoplay loop widthRequest={200} heightRequest={150} file={videoFile} />
-            </ImagesPanel>
-            <GtkBox orientation={Gtk.Orientation.VERTICAL} spacing={8}>
-                <GtkLabel cssClasses={["heading"]}>GtkWidgetPaintable</GtkLabel>
-                <GtkPicture
-                    name="widget-paintable-picture"
-                    paintable={widgetPaintable}
-                    widthRequest={100}
-                    heightRequest={100}
-                    canShrink
-                    valign={Gtk.Align.START}
-                />
-            </GtkBox>
+            <GtkLabel cssClasses={["heading"]}>GtkWidgetPaintable</GtkLabel>
+            <GtkPicture
+                name="widget-paintable-picture"
+                accessibleLabel="GTK Demo window snapshot"
+                paintable={<GtkWidgetPaintable widget={parentWindow} />}
+                widthRequest={100}
+                heightRequest={100}
+                canShrink
+                valign={Gtk.Align.START}
+            />
         </GtkBox>
-    );
-};
+    </GtkBox>
+);
 
 function ImagesDemo() {
     const parentWindow = useParentWindow();
-    const [gifPaintable] = useState(createGifPaintable);
+    const animation = useAnimationStream();
     const [isInsensitive, setIsInsensitive] = useState(false);
-    const widgetPaintable = useMemo(() => Gtk.WidgetPaintable.new(parentWindow), [parentWindow]);
 
     return (
         <GtkBox
@@ -176,12 +218,12 @@ function ImagesDemo() {
             marginBottom={16}
         >
             <GtkBox name="image-strip" spacing={16} sensitive={!isInsensitive}>
-                <ResourcesColumn gifPaintable={gifPaintable} />
+                <ResourcesColumn animation={animation} />
                 <GtkBox orientation={Gtk.Orientation.VERTICAL} spacing={8}>
                     <StatefulIconPanel />
                     <PathAnimationPanel />
                 </GtkBox>
-                <VideoColumn widgetPaintable={widgetPaintable} />
+                <VideoColumn animation={animation} parentWindow={parentWindow} />
             </GtkBox>
 
             <GtkToggleButton

@@ -4,6 +4,7 @@ type WrapperClassRegistration = {
     className: string;
     gtypeExpr?: string | undefined;
     vfuncs?: string | undefined;
+    descriptor?: string | undefined;
 };
 
 type InterfaceRegistration = {
@@ -13,19 +14,17 @@ type InterfaceRegistration = {
     layout?: string | undefined;
 };
 
-const appendWrapperClassRegistration = (
-    context: ModuleContext,
-    registration: WrapperClassRegistration,
-): void => {
-    const { className, gtypeExpr, vfuncs } = registration;
+const appendWrapperClassRegistration = (context: ModuleContext, registration: WrapperClassRegistration): void => {
+    const { className, gtypeExpr, vfuncs, descriptor } = registration;
+    const layout = vfuncs ?? descriptor;
 
     if (gtypeExpr === undefined) {
         return;
     }
 
     context.addRuntimeImport("registerWrapperClass");
-    const args = vfuncs === undefined ? gtypeExpr : `${gtypeExpr}, ${vfuncs}`;
-    context.module.appendRegistration(`registerWrapperClass(${className}, ${args});`, [className]);
+    const args = layout === undefined ? gtypeExpr : `${gtypeExpr}, ${layout}`;
+    context.collectRegistration(`registerWrapperClass(${className}, ${args});`);
 };
 
 const appendInterfaceRegistration = (context: ModuleContext, registration: InterfaceRegistration): void => {
@@ -38,7 +37,7 @@ const appendInterfaceRegistration = (context: ModuleContext, registration: Inter
     context.addRuntimeImport("registerInterface");
     const base = `${className}, ${gtypeExpr}, ${makerName}`;
     const args = layout === undefined ? base : `${base}, ${layout}`;
-    context.module.appendRegistration(`registerInterface(${args});`, [className, makerName]);
+    context.collectRegistration(`registerInterface(${args});`);
 };
 
 export { appendWrapperClassRegistration, appendInterfaceRegistration };

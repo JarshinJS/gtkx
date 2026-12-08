@@ -1,17 +1,85 @@
 name: Setup CI
-description: Pull the CI image, compute the version env vars Nx hashes, and restore the cargo and pnpm caches. Composes the smaller setup composites so individual jobs don't repeat the boilerplate.
+description: Install workspace dependencies and native tooling on Ubuntu 26.04.
+
+inputs:
+  rust-cache-key:
+    description: Rust build profile to cache separately.
+    default: build
 
 runs:
   using: composite
   steps:
-    - name: Pull CI image
-      uses: ./.github/actions/pull-image
+    - name: Set up Node
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      with:
+        node-version-file: package.json
+        package-manager-cache: false
 
-    - name: Compute cache env
-      uses: ./.github/actions/compute-cache-env
+    - name: Set up pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      with:
+        cache: true
 
-    - name: Setup cargo cache
-      uses: ./.github/actions/setup-cargo-cache
+    - name: Install native dependencies
+      shell: bash
+      run: |
+        if [ "$(dpkg --print-architecture)" = amd64 ]; then
+          for source in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
+            if [ -f "$source" ]; then
+              sudo sed -i -E \
+                -e 's#mirror\+file:/etc/apt/apt-mirrors\.txt([[:space:]]|$)#https://archive.ubuntu.com/ubuntu/\1#g' \
+                -e 's#https?://azure\.archive\.ubuntu\.com/ubuntu/?([[:space:]]|$)#https://archive.ubuntu.com/ubuntu/\1#g' \
+                "$source"
+            fi
+          done
+        fi
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential meson ninja-build gettext locales-all pkg-config shellcheck file \
+          libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libwebkitgtk-6.0-dev \
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgirepository1.0-dev libostree-dev gobject-introspection \
+          gvfs libgles2 libgl1-mesa-dri mesa-vulkan-drivers sway dbus \
+          libasan8 adwaita-icon-theme gsettings-desktop-schemas shared-mime-info \
+          hicolor-icon-theme librsvg2-common desktop-file-utils espeak-ng \
+          flatpak-builder appstream dpkg-dev rpm pipx fontconfig fonts-noto-core fonts-dejavu-core
+        pipx install 'git+https://github.com/flatpak/flatpak-builder-tools.git@9d86d336a39b9af38b86f114b6ce5820fe260f91#subdirectory=node'
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-    - name: Setup pnpm cache
-      uses: ./.github/actions/setup-pnpm-cache
+    - name: Select repository Rust toolchains
+      shell: bash
+      run: |
+        rustup show
+        (cd packages/native/tools && rustup show)
+
+    - name: Fingerprint native build environment
+      id: native-environment
+      shell: bash
+      run: echo "hash=$(node scripts/compute-environment-hash.ts native)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Rust dependencies and build artifacts
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        shared-key: ${{ inputs.rust-cache-key }}-${{ steps.native-environment.outputs.hash }}
+        workspaces: |
+          packages/native -> target
+        cache-bin: false
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    - name: Configure test environment
+      shell: bash
+      run: |
+        {
+          echo 'GIT_CONFIG_COUNT=1'
+          echo 'GIT_CONFIG_KEY_0=init.defaultBranch'
+          echo 'GIT_CONFIG_VALUE_0=main'
+          echo 'CARGO_INCREMENTAL=0'
+          for driver in /usr/share/vulkan/icd.d/lvp_icd*.json; do
+            if [ -f "$driver" ]; then
+              echo "VK_DRIVER_FILES=$driver"
+            fi
+          done
+        } >> "$GITHUB_ENV"
+
+    - name: Install workspace dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile

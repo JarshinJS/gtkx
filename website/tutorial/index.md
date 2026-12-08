@@ -1,32 +1,24 @@
 ---
-description: "Build Tasks, a GNOME task manager, one running step at a time, and ship it as a Flatpak."
+description: "Build a Markdown notes app for Linux with React and Adwaita, then test, translate, and package it."
 ---
 
-# Build a Tasks App with GTKX
+# Build a Notes App with GTKX
 
-<picture>
-  <source srcset="/tasks-screenshot.webp" type="image/webp" />
-  <img src="/tasks-screenshot.png" width="900" height="600" loading="lazy" alt="The Tasks app: an adaptive Adwaita window with a sidebar of smart views and colored user lists on the left, and a boxed task list on the right." />
-</picture>
+<img class="result-light" src="/figures/landing-notes-preview-light.png" width="720" height="480" loading="lazy" alt="The Notes app: an Adwaita window with a list of notes on the left and a note rendered as Markdown on the right." />
+<img class="result-dark" src="/figures/landing-notes-preview-dark.png" width="720" height="480" loading="lazy" alt="The Notes app: an Adwaita window with a list of notes on the left and a note rendered as Markdown on the right." />
 
-That is **Tasks**, a GNOME task manager. In this tutorial you build it from an empty directory to a Flatpak on Flathub, covering the pieces every GNOME app is made of: adaptive layout, settings, actions and accelerators, dialogs, and desktop notifications that keep working after the app closes.
+Build **Notes**, a Markdown notes app that keeps each note as a plain file in a folder, from an empty directory, then test, translate, and package it as a Flatpak, deb, rpm, and AppImage.
 
-You build it one running step at a time: after every chapter you have an app you can launch.
+The tutorial assumes familiarity with [React](https://react.dev/learn) and [TypeScript](https://www.typescriptlang.org/docs/handbook/2/basic-types.html). You need Linux, the native development libraries, and Node.js 26.7 or later; [Getting Started](/guide/getting-started) covers installation. Notes also needs GtkSourceView 5 with its GObject introspection data, and the gettext tools.
 
-You need working familiarity with [React](https://react.dev/learn) and [TypeScript](https://www.typescriptlang.org/docs/handbook/2/basic-types.html), which this tutorial does not teach: it spends its words on GTK4 and Adwaita instead. You also need Linux with the GTK4 development libraries and Node.js 24 or later. [Getting Started](/guide/getting-started) covers what to install.
+This tutorial uses GTKX 2.1. Keep GTKX packages on the same version; [`gtkx upgrade`](/guide/updating) moves them together. For GTKX 1.x, use the [1.6 tutorial](/v1/tutorial/), which builds a task manager.
 
 ## Check your setup
 
-Check your Node.js version:
+Confirm that Node.js is version 26.7 or later:
 
 ```bash
 node --version
-```
-
-You should see 24 or later:
-
-```
-v24.18.1
 ```
 
 Scaffold the project:
@@ -34,68 +26,44 @@ Scaffold the project:
 ::: code-group
 
 ```bash [npm]
-npm create gtkx
+npm create gtkx@latest
 ```
 
 ```bash [pnpm]
-pnpm create gtkx
-```
-
-```bash [yarn]
-yarn create gtkx
+pnpm create gtkx@latest
 ```
 
 :::
 
-Answer the prompts like this:
+Choose `notes` as the project directory, keep the suggested package name, and enter **Notes** as the display name and `dev.gtkx.Notes` as the application ID. Choose your package manager, and enable TypeScript and the testing setup. The scaffolder installs the dependencies and makes a first Git commit.
 
-```
-┌  Create GTKX App
-│
-◇  Project directory
-│  tasks
-│
-◇  Application ID
-│  com.gtkx.tutorial
-│
-◇  Package manager
-│  npm
-│
-◇  Use TypeScript?
-│  Yes
-│
-◇  Include testing setup (Vitest)?
-│  Yes
-│
-```
-
-It then writes the project, installs the dependencies, initializes a git repository, and prints the commands to start it.
-
-Pick whichever package manager you use. This tutorial writes `npm run` in its commands; substitute freely.
-
-The application ID takes reverse-DNS form. Changing it later orphans every setting a user has saved, so pick one you can live with. If you use your own, substitute it consistently from here on.
+The commands below use npm; use the equivalent commands for your package manager. If you choose another application ID, substitute it consistently throughout the tutorial.
 
 Start the app:
 
 ```bash
-cd tasks
+cd notes
 npm run dev
 ```
 
-This opens a small window with a counter in it, which the next chapter replaces.
+This opens an Adwaita window with a counter.
 
-Keep this `npm run dev` running for the whole tutorial. Saving a `.ts` or `.tsx` file patches the running widget tree through Fast Refresh, so a `## Run it` section means save and look at the open window. Saving `gtkx.config.ts` regenerates bindings and relaunches the app for you.
+Leave `npm run dev` running as you work. It applies saved edits to the open window and relaunches the app when an edit needs a restart; saving `gtkx.config.ts` also regenerates the bindings.
+
+To let an AI coding agent inspect the running app, see [App Inspection (MCP)](/guide/mcp).
 
 ## How this tutorial works
 
-Every chapter names a capability, adds it to an app that already runs, and ends with a `## Run it` section stating exactly what you should see. If you do not see it, something went wrong in that chapter, not an earlier one.
+Follow the chapters in order: each builds on every one before it, leaves the app runnable, and ends with **Run it** checks. Build Notes ends with a working app, and you can stop there or after any later chapter.
 
-Every code block carries its file path in the sentence directly above it. Edits to a file you already have appear as partials, with `// ...` standing in for lines you leave alone. No code block ever depends on a chapter you have not read yet.
+| Group                                                  | What you build                                                         |
+| ------------------------------------------------------ | ---------------------------------------------------------------------- |
+| [Build Notes](/tutorial/your-first-window)             | A notes app that creates, edits, saves and previews Markdown files     |
+| [Extend Notes](/tutorial/search-in-a-worker), optional | Search, tags, rename and trash with undo, preferences, link completion |
+| [Test and Ship](/tutorial/storybook), optional         | Stories, integration tests, translations, and installable packages     |
 
-## Scope
+Examples you apply are titled with their file. Most show the whole file: create it or replace yours with it, and the highlighted lines are the ones the chapter adds or changes. A short block, such as a few `package.json` fields or one `gtkx.config.ts` option, shows only what to add; keep the rest of the file. Run `npm run typecheck` after each chapter and `npm test` once [Test the App](/tutorial/testing) adds the suite.
 
-GNOME To Do is a mature application, and Tasks is smaller. What they share is the platform: the same GTK4 widgets, the same Adwaita patterns, the same settings, actions, and notifications. Finishing this tutorial leaves you able to open the To Do source and recognize what you see.
+Commit your project with its lockfile after each chapter's **Run it** checks pass, so `git diff` shows the next chapter's changes.
 
-## Next
-
-Continue to [Your First Window](/tutorial/your-first-window).
+The [finished source](https://github.com/gtkx-org/gtkx/tree/v2.1.0/tutorial) is a reference for the complete app. It includes later features, so copy only what each chapter describes.

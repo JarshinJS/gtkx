@@ -7,19 +7,16 @@ import type {
     StackNavigationProp,
 } from "@gtkx/navigation";
 import type { ReactNode } from "react";
-import type { Mock } from "vitest";
 import * as Adw from "@gtkx/gi/adw";
 import * as Gtk from "@gtkx/gi/gtk";
 import { GtkBox, GtkButton, GtkLabel } from "@gtkx/jsx/gtk";
 import { createDrawerNavigator, createStackNavigator, DrawerActions, useNavigation } from "@gtkx/navigation";
 import { screen, within } from "@gtkx/testing";
-import { useEffect } from "react";
-import { expect } from "vitest";
 
-type WidgetClass<T> = abstract new (...args: never[]) => T;
-type StateSpy = Mock<(state: NavigationState | undefined) => void>;
+import { getAncestor } from "./widget-ancestors.js";
+
+type StateHistory = (NavigationState | undefined)[];
 type ScreenConfig = { name: string; text: string; options?: DrawerNavigationOptions };
-type MountSpyProps = { text: string; onMount: () => void };
 
 const Drawer = createDrawerNavigator();
 const NestedStack = createStackNavigator();
@@ -68,14 +65,6 @@ const DrawerScreen = ({ text }: { text: string }): ReactNode => {
     );
 };
 
-const MountSpy = ({ text, onMount }: MountSpyProps): ReactNode => {
-    useEffect(() => {
-        onMount();
-    }, [onMount]);
-
-    return <GtkLabel>{text}</GtkLabel>;
-};
-
 const NestedHome = (): ReactNode => {
     const navigation = useNavigation<StackNavigationProp<ParamListBase>>();
 
@@ -108,20 +97,6 @@ const drawerScreens = (configs: ScreenConfig[]): ReactNode =>
         </Drawer.Screen>
     ));
 
-const getAncestor = <T,>(widget: Gtk.Widget, type: WidgetClass<T>): T => {
-    let current: Gtk.Widget | null = widget;
-
-    while (current !== null) {
-        if (current instanceof type) {
-            return current;
-        }
-
-        current = current.getParent();
-    }
-
-    throw new Error("The widget has no ancestor of the requested type");
-};
-
 const sidebarList = (): Gtk.ListBox => {
     const list = screen.getByRole(Gtk.AccessibleRole.LIST);
 
@@ -144,13 +119,8 @@ const querySidebarLabel = (label: string): Gtk.Widget | null => {
 const toggleButton = (): Gtk.Widget => screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: TOGGLE_NAME });
 const splitView = (): Adw.OverlaySplitView => getAncestor(toggleButton(), Adw.OverlaySplitView);
 
-const expectHeaderTitle = (title: string): void => {
-    const headerBar = getAncestor(toggleButton(), Adw.HeaderBar);
-    expect(within(headerBar).getByText(title)).toBeVisible();
-};
-
-const lastState = (spy: StateSpy): NavigationState => {
-    const state = spy.mock.lastCall?.[0];
+const lastState = (states: readonly (NavigationState | undefined)[]): NavigationState => {
+    const state = states.at(-1);
 
     if (state === undefined) {
         throw new Error("onStateChange has not reported a state yet");
@@ -189,10 +159,8 @@ export {
     Drawer,
     drawerScreens,
     getDrawerStatus,
-    expectHeaderTitle,
     INBOX,
     lastState,
-    MountSpy,
     NestedStackScreen,
     querySidebarLabel,
     routeKey,
@@ -200,5 +168,6 @@ export {
     sidebarList,
     sidebarRow,
     splitView,
+    type StateHistory,
     toggleButton,
 };

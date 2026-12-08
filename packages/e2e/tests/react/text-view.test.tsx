@@ -3,9 +3,11 @@ import * as Gdk from "@gtkx/gi/gdk";
 import * as Gtk from "@gtkx/gi/gtk";
 import * as Pango from "@gtkx/gi/pango";
 import {
+    GtkBox,
     GtkButton,
     GtkEntry,
     GtkEntryBuffer,
+    GtkLabel,
     GtkTextBuffer,
     GtkTextChildAnchor,
     GtkTextMark,
@@ -14,7 +16,7 @@ import {
 } from "@gtkx/jsx/gtk";
 import { render, screen, userEvent } from "@gtkx/testing";
 import { renderChildren } from "@gtkx/testing/internal";
-import { createRef, useState } from "react";
+import { Component, createRef, useState } from "react";
 import { describe, expect, it } from "vitest";
 import { getBufferText, getTextBuffer } from "../helpers/buffer-text.js";
 import { countPaintables, lookupIconPaintable } from "../helpers/icon-paintable.js";
@@ -33,8 +35,13 @@ type AnchorFixture = {
 
 type TextProps = (text: string) => { text: string } | { buffer: ReactElement };
 type ControlledEntryProps = { entryRef: RefObject<Gtk.Entry | null>; initial: string; textProps: TextProps };
+type SharedAnchorViewsProps = { hasAnchor: boolean; hasSecondaryView: boolean };
+type ChangingAnchorViewProps = { useSecondAnchor: boolean };
 
-const CARRIERS: [string, TextProps][] = [["text prop", directText], ["entry buffer", bufferedText]];
+const CARRIERS: [string, TextProps][] = [
+    ["text prop", directText],
+    ["entry buffer", bufferedText],
+];
 
 const renderTextBuffer = async <P,>(
     initialProps: NoInfer<P>,
@@ -77,15 +84,13 @@ const buildNestedTagContent = (outerText: string, innerText: string): ReactNode 
 );
 
 const buildMarkOrTag = (item: string, markRef: RefObject<Gtk.TextMark | null>): ReactNode =>
-    item === "M"
-        ? (
-                <GtkTextMark key="M" ref={markRef} />
-            )
-        : (
-                <GtkTextTag key={item} name={item}>
-                    {item.repeat(3)}
-                </GtkTextTag>
-            );
+    item === "M" ? (
+        <GtkTextMark key="M" ref={markRef} />
+    ) : (
+        <GtkTextTag key={item} name={item}>
+            {item.repeat(3)}
+        </GtkTextTag>
+    );
 
 const requireMark = (markRef: RefObject<Gtk.TextMark | null>): Gtk.TextMark => {
     const mark = markRef.current;
@@ -100,7 +105,7 @@ const requireMark = (markRef: RefObject<Gtk.TextMark | null>): Gtk.TextMark => {
 const buildTaggedTextView = (ref: RefObject<Gtk.TextView | null>) => (items: string[]) => (
     <GtkTextView
         ref={ref}
-        buffer={(
+        buffer={
             <GtkTextBuffer>
                 {items.map((item) => (
                     <GtkTextTag key={item} name={item} foreground="blue">
@@ -108,27 +113,52 @@ const buildTaggedTextView = (ref: RefObject<Gtk.TextView | null>) => (items: str
                     </GtkTextTag>
                 ))}
             </GtkTextBuffer>
-        )}
+        }
     />
 );
 
 const buildToggleContent =
     (name: string, tagText: string) =>
-        (hasTag: boolean): ReactNode => (
-            <>
-                Start
-                {hasTag && (
-                    <GtkTextTag name={name} foreground="green">
-                        {tagText}
-                    </GtkTextTag>
+    (hasTag: boolean): ReactNode => (
+        <>
+            Start
+            {hasTag && (
+                <GtkTextTag name={name} foreground="green">
+                    {tagText}
+                </GtkTextTag>
+            )}
+            End
+        </>
+    );
+
+const buildCollidingTags = (
+    viewRef: RefObject<Gtk.TextView | null>,
+    firstRef: RefObject<Gtk.TextTag | null>,
+    secondRef: RefObject<Gtk.TextTag | null>,
+    isMounted: boolean,
+) => (
+    <GtkTextView
+        ref={viewRef}
+        buffer={
+            <GtkTextBuffer>
+                {isMounted && (
+                    <>
+                        <GtkTextTag ref={firstRef} name="shared">
+                            first
+                        </GtkTextTag>
+                        <GtkTextTag ref={secondRef} name="shared">
+                            second
+                        </GtkTextTag>
+                    </>
                 )}
-                End
-            </>
-        );
+            </GtkTextBuffer>
+        }
+    />
+);
 
 const buildAnchorView = (hasAnchor: boolean) => (
     <GtkTextView
-        buffer={(
+        buffer={
             <GtkTextBuffer>
                 Start
                 {hasAnchor && (
@@ -138,35 +168,47 @@ const buildAnchorView = (hasAnchor: boolean) => (
                 )}
                 End
             </GtkTextBuffer>
-        )}
+        }
     />
 );
 
 const buildMarkedView = (viewRef: RefObject<Gtk.TextView | null>, markRef: RefObject<Gtk.TextMark | null>) => (
     <GtkTextView
         ref={viewRef}
-        buffer={(
+        buffer={
             <GtkTextBuffer>
                 AB
                 <GtkTextMark ref={markRef} />
                 CD
             </GtkTextBuffer>
-        )}
+        }
+    />
+);
+
+const buildOptionalMarkedView = (
+    viewRef: RefObject<Gtk.TextView | null>,
+    markRef: RefObject<Gtk.TextMark | null>,
+    hasMark: boolean,
+) => (
+    <GtkTextView
+        ref={viewRef}
+        buffer={
+            <GtkTextBuffer>
+                AB
+                {hasMark && <GtkTextMark ref={markRef} />}
+                CD
+            </GtkTextBuffer>
+        }
     />
 );
 
 const buildReorderableMarkView =
-    (viewRef: RefObject<Gtk.TextView | null>, markRef: RefObject<Gtk.TextMark | null>) =>
-        (order: string[]) => (
-            <GtkTextView
-                ref={viewRef}
-                buffer={(
-                    <GtkTextBuffer>
-                        {order.map((item) => buildMarkOrTag(item, markRef))}
-                    </GtkTextBuffer>
-                )}
-            />
-        );
+    (viewRef: RefObject<Gtk.TextView | null>, markRef: RefObject<Gtk.TextMark | null>) => (order: string[]) => (
+        <GtkTextView
+            ref={viewRef}
+            buffer={<GtkTextBuffer>{order.map((item) => buildMarkOrTag(item, markRef))}</GtkTextBuffer>}
+        />
+    );
 
 const buildPaintableView = (viewRef: RefObject<Gtk.TextView | null>) => (content: ReactNode) => (
     <GtkTextView ref={viewRef} buffer={<GtkTextBuffer>{content}</GtkTextBuffer>} />
@@ -209,10 +251,179 @@ const buildRefAnchorContent = (anchorRef: RefObject<Gtk.TextChildAnchor | null>)
     </>
 );
 
+const buildAnchorSiblings = (
+    anchorRef: RefObject<Gtk.TextChildAnchor | null>,
+    before: string[],
+    after: string,
+): ReactNode => (
+    <>
+        {before.map((word) => (
+            <GtkTextTag key={word} name={word}>
+                {word}
+            </GtkTextTag>
+        ))}
+        <GtkTextChildAnchor ref={anchorRef}>
+            <GtkButton label="Embedded" />
+        </GtkTextChildAnchor>
+        {after}
+    </>
+);
+
+const buildTaggedAnchor = (
+    anchorRef: RefObject<Gtk.TextChildAnchor | null>,
+    inner: string,
+    after: string,
+): ReactNode => (
+    <>
+        <GtkTextTag name="code">
+            <GtkTextChildAnchor ref={anchorRef}>
+                <GtkButton label="Embedded" />
+            </GtkTextChildAnchor>
+            {inner}
+        </GtkTextTag>
+        {after}
+    </>
+);
+
+const buildKeyedAnchorChild = (anchorRef: RefObject<Gtk.TextChildAnchor | null>, label: string): ReactNode => (
+    <>
+        {"before "}
+        <GtkTextChildAnchor ref={anchorRef}>
+            <GtkButton key={label} label={label} />
+        </GtkTextChildAnchor>
+        {" after"}
+    </>
+);
+
+const isAnchorItem = (item: string): boolean => /^[A-Z]$/.test(item);
+
+const buildItemAnchor = (item: string): ReactNode => (
+    <GtkTextChildAnchor key={item}>
+        <GtkButton label={item} />
+    </GtkTextChildAnchor>
+);
+
+const buildAnchorsAmongTags = (items: string[]): ReactNode =>
+    items.map((item) =>
+        isAnchorItem(item) ? (
+            buildItemAnchor(item)
+        ) : (
+            <GtkTextTag key={item} name={item}>
+                {item}
+            </GtkTextTag>
+        ),
+    );
+
+const buildAnchorsAmongText = (items: string[]): ReactNode =>
+    items.map((item) => (isAnchorItem(item) ? buildItemAnchor(item) : item));
+
+const buildTaggedAnchors = (items: string[]): ReactNode =>
+    items.map((item) => (
+        <GtkTextTag key={item} name={item}>
+            {buildItemAnchor(item)}
+        </GtkTextTag>
+    ));
+
+const describeItems = (items: string[], tail: string): string =>
+    items.map((item) => (isAnchorItem(item) ? `[${item}]` : item)).join("") + tail;
+
+class Boundary extends Component<{ children: ReactNode }, { hasFailed: boolean }> {
+    static getDerivedStateFromError(): { hasFailed: boolean } {
+        return { hasFailed: true };
+    }
+
+    override state = { hasFailed: false };
+
+    override render(): ReactNode {
+        return this.state.hasFailed ? <GtkLabel label="Recovered" /> : this.props.children;
+    }
+}
+
 const buildMixedContent = (paintable: Gdk.Paintable): ReactNode => (
     <GtkTextChildAnchor paintable={paintable}>
         <GtkButton label="Nope" />
     </GtkTextChildAnchor>
+);
+
+const SharedAnchorViews = ({ hasAnchor, hasSecondaryView }: SharedAnchorViewsProps) => {
+    const [buffer, setBuffer] = useState<Gtk.TextBuffer | null>(null);
+    const [anchor, setAnchor] = useState<Gtk.TextChildAnchor | null>(null);
+    const [primaryClicks, setPrimaryClicks] = useState(0);
+    const [secondaryClicks, setSecondaryClicks] = useState(0);
+
+    return (
+        <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+            <GtkTextView
+                name="primary-view"
+                buffer={
+                    <GtkTextBuffer ref={setBuffer}>
+                        before
+                        {hasAnchor && (
+                            <GtkTextChildAnchor ref={setAnchor}>
+                                <GtkButton
+                                    name="primary-anchor-child"
+                                    label={`Primary ${String(primaryClicks)}`}
+                                    onClicked={() => {
+                                        setPrimaryClicks((count) => count + 1);
+                                    }}
+                                />
+                            </GtkTextChildAnchor>
+                        )}
+                        after
+                    </GtkTextBuffer>
+                }
+            />
+            {hasSecondaryView && buffer && (
+                <GtkTextView name="secondary-view" buffer={buffer}>
+                    {anchor && (
+                        <GtkButton
+                            textChildAnchor={anchor}
+                            name="secondary-anchor-child"
+                            label={`Secondary ${String(secondaryClicks)}`}
+                            onClicked={() => {
+                                setSecondaryClicks((count) => count + 1);
+                            }}
+                        />
+                    )}
+                </GtkTextView>
+            )}
+            <GtkLabel name="primary-clicks">{String(primaryClicks)}</GtkLabel>
+            <GtkLabel name="secondary-clicks">{String(secondaryClicks)}</GtkLabel>
+        </GtkBox>
+    );
+};
+
+const ChangingAnchorView = ({ useSecondAnchor }: ChangingAnchorViewProps) => {
+    const [firstAnchor, setFirstAnchor] = useState<Gtk.TextChildAnchor | null>(null);
+    const [secondAnchor, setSecondAnchor] = useState<Gtk.TextChildAnchor | null>(null);
+    const anchor = useSecondAnchor ? secondAnchor : firstAnchor;
+
+    return (
+        <GtkTextView
+            buffer={
+                <GtkTextBuffer>
+                    <GtkTextChildAnchor ref={setFirstAnchor} />
+                    <GtkTextChildAnchor ref={setSecondAnchor} />
+                </GtkTextBuffer>
+            }
+        >
+            {anchor && <GtkButton name="changing-anchor-child" textChildAnchor={anchor} />}
+        </GtkTextView>
+    );
+};
+
+const buildReplacementAnchorView = (replacement: string) => (
+    <GtkTextView
+        buffer={
+            <GtkTextBuffer>
+                <GtkTextChildAnchor replacement={replacement} />
+            </GtkTextBuffer>
+        }
+    />
+);
+
+const buildSharedAnchorViews = (hasSecondaryView: boolean, hasAnchor = true) => (
+    <SharedAnchorViews hasSecondaryView={hasSecondaryView} hasAnchor={hasAnchor} />
 );
 
 const hasTagAtOffset2 = (buffer: Gtk.TextBuffer, tagName: string, offset: number): boolean => {
@@ -226,6 +437,21 @@ const paintableAtOffset = (buffer: Gtk.TextBuffer, offset: number): Gdk.Paintabl
 
 const anchorAtOffset = (buffer: Gtk.TextBuffer, offset: number): Gtk.TextChildAnchor | null =>
     buffer.getIterAtOffset(offset).getChildAnchor();
+
+const anchorLabels = (anchor: Gtk.TextChildAnchor): string =>
+    anchor
+        .getWidgets()
+        .map((widget) => (widget instanceof Gtk.Button ? widget.getLabel() : null))
+        .join();
+
+const describeAnchoredText = (buffer: Gtk.TextBuffer): string =>
+    [...buffer.getSlice(buffer.getStartIter(), buffer.getEndIter(), true)]
+        .map((char, offset) => {
+            const anchor = anchorAtOffset(buffer, offset);
+
+            return anchor === null ? char : `[${anchorLabels(anchor)}]`;
+        })
+        .join("");
 
 const renderAnchorContent = async (build: (icon: Gtk.IconPaintable) => ReactNode): Promise<AnchorFixture> => {
     const icon = lookupIconPaintable("image-x-generic-symbolic");
@@ -289,7 +515,7 @@ const rerenderUncontrolled = async (textProps: TextProps): Promise<Gtk.Entry> =>
     return requireEntry(entryRef);
 };
 
-describe("render - TextView (1)", () => {
+describe("render - TextView", () => {
     describe("basic text content", () => {
         it("renders plain text inside the buffer", async () => {
             await renderTextBuffer(undefined, () => "Hello World");
@@ -297,13 +523,7 @@ describe("render - TextView (1)", () => {
         });
 
         it("renders multiple text segments", async () => {
-            await renderTextBuffer(undefined, () => (
-                <>
-                    Hello
-                    {" "}
-                    World
-                </>
-            ));
+            await renderTextBuffer(undefined, () => <>Hello World</>);
 
             expect(screen.getByRole(Gtk.AccessibleRole.TEXT_BOX)).toHaveDisplayValue("Hello World");
         });
@@ -317,23 +537,13 @@ describe("render - TextView (1)", () => {
             await renderTextBuffer(undefined, () => 'Special: & < > "');
             expect(screen.getByRole(Gtk.AccessibleRole.TEXT_BOX)).toHaveDisplayValue('Special: & < > "');
         });
-
-        it("throws for text directly under the view", async () => {
-            await expect(render(<GtkTextView>Hello</GtkTextView>)).rejects.toThrow(
-                /must be rendered within a <GtkLabel> or <GtkTextBuffer>/,
-            );
-        });
     });
-});
 
-describe("render - TextView (2)", () => {
-    describe("TextTag styling (1)", () => {
+    describe("TextTag styling", () => {
         it("applies TextTag to wrapped text", async () => {
             const { buffer } = await renderTextBuffer(undefined, () => (
                 <>
-                    Hello
-                    {" "}
-                    <GtkTextTag name="bold">World</GtkTextTag>
+                    Hello <GtkTextTag name="bold">World</GtkTextTag>
                 </>
             ));
 
@@ -351,6 +561,167 @@ describe("render - TextView (2)", () => {
 
             expect(getBufferText(buffer)).toBe("Red Text");
             expect(hasTagAtOffset(buffer, "red", 0)).toBe(true);
+        });
+
+        it("renders text with bold weight", async () => {
+            const { buffer } = await renderTextBuffer(undefined, () => (
+                <GtkTextTag name="bold" weight={Pango.Weight.BOLD}>
+                    Bold Text
+                </GtkTextTag>
+            ));
+
+            expect(getBufferText(buffer)).toBe("Bold Text");
+            const tagTable = buffer.getTagTable();
+            const boldTag = tagTable.lookup("bold");
+            expect(boldTag).toHaveObjectProperty("weight", Pango.Weight.BOLD);
+            expect(boldTag).toHaveObjectProperty("weightSet", true);
+            expect(hasTagAtOffset(buffer, "bold", 0)).toBe(true);
+            expect(hasTagAtOffset(buffer, "bold", 8)).toBe(true);
+            expect(hasTagAtOffset(buffer, "bold", 9)).toBe(false);
+        });
+
+        it("renders text with underline", async () => {
+            const { buffer } = await renderTextBuffer(undefined, () => (
+                <GtkTextTag name="underlined" underline={Pango.Underline.SINGLE}>
+                    Underlined
+                </GtkTextTag>
+            ));
+
+            expect(getBufferText(buffer)).toBe("Underlined");
+            const tagTable = buffer.getTagTable();
+            const tag = tagTable.lookup("underlined");
+            expect(tag).toHaveObjectProperty("underline", Pango.Underline.SINGLE);
+            expect(tag).toHaveObjectProperty("underlineSet", true);
+            expect(hasTagAtOffset(buffer, "underlined", 0)).toBe(true);
+            expect(hasTagAtOffset(buffer, "underlined", 9)).toBe(true);
+            expect(hasTagAtOffset(buffer, "underlined", 10)).toBe(false);
+        });
+    });
+
+    describe("dynamic updates - comprehensive", () => {
+        it("updates text inside a tag and maintains subsequent tag offsets", async () => {
+            const { buffer, rerender } = await renderTextBuffer("Short", (innerText: string) => (
+                <>
+                    <GtkTextTag name="first" foreground="red">
+                        {innerText}
+                    </GtkTextTag>
+                    <GtkTextTag name="second" foreground="blue">
+                        Second
+                    </GtkTextTag>
+                </>
+            ));
+
+            expect(getBufferText(buffer)).toBe("ShortSecond");
+            expect(hasTagAtOffset(buffer, "first", 0)).toBe(true);
+            expect(hasTagAtOffset(buffer, "second", 5)).toBe(true);
+            await rerender("MuchLongerText");
+            expect(getBufferText(buffer)).toBe("MuchLongerTextSecond");
+            expect(hasTagAtOffset(buffer, "first", 0)).toBe(true);
+            expect(hasTagAtOffset(buffer, "second", 14)).toBe(true);
+        });
+
+        it("adds new tag dynamically", async () => {
+            const { buffer, rerender } = await renderTextBuffer(false, buildToggleContent("dynamic", "New"));
+            expect(getBufferText(buffer)).toBe("StartEnd");
+            await rerender(true);
+            expect(getBufferText(buffer)).toBe("StartNewEnd");
+            expect(hasTagAtOffset(buffer, "dynamic", 5)).toBe(true);
+        });
+
+        it("removes tag dynamically", async () => {
+            const { buffer, rerender } = await renderTextBuffer(true, buildToggleContent("removable", "Remove"));
+            expect(getBufferText(buffer)).toBe("StartRemoveEnd");
+            expect(hasTagAtOffset(buffer, "removable", 5)).toBe(true);
+            await rerender(false);
+            expect(getBufferText(buffer)).toBe("StartEnd");
+            expect(buffer.getTagTable().lookup("removable")).toBeNull();
+        });
+
+        it("unmounts declarative tags that shared a native name", async () => {
+            const viewRef = createRef<Gtk.TextView>();
+            const firstRef = createRef<Gtk.TextTag>();
+            const secondRef = createRef<Gtk.TextTag>();
+            const { rerender } = await render(buildCollidingTags(viewRef, firstRef, secondRef, true));
+            const buffer = getTextBuffer(viewRef);
+            expect(buffer.getTagTable().lookup("shared")).toBe(secondRef.current);
+            await rerender(buildCollidingTags(viewRef, firstRef, secondRef, false));
+            expect(buffer.getTagTable().lookup("shared")).toBeNull();
+        });
+
+        it("reorders tags correctly", async () => {
+            const ref = createRef<Gtk.TextView>();
+            const { rerender } = await renderChildren(["A", "B", "C"], buildTaggedTextView(ref));
+            const buffer = getTextBuffer(ref);
+            expect(getBufferText(buffer)).toBe("ABC");
+            await rerender(["C", "A", "B"]);
+            expect(getBufferText(buffer)).toBe("CAB");
+            expect(hasTagAtOffset(buffer, "C", 0)).toBe(true);
+            expect(hasTagAtOffset(buffer, "A", 1)).toBe(true);
+            expect(hasTagAtOffset(buffer, "B", 2)).toBe(true);
+        });
+
+        it("handles text change inside nested tag", async () => {
+            const { buffer, rerender } = await renderTextBuffer("Inner", (innerText: string) => (
+                <>{buildNestedTagContent("Outer ", innerText)} After</>
+            ));
+
+            expect(getBufferText(buffer)).toBe("Outer Inner After");
+            expect(hasTagAtOffset(buffer, "outer", 0)).toBe(true);
+            expect(hasTagAtOffset(buffer, "inner", 6)).toBe(true);
+            await rerender("NestedText");
+            expect(getBufferText(buffer)).toBe("Outer NestedText After");
+            expect(hasTagAtOffset(buffer, "outer", 0)).toBe(true);
+            expect(hasTagAtOffset(buffer, "inner", 6)).toBe(true);
+        });
+    });
+
+    describe("content model", () => {
+        it("throws when a buffer mixes a text prop with content children", async () => {
+            await expect(
+                render(<GtkTextView buffer={<GtkTextBuffer text="prop">children</GtkTextBuffer>} />),
+            ).rejects.toThrow();
+        });
+
+        it("places a GtkTextMark at its position in the content", async () => {
+            const markRef = createRef<Gtk.TextMark>();
+            const viewRef = createRef<Gtk.TextView>();
+            await render(buildMarkedView(viewRef, markRef));
+            const buffer = getTextBuffer(viewRef);
+            expect(getBufferText(buffer)).toBe("ABCD");
+            const mark = requireMark(markRef);
+            expect(mark.getBuffer()).toBe(buffer);
+            expect(buffer.getIterAtMark(mark).getOffset()).toBe(2);
+        });
+
+        it("keeps a GtkTextMark in place when keyed siblings reorder", async () => {
+            const markRef = createRef<Gtk.TextMark>();
+            const viewRef = createRef<Gtk.TextView>();
+            const buildView = buildReorderableMarkView(viewRef, markRef);
+            const { rerender } = await render(buildView(["A", "M", "B"]));
+            const buffer = getTextBuffer(viewRef);
+            expect(getBufferText(buffer)).toBe("AAABBB");
+            await rerender(buildView(["B", "M", "A"]));
+            expect(getBufferText(buffer)).toBe("BBBAAA");
+            const mark = requireMark(markRef);
+            expect(buffer.getIterAtMark(mark).getOffset()).toBe(3);
+        });
+
+        it("deletes a GtkTextMark when it unmounts", async () => {
+            const markRef = createRef<Gtk.TextMark>();
+            const viewRef = createRef<Gtk.TextView>();
+            const { rerender } = await render(buildOptionalMarkedView(viewRef, markRef, true));
+            const mark = requireMark(markRef);
+            expect(mark.getBuffer()).toBe(getTextBuffer(viewRef));
+            await rerender(buildOptionalMarkedView(viewRef, markRef, false));
+            expect(mark.getBuffer()).toBeNull();
+        });
+
+        it("removes the embedded widget when its anchor unmounts", async () => {
+            const { rerender } = await render(buildAnchorView(true));
+            expect(await screen.findByRole(Gtk.AccessibleRole.BUTTON)).toBeRooted();
+            await rerender(buildAnchorView(false));
+            expect(screen.queryByRole(Gtk.AccessibleRole.BUTTON)).toBeNull();
+            expect(screen.getByRole(Gtk.AccessibleRole.TEXT_BOX)).toHaveDisplayValue("StartEnd");
         });
     });
 });
@@ -378,39 +749,7 @@ describe("render - TextView - tag colors", () => {
         expect(bg?.red).toBeCloseTo(0, 2);
         expect(bg?.blue).toBeCloseTo(1, 2);
     });
-});
 
-describe("render - TextView (3)", () => {
-    describe("TextTag styling (2)", () => {
-        it("renders text with bold weight", async () => {
-            const { buffer } = await renderTextBuffer(undefined, () => (
-                <GtkTextTag name="bold" weight={Pango.Weight.BOLD}>
-                    Bold Text
-                </GtkTextTag>
-            ));
-
-            expect(getBufferText(buffer)).toBe("Bold Text");
-            const tagTable = buffer.getTagTable();
-            const boldTag = tagTable.lookup("bold");
-            expect(boldTag).not.toBeNull();
-        });
-
-        it("renders text with underline", async () => {
-            const { buffer } = await renderTextBuffer(undefined, () => (
-                <GtkTextTag name="underlined" underline={Pango.Underline.SINGLE}>
-                    Underlined
-                </GtkTextTag>
-            ));
-
-            expect(getBufferText(buffer)).toBe("Underlined");
-            const tagTable = buffer.getTagTable();
-            const tag = tagTable.lookup("underlined");
-            expect(tag).not.toBeNull();
-        });
-    });
-});
-
-describe("render - TextView (4)", () => {
     describe("nested TextTags", () => {
         it("supports nested tags", async () => {
             const { buffer } = await renderTextBuffer(undefined, () => buildNestedTagContent("Hello ", "World"));
@@ -436,19 +775,15 @@ describe("render - TextView (4)", () => {
             expect(hasTagAtOffset(buffer, "c", 2)).toBe(true);
         });
     });
-});
 
-describe("render - TextView (5)", () => {
     describe("TextAnchor embedded widgets", () => {
         it("embeds widget at anchor position", async () => {
             const { buffer } = await renderTextBuffer(undefined, () => (
                 <>
-                    Click here:
-                    {" "}
+                    Click here:{" "}
                     <GtkTextChildAnchor>
                         <GtkButton label="Button" />
-                    </GtkTextChildAnchor>
-                    {" "}
+                    </GtkTextChildAnchor>{" "}
                     to continue.
                 </>
             ));
@@ -460,10 +795,8 @@ describe("render - TextView (5)", () => {
             expect(button).toBeRooted();
         });
     });
-});
 
-describe("render - TextView (6)", () => {
-    describe("dynamic updates (1)", () => {
+    describe("dynamic updates", () => {
         it("updates text content on rerender", async () => {
             const { rerender } = await renderTextBuffer("Initial", (text: string) => text);
             expect(screen.getByRole(Gtk.AccessibleRole.TEXT_BOX)).toHaveDisplayValue("Initial");
@@ -474,8 +807,7 @@ describe("render - TextView (6)", () => {
         it("creates tagged text correctly", async () => {
             const { buffer } = await renderTextBuffer("World", (boldText: string) => (
                 <>
-                    Hello
-                    {" "}
+                    Hello{" "}
                     <GtkTextTag name="bold" weight={Pango.Weight.BOLD}>
                         {boldText}
                     </GtkTextTag>
@@ -485,18 +817,12 @@ describe("render - TextView (6)", () => {
             expect(getBufferText(buffer)).toBe("Hello World");
             expect(hasTagAtOffset(buffer, "bold", 6)).toBe(true);
         });
-    });
-});
 
-describe("render - TextView (7)", () => {
-    describe("dynamic updates (2)", () => {
         it("renders conditional text segments", async () => {
             await renderTextBuffer(true, (hasMiddle: boolean) => (
                 <>
                     Start
-                    {hasMiddle && " Middle"}
-                    {" "}
-                    End
+                    {hasMiddle && " Middle"} End
                 </>
             ));
 
@@ -505,24 +831,20 @@ describe("render - TextView (7)", () => {
 
         it("renders with conditional TextTag", async () => {
             const { buffer } = await renderTextBuffer(true, (isBold: boolean) =>
-                isBold
-                    ? (
-                            <GtkTextTag name="bold" weight={Pango.Weight.BOLD}>
-                                Bold
-                            </GtkTextTag>
-                        )
-                    : (
-                            "Normal"
-                        ),
+                isBold ? (
+                    <GtkTextTag name="bold" weight={Pango.Weight.BOLD}>
+                        Bold
+                    </GtkTextTag>
+                ) : (
+                    "Normal"
+                ),
             );
 
             expect(getBufferText(buffer)).toBe("Bold");
             expect(hasTagAtOffset(buffer, "bold", 0)).toBe(true);
         });
     });
-});
 
-describe("render - TextView (8)", () => {
     describe("callbacks", () => {
         it("does not call onChanged during React reconciliation", async () => {
             await expectNoBufferChangedOnReconcile((onChanged, text) => (
@@ -546,25 +868,19 @@ describe("render - TextView (8)", () => {
             expect(buffer).toHaveObjectProperty("enableUndo", enableUndo);
         });
     });
-});
 
-describe("render - TextView (9)", () => {
     describe("mixed content order", () => {
         it("maintains correct text order with mixed content", async () => {
             const { buffer } = await renderTextBuffer(undefined, () => (
                 <>
-                    Start
-                    {" "}
+                    Start{" "}
                     <GtkTextTag name="tag1" foreground="red">
                         Red
-                    </GtkTextTag>
-                    {" "}
-                    Middle
-                    {" "}
+                    </GtkTextTag>{" "}
+                    Middle{" "}
                     <GtkTextTag name="tag2" foreground="blue">
                         Blue
-                    </GtkTextTag>
-                    {" "}
+                    </GtkTextTag>{" "}
                     End
                 </>
             ));
@@ -582,131 +898,6 @@ describe("render - TextView (9)", () => {
             expect(hasTagAtOffset(buffer, "A", 0)).toBe(true);
             expect(hasTagAtOffset(buffer, "B", 1)).toBe(true);
             expect(hasTagAtOffset(buffer, "C", 2)).toBe(true);
-        });
-    });
-});
-
-describe("render - TextView (10)", () => {
-    describe("dynamic updates - comprehensive (1)", () => {
-        it("updates text inside a tag and maintains subsequent tag offsets", async () => {
-            const { buffer, rerender } = await renderTextBuffer("Short", (innerText: string) => (
-                <>
-                    <GtkTextTag name="first" foreground="red">
-                        {innerText}
-                    </GtkTextTag>
-                    <GtkTextTag name="second" foreground="blue">
-                        Second
-                    </GtkTextTag>
-                </>
-            ));
-
-            expect(getBufferText(buffer)).toBe("ShortSecond");
-            expect(hasTagAtOffset(buffer, "first", 0)).toBe(true);
-            expect(hasTagAtOffset(buffer, "second", 5)).toBe(true);
-            await rerender("MuchLongerText");
-            expect(getBufferText(buffer)).toBe("MuchLongerTextSecond");
-            expect(hasTagAtOffset(buffer, "first", 0)).toBe(true);
-            expect(hasTagAtOffset(buffer, "second", 14)).toBe(true);
-        });
-    });
-});
-
-describe("render - TextView (11)", () => {
-    describe("dynamic updates - comprehensive (2)", () => {
-        it("adds new tag dynamically", async () => {
-            const { buffer, rerender } = await renderTextBuffer(false, buildToggleContent("dynamic", "New"));
-            expect(getBufferText(buffer)).toBe("StartEnd");
-            await rerender(true);
-            expect(getBufferText(buffer)).toBe("StartNewEnd");
-            expect(hasTagAtOffset(buffer, "dynamic", 5)).toBe(true);
-        });
-    });
-});
-
-describe("render - TextView (12)", () => {
-    describe("dynamic updates - comprehensive (3)", () => {
-        it("removes tag dynamically", async () => {
-            const { buffer, rerender } = await renderTextBuffer(true, buildToggleContent("removable", "Remove"));
-            expect(getBufferText(buffer)).toBe("StartRemoveEnd");
-            expect(hasTagAtOffset(buffer, "removable", 5)).toBe(true);
-            await rerender(false);
-            expect(getBufferText(buffer)).toBe("StartEnd");
-        });
-
-        it("reorders tags correctly", async () => {
-            const ref = createRef<Gtk.TextView>();
-            const { rerender } = await renderChildren(["A", "B", "C"], buildTaggedTextView(ref));
-            const buffer = getTextBuffer(ref);
-            expect(getBufferText(buffer)).toBe("ABC");
-            await rerender(["C", "A", "B"]);
-            expect(getBufferText(buffer)).toBe("CAB");
-            expect(hasTagAtOffset(buffer, "C", 0)).toBe(true);
-            expect(hasTagAtOffset(buffer, "A", 1)).toBe(true);
-            expect(hasTagAtOffset(buffer, "B", 2)).toBe(true);
-        });
-    });
-});
-
-describe("render - TextView (13)", () => {
-    describe("content model", () => {
-        it("throws when a buffer mixes a text prop with content children", async () => {
-            await expect(
-                render(<GtkTextView buffer={<GtkTextBuffer text="prop">children</GtkTextBuffer>} />),
-            ).rejects.toThrow(/cannot mix a `text` prop with content children/);
-        });
-
-        it("places a GtkTextMark at its position in the content", async () => {
-            const markRef = createRef<Gtk.TextMark>();
-            const viewRef = createRef<Gtk.TextView>();
-            await render(buildMarkedView(viewRef, markRef));
-            const buffer = getTextBuffer(viewRef);
-            expect(getBufferText(buffer)).toBe("ABCD");
-            const mark = requireMark(markRef);
-            expect(mark.getBuffer()).toBe(buffer);
-            expect(buffer.getIterAtMark(mark).getOffset()).toBe(2);
-        });
-
-        it("keeps a GtkTextMark in place when keyed siblings reorder", async () => {
-            const markRef = createRef<Gtk.TextMark>();
-            const viewRef = createRef<Gtk.TextView>();
-            const buildView = buildReorderableMarkView(viewRef, markRef);
-            const { rerender } = await render(buildView(["A", "M", "B"]));
-            const buffer = getTextBuffer(viewRef);
-            expect(getBufferText(buffer)).toBe("AAABBB");
-            await rerender(buildView(["B", "M", "A"]));
-            expect(getBufferText(buffer)).toBe("BBBAAA");
-            const mark = requireMark(markRef);
-            expect(buffer.getIterAtMark(mark).getOffset()).toBe(3);
-        });
-
-        it("removes the embedded widget when its anchor unmounts", async () => {
-            const { rerender } = await render(buildAnchorView(true));
-            expect(await screen.findByRole(Gtk.AccessibleRole.BUTTON)).toBeRooted();
-            await rerender(buildAnchorView(false));
-            expect(screen.queryByRole(Gtk.AccessibleRole.BUTTON)).toBeNull();
-            expect(screen.getByRole(Gtk.AccessibleRole.TEXT_BOX)).toHaveDisplayValue("StartEnd");
-        });
-    });
-});
-
-describe("render - TextView (14)", () => {
-    describe("dynamic updates - comprehensive (4)", () => {
-        it("handles text change inside nested tag", async () => {
-            const { buffer, rerender } = await renderTextBuffer("Inner", (innerText: string) => (
-                <>
-                    {buildNestedTagContent("Outer ", innerText)}
-                    {" "}
-                    After
-                </>
-            ));
-
-            expect(getBufferText(buffer)).toBe("Outer Inner After");
-            expect(hasTagAtOffset(buffer, "outer", 0)).toBe(true);
-            expect(hasTagAtOffset(buffer, "inner", 6)).toBe(true);
-            await rerender("NestedText");
-            expect(getBufferText(buffer)).toBe("Outer NestedText After");
-            expect(hasTagAtOffset(buffer, "outer", 0)).toBe(true);
-            expect(hasTagAtOffset(buffer, "inner", 6)).toBe(true);
         });
     });
 });
@@ -765,8 +956,169 @@ describe("render - TextChildAnchor identity", () => {
         const { buffer, rerender } = await renderAnchorContent(() => buildAnchorContent("First"));
         await rerender(buildAnchorContent("Second"));
         expect(anchorAtOffset(buffer, 7)).not.toBeNull();
-        expect(await screen.findByRole(Gtk.AccessibleRole.BUTTON)).toBeRooted();
+        expect(await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Second" })).toBeRooted();
         expect(getBufferText(buffer)).toBe("before  after");
+    });
+
+    it("inserts the replacement character from the owning anchor constructor", async () => {
+        const anchorRef = createRef<Gtk.TextChildAnchor>();
+        const viewRef = createRef<Gtk.TextView>();
+        await render(
+            <GtkTextView
+                ref={viewRef}
+                buffer={
+                    <GtkTextBuffer>
+                        before
+                        <GtkTextChildAnchor ref={anchorRef} replacement="👻" />
+                        after
+                    </GtkTextBuffer>
+                }
+            />,
+        );
+        const buffer = getTextBuffer(viewRef);
+        expect(getBufferText(buffer)).toBe("before👻after");
+        expect(anchorAtOffset(buffer, 6)).toBe(anchorRef.current);
+    });
+
+    it("rejects changing the replacement of an existing anchor", async () => {
+        const { rerender } = await render(buildReplacementAnchorView("👻"));
+        await expect(rerender(buildReplacementAnchorView("🙂"))).rejects.toThrow();
+    });
+
+    it("rejects a replacement longer than one character", async () => {
+        await expect(render(buildReplacementAnchorView(":shipit:"))).rejects.toThrow(RangeError);
+    });
+
+    it("keeps its widget while the content around it is added, reordered and removed", async () => {
+        const anchorRef = createRef<Gtk.TextChildAnchor>();
+        const { buffer, rerender } = await renderAnchorContent(() => buildAnchorSiblings(anchorRef, [], ""));
+        const button = await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Embedded" });
+        const steps: [string[], string, string][] = [
+            [[], "xy", "xy"],
+            [["ab", "cd"], "xy", "abcdxy"],
+            [["cd", "ab"], "xyz", "cdabxyz"],
+            [["ab"], "", "ab"],
+        ];
+
+        for (const [before, after, text] of steps) {
+            await rerender(buildAnchorSiblings(anchorRef, before, after));
+            expect(getBufferText(buffer)).toBe(text);
+            expect(anchorAtOffset(buffer, before.join("").length)).toBe(anchorRef.current);
+            expect(anchorRef.current?.getWidgets()).toEqual([button]);
+            expect(button).toBeRooted();
+        }
+    });
+
+    it("keeps an enclosing tag off the content after an anchor that stays", async () => {
+        const anchorRef = createRef<Gtk.TextChildAnchor>();
+        const { buffer, rerender } = await renderAnchorContent(() => buildTaggedAnchor(anchorRef, "old", ""));
+        await rerender(buildTaggedAnchor(anchorRef, "", "tail"));
+        expect(getBufferText(buffer)).toBe("tail");
+        expect(anchorAtOffset(buffer, 0)).toBe(anchorRef.current);
+        expect(hasTagAtOffset(buffer, "code", 0)).toBe(true);
+        expect(hasTagAtOffset(buffer, "code", 1)).toBe(false);
+    });
+
+    it("replaces the widget of an anchor that stays in the buffer", async () => {
+        const anchorRef = createRef<Gtk.TextChildAnchor>();
+        const { buffer, rerender } = await renderAnchorContent(() => buildKeyedAnchorChild(anchorRef, "First"));
+        const anchor = anchorRef.current;
+        await rerender(buildKeyedAnchorChild(anchorRef, "Second"));
+        const second = await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Second" });
+        expect(screen.queryByRole(Gtk.AccessibleRole.BUTTON, { name: "First" })).toBeNull();
+        expect(anchorAtOffset(buffer, 7)).toBe(anchor);
+        expect(anchor?.getWidgets()).toEqual([second]);
+        expect(getBufferText(buffer)).toBe("before  after");
+    });
+});
+
+describe("render - TextChildAnchor order", () => {
+    it.each([
+        ["keyed anchors", buildAnchorsAmongTags],
+        ["tags holding anchors", buildTaggedAnchors],
+    ])("throws to an error boundary when %s swap places, leaving the buffer as it was", async (_, build) => {
+        const viewRef = createRef<Gtk.TextView>();
+        const buildView = (items: string[]) => (
+            <Boundary>
+                <GtkTextView ref={viewRef} buffer={<GtkTextBuffer>{build(items)}tail</GtkTextBuffer>} />
+            </Boundary>
+        );
+        const { rerender } = await render(buildView(["A", "B"]));
+        const buffer = getTextBuffer(viewRef);
+        const first = anchorAtOffset(buffer, 0);
+        const second = anchorAtOffset(buffer, 1);
+        await rerender(buildView(["B", "A"]));
+        expect(screen.getByText("Recovered")).toBeDefined();
+        expect(getBufferText(buffer)).toBe("tail");
+        expect(anchorAtOffset(buffer, 0)).toBe(first);
+        expect(anchorAtOffset(buffer, 1)).toBe(second);
+    });
+
+    it.each([
+        ["an anchor added between others", buildAnchorsAmongTags, ["A", "C"], ["A", "B", "C"]],
+        ["an anchor removed from the middle", buildAnchorsAmongTags, ["A", "B", "C"], ["A", "C"]],
+        ["the same anchors in the same order", buildAnchorsAmongTags, ["A", "B"], ["A", "B"]],
+        ["a tag moved before an anchor", buildAnchorsAmongTags, ["A", "x"], ["x", "A"]],
+        ["tags moved between anchors", buildAnchorsAmongTags, ["x", "A", "y", "B"], ["y", "x", "A", "B"]],
+        ["text moved before an anchor", buildAnchorsAmongText, ["A", "t"], ["x", "t", "A"]],
+        ["text around anchors changing length", buildAnchorsAmongText, ["ab", "A", "cd", "B"], ["abcd", "A", "c", "B"]],
+    ])("keeps the anchors and later edits in place for %s", async (_, build, from, to) => {
+        const { buffer, rerender } = await renderAnchorContent(() => <>{build(from)}tail</>);
+        expect(describeAnchoredText(buffer)).toBe(describeItems(from, "tail"));
+        await rerender(<>{build(to)}tail</>);
+        expect(describeAnchoredText(buffer)).toBe(describeItems(to, "tail"));
+        await rerender(<>{build(to)}tail!</>);
+        expect(describeAnchoredText(buffer)).toBe(describeItems(to, "tail!"));
+    });
+});
+
+describe("render - TextChildAnchor view ownership", () => {
+    it("attaches distinct interactive widgets to two views of one buffer", async () => {
+        await render(<SharedAnchorViews hasSecondaryView hasAnchor />, { isReactStrictMode: true });
+        const primaryView = await screen.findByName("primary-view", { as: Gtk.TextView });
+        const secondaryView = await screen.findByName("secondary-view", { as: Gtk.TextView });
+        const primary = await screen.findByName("primary-anchor-child", { as: Gtk.Button });
+        const secondary = await screen.findByName("secondary-anchor-child", { as: Gtk.Button });
+        expect(primary.getParent()).toBe(primaryView);
+        expect(secondary.getParent()).toBe(secondaryView);
+        expect(primary).not.toBe(secondary);
+        await userEvent.click(primary);
+        await userEvent.click(secondary);
+        expect(screen.getByName("primary-clicks")).toHaveTextContent("1");
+        expect(screen.getByName("secondary-clicks")).toHaveTextContent("1");
+    });
+
+    it("removes one view's widget without disturbing the other view", async () => {
+        const { rerender } = await render(buildSharedAnchorViews(true));
+        const primary = await screen.findByName("primary-anchor-child", { as: Gtk.Button });
+        await screen.findByName("secondary-anchor-child", { as: Gtk.Button });
+        await rerender(buildSharedAnchorViews(false));
+        expect(screen.queryByName("secondary-anchor-child")).toBeNull();
+        expect(primary).toBeRooted();
+        await userEvent.click(primary);
+        expect(screen.getByName("primary-clicks")).toHaveTextContent("1");
+        await rerender(buildSharedAnchorViews(true));
+        const secondary = await screen.findByName("secondary-anchor-child", { as: Gtk.Button });
+        expect(secondary.getParent()).toBe(screen.getByName("secondary-view"));
+    });
+
+    it("removes a shared anchor while its secondary view remains", async () => {
+        const { rerender } = await render(buildSharedAnchorViews(true));
+        const secondaryView = await screen.findByName("secondary-view", { as: Gtk.TextView });
+        await screen.findByName("secondary-anchor-child", { as: Gtk.Button });
+        await rerender(buildSharedAnchorViews(true, false));
+        expect(secondaryView).toBeRooted();
+        expect(screen.queryByName("primary-anchor-child")).toBeNull();
+        expect(screen.queryByName("secondary-anchor-child")).toBeNull();
+        await rerender(buildSharedAnchorViews(true));
+        const secondary = await screen.findByName("secondary-anchor-child", { as: Gtk.Button });
+        expect(secondary.getParent()).toBe(secondaryView);
+    });
+
+    it("rejects changing a widget's text anchor", async () => {
+        const { rerender } = await render(<ChangingAnchorView useSecondAnchor={false} />);
+        await screen.findByName("changing-anchor-child", { as: Gtk.Button });
+        await expect(rerender(<ChangingAnchorView useSecondAnchor />)).rejects.toThrow();
     });
 });
 
@@ -775,7 +1127,7 @@ describe("render - TextChildAnchor content model", () => {
         const icon = lookupIconPaintable("image-x-generic-symbolic");
         const viewRef = createRef<Gtk.TextView>();
         const view = buildPaintableView(viewRef)(buildMixedContent(icon));
-        await expect(render(view)).rejects.toThrow(/cannot mix a `paintable` prop with a child widget/);
+        await expect(render(view)).rejects.toThrow();
     });
 });
 

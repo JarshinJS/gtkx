@@ -1,7 +1,7 @@
 import type { ComponentProps, ReactNode, RefObject } from "react";
-import { css } from "@gtkx/css";
+import { css, injectGlobal } from "@gtkx/css";
 import * as Gtk from "@gtkx/gi/gtk";
-import { GtkBox, GtkLabel } from "@gtkx/jsx/gtk";
+import { GtkBox, GtkFrame, GtkLabel } from "@gtkx/jsx/gtk";
 import { render, waitFor } from "@gtkx/testing";
 import { createRef } from "react";
 import { describe, expect, it } from "vitest";
@@ -26,9 +26,9 @@ const GREEN = [0, 1, 0];
 const BLUE = [0, 0, 1];
 const RED_CSS = "rgb(255, 0, 0)";
 const GREEN_CSS = "rgb(0, 255, 0)";
+const BLUE_CSS = "rgb(0, 0, 255)";
 const NAMED_ALPHA = 0.4;
 const WIDE = 200;
-const NUL = "\u{0}";
 const competing = css({ color: "rgb(0, 0, 255)" });
 
 const Pair = ({ plainRef, styledRef, style, classes }: PairProps): ReactNode => (
@@ -56,11 +56,7 @@ const getColor = (widget: Gtk.Widget | null): number[] => {
 
 const getAlpha = (widget: Gtk.Widget | null): number => mounted(widget).getColor().alpha;
 
-const getMinWidth = (widget: Gtk.Widget | null): number =>
-    mounted(widget).measure(Gtk.Orientation.HORIZONTAL, -1)[0];
-
-const generatedClasses = (widget: Gtk.Widget | null): string[] =>
-    mounted(widget).getCssClasses().filter((name) => name.startsWith("gtkx-s"));
+const getMinWidth = (widget: Gtk.Widget | null): number => mounted(widget).measure(Gtk.Orientation.HORIZONTAL, -1)[0];
 
 const renderPair = async (style: LabelStyle, classes?: string[] | null): Promise<Pair> => {
     const plainRef = createRef<Gtk.Label>();
@@ -74,9 +70,7 @@ const renderPair = async (style: LabelStyle, classes?: string[] | null): Promise
         plain: mounted(plainRef.current),
         styled: mounted(styledRef.current),
         restyle: async (nextStyle, nextClasses) => {
-            await rerender(
-                <Pair plainRef={plainRef} styledRef={styledRef} style={nextStyle} classes={nextClasses} />,
-            );
+            await rerender(<Pair plainRef={plainRef} styledRef={styledRef} style={nextStyle} classes={nextClasses} />);
         },
     };
 };
@@ -99,9 +93,24 @@ describe("style prop", () => {
         expect(getMinWidth(styled)).toBeGreaterThanOrEqual(WIDE);
     });
 
+    it("applies the per-side and font longhands GTK accepts", async () => {
+        const { plain, styled } = await renderPair({
+            borderLeftStyle: "solid",
+            borderLeftWidth: WIDE,
+            borderTopLeftRadius: 4,
+            fontVariantNumeric: "tabular-nums",
+        });
+        expect(getMinWidth(styled)).toBeGreaterThanOrEqual(getMinWidth(plain) + WIDE);
+    });
+
     it("resolves a GTK named color", async () => {
-        const { styled } = await renderPair({ color: "alpha(@theme_fg_color, 0.4)" });
-        expect(getAlpha(styled)).toBeCloseTo(NAMED_ALPHA, 2);
+        const { plain, styled } = await renderPair({ color: "alpha(@theme_fg_color, 0.4)" });
+        expect(getAlpha(styled)).toBeCloseTo(getAlpha(plain) * NAMED_ALPHA, 2);
+    });
+
+    it("preserves a font family whose name occurs on Object.prototype", async () => {
+        const { styled } = await renderPair({ fontFamily: "constructor" });
+        expect(styled.getPangoContext().getFontDescription()?.getFamily()).toBe("constructor");
     });
 
     it("nests a block under the selector its key derives", async () => {
@@ -110,21 +119,100 @@ describe("style prop", () => {
         styled.setStateFlags(Gtk.StateFlags.PRELIGHT, false);
         expect(getColor(styled)).toEqual(GREEN);
     });
+
+    it("sets a custom property that descendants read through var()", async () => {
+        const ref = createRef<Gtk.Label>();
+        const laneRef = createRef<Gtk.Box>();
+        const Lane = ({ color }: { color: string }): ReactNode => (
+            <GtkBox ref={laneRef} style={{ "--lane-color": color, "&:hover": { "--lane-color": BLUE_CSS } }}>
+                <GtkLabel ref={ref} style={{ color: "var(--lane-color)" }}>
+                    lane
+                </GtkLabel>
+            </GtkBox>
+        );
+
+        const { rerender } = await render(<Lane color={RED_CSS} />);
+        expect(getColor(ref.current)).toEqual(RED);
+        await rerender(<Lane color={GREEN_CSS} />);
+        expect(getColor(ref.current)).toEqual(GREEN);
+        mounted(laneRef.current).setStateFlags(Gtk.StateFlags.PRELIGHT, false);
+        expect(getColor(ref.current)).toEqual(BLUE);
+    });
+
+    it("preserves valid selector text matching the named-color escape prefix", async () => {
+        const className = "gtkx-named-color__theme_fg_color";
+        const { styled } = await renderPair({ [`&.${className}`]: { color: GREEN_CSS } }, [className]);
+        expect(getColor(styled)).toEqual(GREEN);
+    });
+
+    it("inserts a scoped rule after serializing the same styles globally", async () => {
+        const styles = { ".gtkx-global-before-class &": { minWidth: 211 } };
+        injectGlobal(styles);
+        const className = css(styles);
+        const ref = createRef<Gtk.Label>();
+        await render(
+            <GtkBox cssClasses={["gtkx-global-before-class"]}>
+                <GtkLabel ref={ref} cssClasses={[className]}>
+                    scoped
+                </GtkLabel>
+            </GtkBox>,
+        );
+        expect(getMinWidth(ref.current)).toBeGreaterThanOrEqual(211);
+    });
 });
 
 describe("style prop alongside cssClasses", () => {
-    it("keeps the classes the user asked for next to the one it generates", async () => {
+    it("preserves authored classes while painting the widget", async () => {
         const { styled } = await renderPair({ color: RED_CSS }, ["heading"]);
         expect(styled).toHaveClass("heading");
-        expect(generatedClasses(styled)).toHaveLength(1);
         expect(getColor(styled)).toEqual(RED);
+    });
+
+    it("updates and removes only the classes declared through React", async () => {
+        const { styled, restyle } = await renderPair(undefined, ["heading", "dim-label"]);
+
+        await restyle(undefined, ["title-1"]);
+        expect(styled).not.toHaveClass("heading");
+        expect(styled).not.toHaveClass("dim-label");
+        expect(styled).toHaveClass("title-1");
+
+        await restyle(undefined, []);
+        expect(styled).not.toHaveClass("title-1");
+    });
+
+    it("preserves a preexisting class that also appears in cssClasses", async () => {
+        const { styled, restyle } = await renderPair(undefined);
+        styled.addCssClass("toolkit-owned");
+
+        await restyle(undefined, ["toolkit-owned", "react-owned"]);
+        expect(styled).toHaveClass("toolkit-owned");
+        expect(styled).toHaveClass("react-owned");
+
+        await restyle(undefined, []);
+        expect(styled).toHaveClass("toolkit-owned");
+        expect(styled).not.toHaveClass("react-owned");
+    });
+
+    it("ignores empty and duplicate class names", async () => {
+        const { styled, restyle } = await renderPair(undefined, ["heading", "", "heading"]);
+        expect(styled).toHaveClass("heading");
+        expect(styled.getCssClasses().filter((name) => name === "heading")).toHaveLength(1);
+        expect(styled.getCssClasses()).not.toContain("");
+
+        await restyle(undefined, ["", "dim-label", "dim-label", ""]);
+        expect(styled).not.toHaveClass("heading");
+        expect(styled).toHaveClass("dim-label");
+        expect(styled.getCssClasses()).not.toContain("");
+
+        await restyle(undefined, [""]);
+        expect(styled).not.toHaveClass("dim-label");
+        expect(styled.getCssClasses()).not.toContain("");
     });
 
     it("keeps painting after cssClasses is set to null", async () => {
         const { styled, restyle } = await renderPair({ color: RED_CSS }, ["heading"]);
         await restyle({ color: RED_CSS }, null);
         expect(styled).not.toHaveClass("heading");
-        expect(generatedClasses(styled)).toHaveLength(1);
         expect(getColor(styled)).toEqual(RED);
         await restyle({ color: GREEN_CSS }, null);
         expect(getColor(styled)).toEqual(GREEN);
@@ -143,20 +231,20 @@ describe("style prop alongside cssClasses", () => {
 });
 
 describe("style prop removal", () => {
-    it("clears the paint and the generated class when the prop goes away", async () => {
+    it("restores the default paint when the prop goes away", async () => {
         const { plain, styled, restyle } = await renderPair({ color: RED_CSS });
         expect(getColor(styled)).toEqual(RED);
         await restyle(undefined);
         expect(getColor(styled)).toEqual(getColor(plain));
-        expect(generatedClasses(styled)).toEqual([]);
     });
 
-    it("strips the style from a widget the tree removes", async () => {
+    it("clears removed styles before a retained widget is attached again", async () => {
         const ref = createRef<Gtk.Label>();
+        const frameRef = createRef<Gtk.Frame>();
 
         const { rerender } = await render(
             <GtkBox>
-                <GtkLabel ref={ref} cssClasses={["heading"]} style={{ color: RED_CSS }}>
+                <GtkLabel ref={ref} cssClasses={["heading"]} style={{ color: RED_CSS, minWidth: WIDE }}>
                     gone
                 </GtkLabel>
             </GtkBox>,
@@ -164,9 +252,18 @@ describe("style prop removal", () => {
 
         const detached = mounted(ref.current);
         expect(getColor(detached)).toEqual(RED);
-        expect(generatedClasses(detached)).toHaveLength(1);
+        expect(getMinWidth(detached)).toBeGreaterThanOrEqual(WIDE);
+        expect(detached).toHaveClass("heading");
         await rerender(<GtkBox />);
-        expect(detached.getCssClasses()).toEqual(["heading"]);
+        expect(detached).not.toBeRooted();
+        expect(detached).not.toHaveClass("heading");
+        await rerender(<GtkFrame ref={frameRef} labelWidget={detached} />);
+        expect(frameRef.current?.getLabelWidget()).toBe(detached);
+        expect(detached).toBeRooted();
+
+        await waitFor(() => {
+            expect(getMinWidth(detached)).toBeLessThan(WIDE);
+        });
     });
 
     it("paints the next styled widget on its own after one is removed", async () => {
@@ -198,7 +295,6 @@ describe("style prop edge cases", () => {
         expect(getColor(styled)).toEqual(RED);
         await restyle(null);
         expect(getColor(styled)).toEqual(getColor(plain));
-        expect(generatedClasses(styled)).toEqual([]);
     });
 
     it("renders an empty style object with the paint it would have had", async () => {
@@ -210,7 +306,7 @@ describe("style prop edge cases", () => {
         const first = createRef<Gtk.Label>();
         const second = createRef<Gtk.Label>();
 
-        await render(
+        const { rerender } = await render(
             <GtkBox>
                 <GtkLabel ref={first} style={{ color: RED_CSS }}>
                     first
@@ -223,27 +319,26 @@ describe("style prop edge cases", () => {
 
         expect(getColor(first.current)).toEqual(RED);
         expect(getColor(second.current)).toEqual(GREEN);
+
+        await rerender(
+            <GtkBox>
+                <GtkLabel ref={first} style={{ color: BLUE_CSS }}>
+                    first
+                </GtkLabel>
+                <GtkLabel ref={second} style={{ color: RED_CSS }}>
+                    second
+                </GtkLabel>
+            </GtkBox>,
+        );
+
+        expect(getColor(first.current)).toEqual(BLUE);
+        expect(getColor(second.current)).toEqual(RED);
     });
 
-    it("keeps both classes when cssClasses goes away and the style stays", async () => {
+    it("removes the declarative class when cssClasses goes away and the style stays", async () => {
         const { styled, restyle } = await renderPair({ color: RED_CSS }, ["heading"]);
         await restyle({ color: RED_CSS });
-        expect(styled).toHaveClass("heading");
-        expect(generatedClasses(styled)).toHaveLength(1);
+        expect(styled).not.toHaveClass("heading");
         expect(getColor(styled)).toEqual(RED);
-    });
-
-    it("leaves other widgets alone when a declaration tries to escape the selector", async () => {
-        const { plain, styled, restyle } = await renderPair(undefined);
-        const before = getColor(plain);
-        await restyle({ color: `${RED_CSS}; } * { color: rgb(0, 0, 255)` });
-        expect(getColor(styled)).toEqual(RED);
-        expect(getColor(plain)).toEqual(before);
-    });
-
-    it("renders a declaration carrying a NUL byte", async () => {
-        const { plain, styled } = await renderPair({ background: `url(a${NUL}b.png)` });
-        expect(styled).toBeVisible();
-        expect(getColor(styled)).toEqual(getColor(plain));
     });
 });

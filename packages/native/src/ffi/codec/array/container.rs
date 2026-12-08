@@ -2,6 +2,7 @@ use anyhow::bail;
 use enum_dispatch::enum_dispatch;
 use napi_derive::napi;
 
+use super::super::object::g_object_unref_wrapper;
 use super::super::prelude::*;
 use super::ArrayCodec;
 use super::byte_array::GByteArrayCodec;
@@ -30,6 +31,7 @@ pub enum ArrayKind {
     Sized,
     Fixed,
     Cursor,
+    Input,
 }
 
 /// Where an array container reads its extent from, as the descriptor declared it.
@@ -40,40 +42,31 @@ pub struct ArrayBounds {
     pub fixed_size: Option<u32>,
 }
 
-impl ArrayBounds {
-    /// Bounds for a container that carries its own extent, such as a null-terminated array.
-    pub const NONE: Self = Self {
-        base_param_index: None,
-        size_param_index: None,
-        fixed_size: None,
-    };
+#[napi(string_enum = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ElementOwnership {
+    #[default]
+    Separate,
+    Container,
+}
 
-    /// Bounds for an array whose element count is carried by the argument at `size_param_index`.
-    #[must_use]
-    pub fn sized(size_param_index: u32) -> Self {
-        Self {
-            size_param_index: Some(size_param_index),
-            ..Self::NONE
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ArrayRead {
+    Declared(Ownership),
+    Container(Ownership),
+    Borrowed,
+}
+
+impl ArrayRead {
+    pub(super) fn transfer(self) -> Ownership {
+        match self {
+            Self::Declared(transfer) | Self::Container(transfer) => transfer,
+            Self::Borrowed => Ownership::Borrowed,
         }
     }
 
-    /// Bounds for an array of a constant element count.
-    #[must_use]
-    pub fn fixed(fixed_size: u32) -> Self {
-        Self {
-            fixed_size: Some(fixed_size),
-            ..Self::NONE
-        }
-    }
-
-    /// Bounds for a cursor into the buffer of `base_param_index`, sized by `size_param_index`.
-    #[must_use]
-    pub fn cursor(base_param_index: u32, size_param_index: u32) -> Self {
-        Self {
-            base_param_index: Some(base_param_index),
-            size_param_index: Some(size_param_index),
-            fixed_size: None,
-        }
+    pub(super) fn borrows_items(self) -> bool {
+        matches!(self, Self::Borrowed | Self::Container(_))
     }
 }
 
@@ -93,9 +86,9 @@ pub(super) trait ArrayContainer {
         codec: &ArrayCodec,
         env: &'e Env,
         stash: &ffi::Stash,
-        transfer: Ownership,
+        read: ArrayRead,
     ) -> anyhow::Result<Unknown<'e>> {
-        codec.decode_null_terminated(env, self.name(), stash, transfer)
+        codec.decode_null_terminated(env, self.name(), stash, read)
     }
 
     fn decode_with_context<'e>(
@@ -105,9 +98,9 @@ pub(super) trait ArrayContainer {
         stash: &ffi::Stash,
         _ffi_args: &[ffi::Stash],
         _arg_codecs: &[Codec],
-        transfer: Ownership,
+        read: ArrayRead,
     ) -> anyhow::Result<Unknown<'e>> {
-        self.decode(codec, env, stash, transfer)
+        self.decode(codec, env, stash, read)
     }
 
     fn buffer_view_support(&self) -> BufferViewSupport {
@@ -147,7 +140,7 @@ pub(super) enum BufferViewSupport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ViewEncoding {
-    Passthrough,
+    Lent,
     Copy,
 }
 
@@ -155,6 +148,7 @@ pub(super) enum ViewEncoding {
 #[derive(Debug, Clone)]
 pub(crate) enum ArrayContainerCodec {
     NullTerminated(NullTerminatedArrayCodec),
+    Input(InputArrayCodec),
     Sized(SizedArrayCodec),
     Fixed(FixedArrayCodec),
     Cursor(CursorArrayCodec),
@@ -164,6 +158,29 @@ pub(crate) enum ArrayContainerCodec {
     ByteArray(GByteArrayCodec),
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct InputArrayCodec;
+
+impl ArrayContainer for InputArrayCodec {
+    fn decode<'e>(
+        &self,
+        _codec: &ArrayCodec,
+        _env: &'e Env,
+        _stash: &ffi::Stash,
+        _read: ArrayRead,
+    ) -> anyhow::Result<Unknown<'e>> {
+        bail!("An input array without an extent cannot be decoded")
+    }
+
+    fn buffer_view_support(&self) -> BufferViewSupport {
+        BufferViewSupport::Contiguous(None)
+    }
+
+    fn name(&self) -> &'static str {
+        "input array"
+    }
+}
+
 fn required_index(index: Option<u32>, field: &str, kind: &str) -> anyhow::Result<u32> {
     index.ok_or_else(|| anyhow::anyhow!("A {kind} array requires a {field}"))
 }
@@ -171,6 +188,7 @@ fn required_index(index: Option<u32>, field: &str, kind: &str) -> anyhow::Result
 impl ArrayContainerCodec {
     pub(super) fn from_kind(kind: ArrayKind, bounds: ArrayBounds) -> anyhow::Result<Self> {
         Ok(match kind {
+            ArrayKind::Input => Self::Input(InputArrayCodec),
             ArrayKind::Array => Self::NullTerminated(NullTerminatedArrayCodec),
             ArrayKind::Sized => Self::Sized(SizedArrayCodec::new(required_index(
                 bounds.size_param_index,
@@ -194,6 +212,20 @@ impl ArrayContainerCodec {
         })
     }
 
+    pub(super) fn release_kind(&self) -> ffi::ReleaseKind {
+        match self {
+            Self::List(list) => list.release_kind(),
+            Self::PtrArray(_) => ffi::ReleaseKind::GPtrArrayUnref,
+            Self::GArray(_) => ffi::ReleaseKind::GArrayUnref,
+            Self::ByteArray(_) => ffi::ReleaseKind::GByteArrayUnref,
+            Self::NullTerminated(_)
+            | Self::Input(_)
+            | Self::Sized(_)
+            | Self::Fixed(_)
+            | Self::Cursor(_) => ffi::ReleaseKind::GFree,
+        }
+    }
+
     pub(super) fn is_length_bounded(&self) -> bool {
         matches!(self, Self::Sized(_) | Self::Fixed(_) | Self::Cursor(_))
     }
@@ -202,6 +234,46 @@ impl ArrayContainerCodec {
         match self {
             Self::Fixed(fixed) => Some(fixed.extent()),
             _ => None,
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn free_element_slot(slot: *mut c_void) {
+    unsafe { glib::ffi::g_free(*slot.cast::<*mut c_void>()) };
+}
+
+unsafe extern "C" fn unref_object_slot(slot: *mut c_void) {
+    unsafe { g_object_unref_wrapper(*slot.cast::<*mut c_void>()) };
+}
+
+impl ArrayCodec {
+    pub(super) fn container_destroy(
+        &self,
+        indirect: bool,
+    ) -> anyhow::Result<glib::ffi::GDestroyNotify> {
+        if self.element_ownership == ElementOwnership::Separate {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            self.inline_element_size().is_none(),
+            "Container-owned inline resources cannot be encoded"
+        );
+        match &*self.item_codec {
+            Codec::Integer(_) | Codec::BigInt(_) | Codec::Float(_) => Ok(None),
+            Codec::Bytes(_) | Codec::Object(_) => match self.item_codec.owned_release()? {
+                Some(ffi::ReleaseKind::GFree) => Ok(Some(if indirect {
+                    free_element_slot
+                } else {
+                    glib::ffi::g_free
+                })),
+                Some(ffi::ReleaseKind::ObjectUnref) => Ok(Some(if indirect {
+                    unref_object_slot
+                } else {
+                    g_object_unref_wrapper
+                })),
+                _ => bail!("Container-owned item has no supported destructor"),
+            },
+            _ => bail!("Container-owned encoding requires string, Object or scalar items"),
         }
     }
 }

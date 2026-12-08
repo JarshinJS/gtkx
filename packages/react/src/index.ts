@@ -1,22 +1,28 @@
+/**
+ * Renders React elements as GTK widgets: render roots, portals, and hooks for the application, windows,
+ * GObject properties, signals and GSettings.
+ *
+ * @packageDocumentation
+ */
 import "./bootstrap.js";
 
-/** @public */
+export { createElementComponent } from "./components/element.js";
+export { SettingsProvider, type SettingsProviderProps } from "./components/settings-provider.js";
 export { useApplication } from "./hooks/use-application.js";
-/** @public */
 export { useBindSetting } from "./hooks/use-bind-setting.js";
-/** @public */
 export { useParentWindow } from "./hooks/use-parent-window.js";
-/** @public */
 export { useProperty } from "./hooks/use-property.js";
-/** @public */
 export { useSetting } from "./hooks/use-setting.js";
-/** @public */
 export { useSignal } from "./hooks/use-signal.js";
-/** @public */
 export { type RootElement, rootElement } from "./reconciler/root-element.js";
-/** @public */
-export { createPortal, createRoot, quit, type Root } from "./reconciler/root.js";
-/** @public */
+export {
+    type CaughtErrorInfo,
+    createPortal,
+    createRoot,
+    flushSync,
+    quit,
+    type Root,
+    type RootOptions,
+} from "./reconciler/root.js";
 export type { AccessibleProps } from "./utils/accessible-props.js";
-/** @public */
-export type { RefProp } from "./utils/ref-prop.js";
+export { lookupSettingsSchema, type SettingsSchema, type SettingsSchemaOf } from "./utils/settings.js";

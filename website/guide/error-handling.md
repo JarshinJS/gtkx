@@ -1,74 +1,82 @@
 ---
 title: "Error Handling"
-description: "How GLib's GError model maps onto JavaScript exceptions in GTKX: catching thrown GErrors and matching them by domain and code."
+description: "Match native errors by domain and code, and see how GLib criticals, uncaught exceptions and addon panics surface."
 ---
 
 # Error Handling
 
-A failing GTKX binding throws a JavaScript exception, so you handle it with `try`/`catch`, exactly as you would around any other JavaScript code. No `GError**` out-parameter ever appears in a JS signature.
-
-Promisified methods reject with the same errors, so `try { await ... } catch` handles synchronous and asynchronous failures identically. See [Async Operations](/guide/async-operations) for the promise model and cancellation.
-
-GErrors come only from GI bindings. Everything your own code does throws ordinary JavaScript errors, and both land on the same `try`/`catch` channel. A failure that happens underneath your code, inside GTK or inside the GTKX addon, has no call of yours to throw out of, so it arrives on a second channel: see [Failures nothing can throw](#failures-nothing-can-throw).
-
-## What you catch: `GLib.Error`
-
-A thrown GError is an instance of `GLib.Error` from `@gtkx/gi/glib`, and that class extends the built-in `Error`. On top of the standard `Error` surface it exposes these fields:
-
-- **`message`**: the human-readable description GLib produced.
-- **`domain`**: the error domain, a number.
-- **`code`**: the domain-specific error code, a number.
+GTKX turns a native `GError` into a thrown `GLib.Error`, which extends JavaScript's `Error`. Generated signatures omit the error output parameter. Promisified methods reject with the same errors; see [Async operations](/guide/calling-native-apis#async-operations).
 
 ## Matching errors by domain and code
 
-Each error domain is generated as an object that works as the right-hand side of `instanceof`. The check matches the domain only, so pair it with a `code` comparison against the same object's members:
+Generated error domains support `instanceof`. The check matches the domain; compare `code` with a member of that same domain to handle a particular failure:
 
 ```ts
 import * as GLib from "@gtkx/gi/glib";
 
-const contents = "not a key file";
-const keyFile = GLib.KeyFile.new();
+const parseKeyFile = (contents: string) => {
+    const keyFile = GLib.KeyFile.new();
 
-try {
-    keyFile.loadFromData(contents, Buffer.byteLength(contents), GLib.KeyFileFlags.NONE);
-} catch (error) {
-    if (error instanceof GLib.KeyFileError && error.code === GLib.KeyFileError.PARSE) {
-        // not a valid key file
-    } else {
+    try {
+        keyFile.loadFromData(
+            contents,
+            Buffer.byteLength(contents),
+            GLib.KeyFileFlags.NONE,
+        );
+        return keyFile;
+    } catch (error) {
+        if (
+            error instanceof GLib.KeyFileError &&
+            error.code === GLib.KeyFileError.PARSE
+        )
+            return null;
         throw error;
     }
-}
+};
 ```
 
-Domain objects exist in every namespace whose library registers them, such as `GLib.KeyFileError`, `Gio.IOErrorEnum`, and `Gtk.DialogError`.
+Checking a domain narrows the value to an error with `domain` and `code`. Check `error instanceof GLib.Error` when you need its native methods, such as `matches` or `copy`. Editor completion lists a domain's codes from the generated bindings, and the library's documentation, such as GLib's [`GKeyFileError`](https://docs.gtk.org/glib/error.KeyFileError.html), says when each one occurs.
 
-A successful `instanceof` check against a domain object narrows the value to `{ domain, code, message }`, not to `GLib.Error`. Reaching methods like `matches` or `copy` requires testing `error instanceof GLib.Error`.
-
-To build a GError of your own rather than catch one, see `GLib.Error.newLiteral` in [OpenGL](/guide/opengl).
-
-## Failures nothing can throw
-
-Not every failure reaches you through a call. GTK reports a broken contract by logging a `CRITICAL` record and returning, GLib logs an `ERROR` for a failure it treats as fatal, and the GTKX native addon can panic on a worker thread with no JavaScript frame above it. None of those can be delivered to a `try`/`catch`, so GTKX raises them as an **uncaught exception** instead of letting them pass as a line on stderr.
-
-That is Node's own channel, and it behaves the way it does in any Node program: with no handler installed, the process prints the error and exits non-zero. Installing one is how you decide otherwise.
+To report a failure to native code, create an error as in GJS. Throw it from a virtual function that reports errors through `GError` (see [Reporting a vfunc error](/guide/subclassing-advanced#reporting-a-vfunc-error)), or pass it to a function such as `Gio.Task.returnError()`:
 
 ```ts
-process.on("uncaughtException", (error) => {
-    reportToYourCrashService(error);
-    process.exit(1);
-});
+import * as Gio from "@gtkx/gi/gio";
+import * as GLib from "@gtkx/gi/glib";
+
+const reportMissingNote = (callback: Gio.AsyncReadyCallback) => {
+    const task = Gio.Task.new(null, null, callback);
+    task.returnError(
+        new GLib.Error(
+            Gio.IOErrorEnum,
+            Gio.IOErrorEnum.NOT_FOUND,
+            "No such note",
+        ),
+    );
+};
 ```
 
-Three kinds of failure reach it:
+## GLib criticals and warnings
 
-- A GLib `CRITICAL`, which is a `g_return_if_fail` contract violated, such as removing a widget from a box that never adopted it. GTK returns from the call as if nothing happened, so the state you get back afterwards is not the state you asked for.
-- A GLib `ERROR`, which GLib itself aborts on. The exception arrives first, so the report carries a JavaScript stack rather than only a C one.
-- A panic inside the addon, including one on a worker thread, which is marshalled to the main thread and names the Rust file and line it came from.
+Some native functions report misuse by logging a `CRITICAL` or `WARNING` instead of returning a `GError`. GTKX leaves these messages to GLib, as C and GJS applications do: GLib prints them to standard error, the binding call returns normally, and the application keeps running.
 
-Everything below `CRITICAL` is left alone. A `WARNING`, `MESSAGE`, `INFO` or `DEBUG` record prints to stderr and the app carries on, so GTK's theme-parser warnings and the like never become exceptions.
+GLib's [`G_DEBUG`](https://docs.gtk.org/glib/running.html) environment variable can make criticals or warnings abort the process while you debug them. GLib `ERROR` messages always abort.
 
-There is no option that turns this channel off, and no way to route these failures back into `try`/`catch`: a handler on `uncaughtException` is the whole of the control you have over them. Under a test runner the same applies, so a critical that was a stderr line before now fails the test that provoked it. See [Testing](/guide/testing).
+## Uncaught exceptions
 
-## Next
+A function that native code calls, such as a signal handler, a draw function or a `GLib.timeoutAdd` callback, has no JavaScript caller to catch what it throws, so its exception becomes an uncaught exception. So does a render error no [error boundary](#react-error-boundaries) catches, and a promise rejection nothing handles. Node prints the error with its stack and ends the process with exit status 1, which closes the application and loses unsaved work. GJS logs such exceptions and keeps running; GTKX does not, so catch errors inside callbacks the application should survive, and show the failure through application state. A callback that reports errors through `GError`, such as some virtual functions, is different: GTKX hands the thrown error to its native caller.
 
-Continue with [Components](/guide/components) for how GTKX widgets compose and the hooks that drive them.
+Use Node's [`uncaughtExceptionMonitor`](https://nodejs.org/api/process.html#event-uncaughtexceptionmonitor) to report crashes without changing that exit. An application that registers its own `uncaughtException` listener replaces the exit and keeps running, as any Node program does, although Node advises against resuming normal work after an uncaught exception.
+
+`gtkx dev` behaves like the built application, ends it and starts it again on the next save, while `gtkx storybook` prints the error and keeps the explorer open.
+
+## Addon panics
+
+A panic in the GTKX native addon while it handles a binding call throws an ordinary `Error` from that call, with no native domain or code. A panic while native code calls back into JavaScript, or on another thread, is an [uncaught exception](#uncaught-exceptions), and native state may already be invalid, so do not resume normal application work after it.
+
+## React error boundaries
+
+An error boundary can replace a failed descendant's rendered UI with a fallback. Use it around a recoverable part of the interface, and render the fallback with GTKX elements. React's [error boundary documentation](https://react.dev/reference/react/Component#catching-rendering-errors-with-an-error-boundary) describes the component contract.
+
+Boundaries do not catch ordinary event-handler failures or arbitrary rejected promises. Catch those failures in the signal handler or around the awaited operation, then update application state to show an error.
+
+A boundary does catch a rejected promise that a component reads with `use`. Node ends the process when a rejected promise has no handler by the time its rejection is checked, which can come before React renders the boundary and reads the promise, so a store that keeps a rejected promise for `use` must attach an empty handler before it stores the promise. The rejection still reaches `use`.

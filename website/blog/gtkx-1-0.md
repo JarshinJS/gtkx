@@ -1,6 +1,8 @@
 ---
 title: "GTKX 1.0: The React framework for Linux"
-description: "GTKX renders native GTK4 and Adwaita applications from React on Linux. In 1.0 the element surface is generated on your machine from the GObject-Introspection data your development packages already install, so every widget on the system is a typed JSX element, with its properties as props and its signals as handlers."
+description: "GTKX 1.0 brings React and TypeScript to native Linux apps, with generated bindings, Fast Refresh, and integration tests."
+label: "GTKX 1.0"
+date: 2026-08-04
 image: /tasks-screenshot.png
 ---
 
@@ -8,23 +10,23 @@ image: /tasks-screenshot.png
 
 <p class="post-date">August 4, 2026</p>
 
-After months of hard work, GTKX 1.0 is finally out.
+GTKX 1.0 is available.
 
-GTKX is the React framework for Linux. It provides the missing declarative layer on top of the already mature GTK4 APIs: you write JSX, and GTKX creates GObject instances.
+GTKX is the React framework for Linux. It creates GObject instances from JSX using generated GTK4 bindings.
 
-In regular GTK development, GtkBuilder XML lays out an interface, but the tree it builds is fixed: keeping it in sync with your application state is imperative code you write yourself, and nothing refreshes the window as you work. Reaching GTK4 from JavaScript has meant GJS, a separate runtime cut off from npm, or wrapping the desktop around a browser. If you know React, GTKX gives you the Linux desktop without shipping one; if you know GTK, it gives you re-rendering, Fast Refresh, and npm without leaving the platform.
+GTKX runs React on Node.js and renders native widgets. Components describe the interface for the current state, React updates the widget tree, and Fast Refresh applies edits to the running app. Node APIs and compatible npm libraries are available alongside GTK and Gio.
 
-Scaffold an app and the rest of this post is what you get:
+This post describes GTKX 1.0. To follow the maintained 1.x documentation, scaffold a 1.x app:
 
 ```bash
-npm create gtkx
+npm create gtkx@1
 ```
 
-It needs Linux, Node.js 24 or later, and the GTK4 and GLib development packages. [Getting Started](/guide/getting-started) covers the first run.
+It needs Linux, Node.js 24 or later, and the GTK4 and GLib development packages. [Getting Started](/v1/guide/getting-started) covers the first run.
 
 ## A whole application
 
-This is the [`hello-world`](https://github.com/gtkx-org/gtkx/tree/main/examples/hello-world) example with its entry point folded in:
+This is the [`hello-world`](https://github.com/gtkx-org/gtkx/tree/v1.0.0/examples/hello-world) example with its entry point folded in:
 
 ```tsx
 import * as Gtk from "@gtkx/gi/gtk";
@@ -70,18 +72,18 @@ const App = () => (
 createRoot().render(<App />);
 ```
 
-React here is stock React 19, not a dialect: hooks, context, Suspense, portals, and the React Compiler behave the way they do in any other renderer.
+GTKX uses React 19, including hooks, context, Suspense, portals, and the React Compiler.
 
-The app is an ordinary Node.js process. `node:fs`, `fetch`, timers, and the npm registry all work: the Tasks app in the [tutorial](/tutorial/) keeps its state in `zustand` and writes it to disk with `node:fs`. Gio comes in only where the desktop is the point: GSettings, notifications, and actions. GTK and your JavaScript share one thread.
+The app is an ordinary Node.js process. The Tasks app in the [tutorial](/v1/tutorial/) keeps state in `zustand` and writes it to disk with `node:fs`; Gio provides settings, notifications, and actions. Packages that require the browser DOM need adaptation. GTK and application JavaScript share one thread.
 
 <picture>
   <source srcset="/tasks-screenshot.webp" type="image/webp" />
   <img src="/tasks-screenshot.png" width="900" height="600" loading="lazy" alt="The Tasks app: an adaptive Adwaita window with a sidebar of smart views and colored user lists on the left, and a boxed task list on the right." />
 </picture>
 
-*The tutorial's Tasks app. All driven declaratively by GTKX.*
+_The Tasks app built in the tutorial._
 
-This is Linux only. If you want one codebase across desktop platforms, GTKX is the wrong tool. The narrowness is the point: targeting one platform is what lets GTKX expose the whole toolkit instead of the subset every platform shares.
+GTKX targets Linux. It exposes native library APIs through generated bindings and GTKX integration code; it does not provide a renderer for other desktop platforms.
 
 ## The elements are generated on your machine
 
@@ -102,11 +104,11 @@ Adding WebKit is one entry in that array, plus the development package:
 libraries: ["Gtk-4.0", "Adw-1", "WebKit-6.0"],
 ```
 
-`import { WebKitWebView } from "@gtkx/jsx/webkit"` then resolves, with `WebKit.WebView`'s full method set behind its `ref`; the [`browser`](https://github.com/gtkx-org/gtkx/tree/main/examples/browser) example is that one entry grown into a small web browser.
+`import { WebKitWebView } from "@gtkx/jsx/webkit"` then resolves, with `WebKit.WebView`'s full method set behind its `ref`; the [`browser`](https://github.com/gtkx-org/gtkx/tree/v1.0.0/examples/browser) example is that one entry grown into a small web browser.
 
-## Every GObject is an element, every property is a prop
+## Generated elements and props {#every-gobject-is-an-element-every-property-is-a-prop}
 
-What generation buys is coverage without invention. A row from the tutorial's task list, trimmed to its check button and its drag-to-reorder controllers:
+Generated elements expose native properties and signals as JSX props. This row from the tutorial's task list uses a check button and drag-to-reorder controllers:
 
 ```tsx
 <AdwActionRow
@@ -149,7 +151,7 @@ What generation buys is coverage without invention. A row from the tutorial's ta
 />
 ```
 
-All GObjects are built as JSX, nothing is imperative if it doesn't need to be.
+The row and controllers are declared in JSX. The synchronous drag handler creates the content provider it must return to GTK.
 
 ## Where the generated surface stops
 
@@ -186,7 +188,7 @@ declare module "@gtkx/jsx/gtk" {
 
 Point `elements.behaviors` at that module and every widget accepts `cursorName`. Your behaviors are consulted before the built-in ones, so you can override how GTKX already handles a prop.
 
-Below JSX, `registerClass` from `@gtkx/runtime` turns a TypeScript class extending a generated wrapper into a GType of its own, with GObject properties and `vfunc` overrides that chain up through `super`. The [subclassing guide](/guide/subclassing) covers it.
+Below JSX, `registerClass` from `@gtkx/runtime` turns a TypeScript class extending a generated wrapper into a GType of its own, with GObject properties and `vfunc` overrides that chain up through `super`. The [subclassing guide](/v1/guide/subclassing) covers it.
 
 ## What GTKX still writes by hand
 
@@ -203,13 +205,13 @@ Some widgets carry an API that is too complex to be handled by element behaviors
 />
 ```
 
-Cost tracks the viewport rather than the result set. Syncing a million rows through that `items` prop was 2,228 ms and roughly 891 MB of resident memory in v0; in 1.0 it is 277 ms and 111 MB.
+The collection views create widgets for visible items and recycle them as the user scrolls. They still retain the item data supplied by the application.
 
-`GridView`, `ColumnView`, and `DropDown` get the same treatment. `ListView` and `ColumnView` also group items under section headers and expand nested ones into a tree; `DropDown` takes the section headers, and `GridView` stays flat. Cell recycling stays native, and React state inside a cell behaves normally. [`@gtkx/components`](/guide/components) also carries Adwaita's combo row and a toast provider.
+`GridView`, `ColumnView`, and `DropDown` get the same treatment. `ListView` and `ColumnView` also group items under section headers and expand nested ones into a tree; `DropDown` takes the section headers, and `GridView` stays flat. Cell recycling stays native, and React state inside a cell behaves normally. [`@gtkx/components`](/v1/guide/components) also carries Adwaita's combo row and a toast provider.
 
-## There is no mock GTK
+## Testing native widgets {#there-is-no-mock-gtk}
 
-`@gtkx/testing` queries the accessibility tree the way Testing Library queries the DOM, and `userEvent` checks that a widget is sensitive, mapped, allocated, and in an active window before it interacts with it, so a test fails, naming the condition that was not met, instead of silently doing nothing:
+`@gtkx/testing` queries the accessibility tree using a Testing Library-style API. Before interacting, `userEvent` checks that a widget is sensitive, mapped, allocated, and in an active window. If a condition is unmet, the test reports it:
 
 ```tsx
 it("adds a task from the entry row", async () => {
@@ -223,7 +225,7 @@ it("adds a task from the entry row", async () => {
 });
 ```
 
-The drag and drop from the task row above is testable the same way, with `userEvent.dragAndDrop(source, target, "t2")`. `@gtkx/vitest` gives every worker its own headless Wayland compositor, session bus, and stub notification service, so test files cannot interfere through shared display state. The [testing guide](/guide/testing) has the query and matcher surface.
+The drag and drop from the task row above is testable the same way, with `userEvent.dragAndDrop(source, target, "t2")`. `@gtkx/vitest` gives every worker its own headless Wayland compositor, session bus, and stub notification service, so test files cannot interfere through shared display state. The [testing guide](/v1/guide/testing) has the query and matcher surface.
 
 ## The dev loop
 
@@ -242,11 +244,11 @@ export const useSortOrder = (): [SortOrder, (order: SortOrder) => void] => {
 };
 ```
 
-`gtkx docs` emits reference pages for the elements your own project generated, with the props, signal handlers, and `ref` methods each one actually has. The [`@gtkx/mcp`](/guide/mcp) server exposes those same pages to an agent and lets it read the widget tree of the running app, query it, and click through it. Shipping the thing is documented too: a [desktop entry and an AppStream file](/tutorial/packaging), then a [Flatpak manifest and a Flathub submission](/tutorial/flatpak).
+`gtkx docs` emits reference pages for the project's generated elements, including props, signal handlers, and `ref` methods. The [`@gtkx/mcp`](/v1/guide/mcp) server exposes those pages to coding agents and provides tools to inspect and interact with the running app. The tutorial covers [desktop entries and AppStream metadata](/v1/tutorial/packaging), then [Flatpak packaging and submission to Flathub](/v1/tutorial/flatpak).
 
 ## What 1.0 means
 
-The generated elements and their prop rules, `gtkx.config.ts`, and the element behavior contract are frozen. So are the surfaces this post has been using around them: the hooks and `createRoot` in `@gtkx/react`, the components, `@gtkx/testing`, `@gtkx/css`, `@gtkx/gl`, and `registerClass` in `@gtkx/runtime`. Breaking changes are out for the 1.x line. A minor release may bind more of what GIR describes and add behaviors, and upgrading regenerates what is under `node_modules/.gtkx` without renaming any of it.
+The 1.0 release establishes the public APIs for generated elements, configuration, element behaviors, rendering, components, testing, styling, OpenGL, and subclassing. Later 1.x releases extend these APIs and bind additional GIR declarations. Check each release's upgrade notes for compatibility changes, including safety-related removals.
 
 ## Coming from v0
 
@@ -262,14 +264,16 @@ Almost every import path moved. Widgets come from `@gtkx/jsx/<namespace>` instea
 +createRoot().render(<App />);
 ```
 
-with the application itself now an element you render. The changes are mechanical. The [v1.0.0 release notes](https://github.com/gtkx-org/gtkx/releases/tag/v1.0.0) list them in full, and [Getting Started](/guide/getting-started) documents the current shape end to end.
+The application itself is now an element you render. The [v1.0.0 release notes](https://github.com/gtkx-org/gtkx/releases/tag/v1.0.0) list the migrations, and [Getting Started](/v1/guide/getting-started) documents the maintained 1.x setup.
 
 ## What's next
 
-1.0 freezes the surface, not the pace. The [roadmap](https://github.com/orgs/gtkx-org/projects/1) is public, and the next items are scoped: a [`gtkx deploy`](https://github.com/gtkx-org/gtkx/issues/477) command that builds and publishes to Flatpak or DEB/RPM (shipped in [1.1](/blog/gtkx-1-1)), [`@gtkx/animated`](https://github.com/gtkx-org/gtkx/issues/478) on top of React Spring (shipped in [1.3](/blog/gtkx-1-3)), [`@gtkx/navigation`](https://github.com/gtkx-org/gtkx/issues/479) on top of Adwaita and React Navigation, and [`@gtkx/forms`](https://github.com/gtkx-org/gtkx/issues/480) for React Hook Form-driven Adwaita forms. If something else should come first, say so on the [issue tracker](https://github.com/gtkx-org/gtkx/issues); that is how the list gets ordered.
+The original [roadmap](https://github.com/orgs/gtkx-org/projects/1) items have since shipped: [`gtkx deploy`](https://github.com/gtkx-org/gtkx/issues/477) for application packaging in [1.1](/blog/gtkx-1-1), [`@gtkx/animated`](https://github.com/gtkx-org/gtkx/issues/478) for React Spring integration in [1.3](/blog/gtkx-1-3), [`@gtkx/navigation`](https://github.com/gtkx-org/gtkx/issues/479) for Adwaita and React Navigation in [1.4](/blog/gtkx-1-4), and [`@gtkx/forms`](https://github.com/gtkx-org/gtkx/issues/480) for React Hook Form integration in [1.5](/blog/gtkx-1-5). Planned work is tracked in [issues](https://github.com/gtkx-org/gtkx/issues).
 
 ## Thanks, and where to start
 
-GTKX is a thin layer over other people's work: GTK and the GNOME platform, GObject-Introspection, libffi, React and `react-reconciler`, and napi-rs. Thank you also to everyone who filed, tested, and argued through the [release candidates](https://github.com/gtkx-org/gtkx/releases).
+GTKX builds on GTK and the GNOME platform, GObject-Introspection, libffi, React and `react-reconciler`, and napi-rs. Thanks to their contributors and to everyone who tested and reported issues in the [release candidates](https://github.com/gtkx-org/gtkx/releases).
 
-The [guide](/guide/why-gtkx) covers the rest. Run `npm create gtkx`, give the [tutorial](/tutorial/) an afternoon, and it will take you from an empty directory to a Flathub submission. If you already have a GTK4 application, port one dialog and [file what breaks](https://github.com/gtkx-org/gtkx/issues). Questions go to [GitHub Discussions](https://github.com/gtkx-org/gtkx/discussions), and [CONTRIBUTING.md](https://github.com/gtkx-org/gtkx/blob/main/CONTRIBUTING.md) is the door in.
+The [guide](/v1/guide/why-gtkx) covers the rest, and the [tutorial](/v1/tutorial/) builds a task manager through packaging and preparation for Flathub. Submission still requires a tested package and [Flathub review](https://docs.flathub.org/docs/for-app-authors/submission); the time depends on the application and requested changes.
+
+If you already have a GTK4 application, try porting one dialog and [report problems](https://github.com/gtkx-org/gtkx/issues). Questions go to [GitHub Discussions](https://github.com/gtkx-org/gtkx/discussions); [CONTRIBUTING.md](https://github.com/gtkx-org/gtkx/blob/main/CONTRIBUTING.md) explains how to contribute.

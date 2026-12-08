@@ -1,19 +1,85 @@
 import { sanitizeTypeIdentifier } from "@gtkx/utils";
-import type { GirRecord } from "../../gir/record.js";
+import { type GirRecord, isBoxedRecord } from "../../gir/record.js";
 import type { ModuleContext } from "../../writer/context.js";
 import { isEmittableEntity } from "../../gir/emittable.js";
-import { indentMembers } from "../../writer/emit.js";
+import { indentMembers, privateName } from "../../writer/emit.js";
 import { type Callables, dedupeCallables, generateBindings, renderPlainTypeMembers } from "./callables.js";
+import { recordExpression } from "../../analysis/descriptor-render.js";
 import { getDoc } from "./doc-spec.js";
+import { declareFoldedClass } from "./folded.js";
 import { renderSourceGtype } from "./gtype-binding.js";
-import { renderRecordConstructor, renderRecordConstructorPropsInterface } from "./record-constructor.js";
+import {
+    delegatedRecordConstructor,
+    renderRecordConstructor,
+    renderRecordConstructorPropsInterface,
+} from "./record-constructor.js";
 import { renderRecordFieldAccessor } from "./record-field-accessor.js";
-import { computeRecordFieldSlots } from "./record-layout.js";
+import { computeRecordFieldSlots, recordInlineSize } from "./record-layout.js";
 import { appendWrapperClassRegistration } from "./registration.js";
 import { isConstructibleRecord } from "./value-marshalable.js";
 
+type FoldedRecordOptions = {
+    record: GirRecord;
+    className: string;
+    doc: string;
+    modifier: string;
+    heritage: string;
+    body: string;
+    gtypeExpr: string;
+};
+
 const isGErrorRecord = (context: ModuleContext, record: GirRecord): boolean =>
     context.namespace.name === "GLib" && record.glibGetType === "g_error_get_type";
+
+const isTypeInstanceRecord = (context: ModuleContext, record: GirRecord): boolean =>
+    context.namespace.name === "GObject" && record.name === "TypeInstance";
+
+const recordHeritage = (context: ModuleContext, isErrorSubclass: boolean): string => {
+    if (!isErrorSubclass) {
+        return "";
+    }
+
+    const base = context.hoistBaseRef("globalThis.Error");
+
+    return ` extends ${base}`;
+};
+
+const recordModifier = (context: ModuleContext, record: GirRecord, isConstructible: boolean): string =>
+    isConstructible || delegatedRecordConstructor(context, context.namespace.name, record) !== undefined
+        ? ""
+        : "abstract ";
+
+/** The descriptor a boxed record's class registers, so a value converted from a `GValue` carries the record's size. */
+const registeredDescriptor = (context: ModuleContext, record: GirRecord): string | undefined => {
+    if (!isBoxedRecord(record) || recordInlineSize(context, record) === undefined) {
+        return undefined;
+    }
+
+    context.addRuntimeImport("t");
+
+    return recordExpression(context, { kind: "record", namespace: context.namespace, value: record }, "borrowed");
+};
+
+const declareFoldedRecord = (context: ModuleContext, options: FoldedRecordOptions): void => {
+    const { record, className, doc, modifier, heritage, body, gtypeExpr } = options;
+    const localName = privateName(className);
+
+    appendWrapperClassRegistration(context, {
+        className: localName,
+        gtypeExpr,
+        descriptor: registeredDescriptor(context, record),
+    });
+
+    declareFoldedClass({
+        context,
+        className,
+        doc,
+        owner: record.name,
+        localDeclaration: `${modifier}class ${localName}${heritage} {\n${body}\n}`,
+        registrations: context.takeRegistrations(),
+        hasInstanceInterface: true,
+    });
+};
 
 const generateRecord = (context: ModuleContext, record: GirRecord): void => {
     if (!isEmittableEntity(record)) {
@@ -32,16 +98,21 @@ const generateRecord = (context: ModuleContext, record: GirRecord): void => {
     generateBindings(context, callables);
     const members = renderRecordMembers(context, record, className, callables);
     const body = indentMembers(members);
-    const heritage = isErrorSubclass ? " extends globalThis.Error" : "";
+    const heritage = recordHeritage(context, isErrorSubclass);
     const doc = getDoc(record);
     const isConstructible = isConstructibleRecord(context, context.namespace.name, record);
-    const modifier = isConstructible ? "" : "abstract ";
+    const modifier = recordModifier(context, record, isConstructible);
+    const gtypeExpr = renderSourceGtype(context, record);
 
-    context.declare({
-        name: className,
-        code: `${doc}export ${modifier}class ${className}${heritage} {\n${body}\n}`,
-        owner: record.name,
-    });
+    if (gtypeExpr === undefined) {
+        context.declare({
+            name: className,
+            code: `${doc}export ${modifier}class ${className}${heritage} {\n${body}\n}`,
+            owner: record.name,
+        });
+    } else {
+        declareFoldedRecord(context, { record, className, doc, modifier, heritage, body, gtypeExpr });
+    }
 
     if (isConstructible) {
         context.declare({
@@ -49,13 +120,6 @@ const generateRecord = (context: ModuleContext, record: GirRecord): void => {
             code: renderRecordConstructorPropsInterface(context, record, className),
         });
     }
-
-    const gtypeExpr = renderSourceGtype(context, record);
-
-    appendWrapperClassRegistration(context, {
-        className,
-        gtypeExpr,
-    });
 };
 
 const renderRecordMembers = (
@@ -74,6 +138,11 @@ const renderRecordMembers = (
     });
 
     members.unshift(renderRecordConstructor(context, { record, className, callables, isErrorSubclass }));
+
+    if (isTypeInstanceRecord(context, record)) {
+        members.unshift("declare private __typeInstance: void;");
+    }
+
     const { slots } = computeRecordFieldSlots(context, record.fields, record.isUnion);
 
     for (const slot of slots) {

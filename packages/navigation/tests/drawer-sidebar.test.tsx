@@ -4,7 +4,7 @@ import * as Gtk from "@gtkx/gi/gtk";
 import { GtkBox, GtkLabel } from "@gtkx/jsx/gtk";
 import { DrawerItemList, NavigationContainer } from "@gtkx/navigation";
 import { fireEvent, render, screen, userEvent, within } from "@gtkx/testing";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
     ARCHIVE,
     Drawer,
@@ -29,7 +29,7 @@ const CustomContent = (props: DrawerContentProps): ReactNode => (
     </GtkBox>
 );
 
-describe("drawer - sidebar (1)", () => {
+describe("drawer - sidebar", () => {
     it("lists every route labelled by drawerLabel, then title, then name", async () => {
         await render(
             <NavigationContainer>
@@ -41,6 +41,9 @@ describe("drawer - sidebar (1)", () => {
         expect(sidebarRow("Mail").getIndex()).toBe(0);
         expect(sidebarRow("Preferences").getIndex()).toBe(1);
         expect(sidebarRow("Archive").getIndex()).toBe(2);
+        expect(screen.getByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Mail" })).toBe(sidebarRow("Mail"));
+        expect(screen.getByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Preferences" })).toBe(sidebarRow("Preferences"));
+        expect(screen.getByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Archive" })).toBe(sidebarRow("Archive"));
         expect(querySidebarLabel("Inbox Title")).toBeNull();
         expect(sidebarList().getSelectedRow()).toBe(sidebarRow("Mail"));
     });
@@ -53,7 +56,7 @@ describe("drawer - sidebar (1)", () => {
         );
 
         await screen.findByText("Inbox Content");
-        await userEvent.click(sidebarRow("Settings"));
+        await userEvent.keyboard(screen.getByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Settings" }), "{Enter}");
         await screen.findByText("Settings Content");
         expect(screen.queryByText("Inbox Content")).toBeNull();
     });
@@ -70,9 +73,7 @@ describe("drawer - sidebar (1)", () => {
         await screen.findByText("Archive Content");
         expect(screen.queryByText("Inbox Content")).toBeNull();
     });
-});
 
-describe("drawer - sidebar (2)", () => {
     it("renders drawerIcon as an image in the row", async () => {
         await render(
             <NavigationContainer>
@@ -89,7 +90,12 @@ describe("drawer - sidebar (2)", () => {
     });
 
     it("hands state, navigation and descriptors to a custom drawerContent", async () => {
-        const drawerContent = vi.fn(CustomContent);
+        let contentProps: DrawerContentProps | undefined;
+        const drawerContent = (props: DrawerContentProps): ReactNode => {
+            contentProps = props;
+
+            return <CustomContent {...props} />;
+        };
 
         await render(
             <NavigationContainer>
@@ -98,9 +104,10 @@ describe("drawer - sidebar (2)", () => {
         );
 
         await screen.findByText("Routes: 2");
-        const props = drawerContent.mock.calls[0]?.[0];
-        expect(Object.keys(props?.descriptors ?? {})).toEqual(props?.state.routes.map((route) => route.key));
-        expect(props?.navigation.getState().routeNames).toEqual(["Inbox", "Settings"]);
+        expect(Object.keys(contentProps?.descriptors ?? {})).toEqual(
+            contentProps?.state.routes.map((route) => route.key),
+        );
+        expect(contentProps?.navigation.getState().routeNames).toEqual(["Inbox", "Settings"]);
         await userEvent.click(sidebarRow("Settings"));
         await screen.findByText("Settings Content");
     });
@@ -118,9 +125,7 @@ describe("drawer - sidebar (2)", () => {
         expect(querySidebarLabel("Inbox")).not.toBeNull();
         expect(sidebarList().getSelectedRow()).toBe(sidebarRow("Settings"));
     });
-});
 
-describe("drawer - sidebar (3)", () => {
     it("updates the row when drawerLabel changes", async () => {
         const { rerender } = await render(
             <NavigationContainer>
@@ -132,6 +137,7 @@ describe("drawer - sidebar (3)", () => {
 
         await screen.findByText("Inbox Content");
         expect(sidebarRow("Mail").getIndex()).toBe(0);
+        expect(screen.getByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Mail" })).toBe(sidebarRow("Mail"));
 
         await rerender(
             <NavigationContainer>
@@ -142,6 +148,8 @@ describe("drawer - sidebar (3)", () => {
         );
 
         expect(sidebarRow("Letters").getIndex()).toBe(0);
+        expect(screen.getByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Letters" })).toBe(sidebarRow("Letters"));
+        expect(() => screen.getByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Mail" })).toThrow();
         expect(querySidebarLabel("Mail")).toBeNull();
     });
 

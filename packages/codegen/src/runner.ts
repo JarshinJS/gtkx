@@ -1,53 +1,75 @@
+import type { FutureOptions } from "@gtkx/config";
+import type { ElementPropsExport } from "@gtkx/config/elements";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import ts from "typescript";
 import type { ModuleExport } from "./react/element-config.js";
 import type { OmittedProps } from "./store/jsx/omitted-props.js";
 import { checkModules } from "./compile.js";
-import { isGiStoreFresh } from "./fingerprint.js";
+import { hashElementConfig, isGiStoreFresh } from "./fingerprint.js";
 import { runGiCodegen } from "./gi.js";
-import { Library } from "./gir/library.js";
+import { Library, resolveBindingFlags } from "./gir/library.js";
 import { generateGlModules, type GlGenerationReport } from "./khronos/pipeline.js";
-import { sweepStagingDirs } from "./staging.js";
-import { externalPackageNotices } from "./store/external-package-links.js";
-import { ensureStoreLink, type StoreOptions } from "./store/store-fs.js";
+import { acquireStoreLocks, sweepStagingDirs } from "./staging.js";
+import { checkConsumers, resolvesStoreIn } from "./store/resolve-store.js";
+import { registerSharedProject, shareStore, type SharedProject } from "./store/shared-store.js";
+import {
+    discardPreparedStore,
+    ensureStoreLink,
+    type PreparedStore,
+    hasStoreLayout,
+    linkStoreDependencies,
+    publishStores,
+    reclaimStoreArtifacts,
+    type StoreOptions,
+} from "./store/store-fs.js";
+import { writeSharedStoreViews } from "./store/store-views.js";
 
 type GlCodegenOptions = {
     registryPath: string;
-    overrideExports: Set<string>;
+    overridePath: string;
     outputDir: string;
     resolveFrom: string;
 };
 
 /** What to generate and where to write it. */
 type CodegenRunnerOptions = {
-    /** GIR library identifiers such as `"Gtk-4.0"`; a `"*"` selection must be expanded before it gets here. */
+    /** GIR library identifiers such as `"Gtk-4.0"`. */
     libraries: string[];
     /** Directories to search for `.gir` files. */
     girPath: string[];
-    /** Where to write and link the `@gtkx/gi` store. */
+    /**
+     * Where to write and link the `@gtkx/gi` store. With an `owner`, the store is shared with the other projects
+     * that generated it and binds the union of their libraries. Each sharing project whose own `node_modules` does
+     * not hold the store gets a view there that exports only the namespaces of its libraries.
+     */
     gi: StoreOptions;
     /** Where to write and link the `@gtkx/jsx` store; omit to generate the gi store alone. */
     jsx?: StoreOptions | undefined;
-    /** Subexport names of the installed `@gtkx/react`, whose element config shapes the jsx store. */
-    reactSubexports?: string[];
     /** Component wrappers the project layers over the built-ins, keyed by GLib type name. */
     userComponents?: Record<string, ModuleExport>;
     /** GLib type names whose GObject their parent container creates, added to the framework's own. */
     userLazyElements?: string[];
     /** Base props interfaces the project's elements extend, keyed by GLib type name. */
-    userProps?: Record<string, ModuleExport>;
+    userProps?: Record<string, ElementPropsExport>;
     /** Props the project drops from the generated element props, keyed by GLib type name. */
     userOmittedProps?: OmittedProps;
+    /**
+     * The project's `future` flags. Those that change the generated bindings apply: `v3SignalHandlerArguments`,
+     * `v3InterfaceMethodPrecedence` and `v3NullArrayReturns`.
+     */
+    future?: FutureOptions | undefined;
     /** Regenerates both stores even when their fingerprints are fresh. */
     isForced?: boolean;
-    /** Emits GIR byte sequences as `Uint8Array` rather than `number[]`; defaults to false. */
-    isByteArrayTyped?: boolean;
-    /** Surfaces a `GObject.Value` a binding hands back as what it holds rather than as the value; defaults to false. */
-    isValueUnwrapped?: boolean;
-    /** Drops the leading success boolean from promisified results of a throwing finish; defaults to false. */
-    isFinishTrimmed?: boolean;
-    /** Mutates a handle-passing inout parameter in place instead of packing it into the result; defaults to false. */
-    isInoutInPlace?: boolean;
+    /**
+     * Drops the projects sharing the store whose requirements conflict with this one instead of failing; they
+     * share it again when they next generate compatible bindings.
+     */
+    isSharingForced?: boolean;
+    /** Maximum wait for each generated-store lock in milliseconds. Defaults to ten minutes. */
+    lockTimeoutMs?: number | undefined;
+    /** Called before the gi store is regenerated, so callers can report a step that can take a while. */
+    onRegenerate?: (() => void) | undefined;
 };
 
 /** What a `runCodegen` run produced. */
@@ -58,8 +80,6 @@ type CodegenRunnerResult = {
     namespaces: number;
     /** How many JSX elements the jsx store binds, zero when no jsx store was requested. */
     intrinsicElements: number;
-    /** Deprecation notices about how the store was wired, one line each; empty when nothing needs attention. */
-    notices: string[];
     /** Wall-clock duration of the run, in milliseconds. */
     duration: number;
 };
@@ -70,37 +90,78 @@ type StoreResult = {
     intrinsicElements: number;
 };
 
+type GiStoreResult = { isRegenerated: boolean; namespaces: number; store: PreparedStore | undefined };
+
 /**
- * Writes and links a project's `@gtkx/gi` and `@gtkx/jsx` stores from the given GObject-Introspection
- * libraries. The gi store is rewritten only when its GIR inputs changed, and the jsx store only when the gi
- * store or the React element config changed, unless `options.isForced` is set. Pass the spread of
- * `resolveStore(projectRoot)` for everything but `libraries` and `girPath`.
+ * Generates and links a project's GI and JSX stores from GObject Introspection libraries.
+ * Use `resolveStore(projectRoot)` for store locations and versions; omit `jsx` when it is null.
  *
- * Every store already on disk is linked at its `linkDir` before anything is generated, so a link an install
- * pruned out of `node_modules` is restored without regenerating the store, and the gi store is reachable
- * under its own specifier while the jsx store is type checked.
+ * @remarks
+ * GI regenerates when its inputs change; JSX regenerates when GI or element configuration
+ * changes. `isForced` bypasses freshness checks. Existing stores are linked before generation,
+ * restoring links removed during dependency installation even when regeneration is unnecessary.
  *
- * @param options What to generate and where to write it.
- * @returns A summary of what was regenerated and how long the run took.
- * @throws If `girPath` is empty, which would otherwise generate nothing and report success.
+ * @param options Libraries, GIR paths, store locations, and generation settings.
+ * @returns Regenerated outputs and elapsed time.
+ * @throws If `girPath` is empty, or a package of the store's owner that imports the bindings cannot
+ * import the store from its real path, as when it is installed above the store or linked from
+ * another directory.
  */
 const runCodegen = async (options: CodegenRunnerOptions): Promise<CodegenRunnerResult> => {
     const start = Date.now();
-    const store = await emitStores(options);
+    const { owner, storeDir } = options.gi;
 
-    return {
-        isRegenerated: store.isRegenerated,
-        namespaces: store.namespaces,
-        intrinsicElements: store.intrinsicElements,
-        notices: externalPackageNotices(options.gi),
-        duration: Date.now() - start,
-    };
+    if (owner !== undefined) {
+        checkConsumers(owner, dirname(dirname(storeDir)));
+    }
+
+    const stores = [storeDir];
+
+    if (options.jsx !== undefined) {
+        stores.push(options.jsx.storeDir);
+    }
+
+    const release = await acquireStoreLocks(stores, options.lockTimeoutMs);
+
+    try {
+        const store = await emitStores(options);
+
+        return {
+            isRegenerated: store.isRegenerated,
+            namespaces: store.namespaces,
+            intrinsicElements: store.intrinsicElements,
+            duration: Date.now() - start,
+        };
+    } finally {
+        release();
+    }
+};
+
+const moduleExportNames = (path: string): Set<string> => {
+    const program = ts.createProgram([path], {
+        module: ts.ModuleKind.NodeNext,
+        moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    });
+    const source = program.getSourceFile(path);
+
+    if (source === undefined) {
+        throw new Error(`TypeScript did not load ${path}`);
+    }
+
+    const checker = program.getTypeChecker();
+    const symbol = checker.getSymbolAtLocation(source);
+
+    if (symbol === undefined) {
+        throw new Error(`TypeScript did not create a module symbol for ${path}`);
+    }
+
+    return new Set(checker.getExportsOfModule(symbol).map((entry) => entry.getName()));
 };
 
 const runGlCodegen = (options: GlCodegenOptions): GlGenerationReport => {
     const { files, report } = generateGlModules({
         registryPath: options.registryPath,
-        overrideExports: options.overrideExports,
+        overrideExports: moduleExportNames(options.overridePath),
     });
 
     checkModules({
@@ -118,99 +179,115 @@ const runGlCodegen = (options: GlCodegenOptions): GlGenerationReport => {
     return report;
 };
 
-const jsxUserOptions = (
-    options: CodegenRunnerOptions,
-): {
-    reactSubexports: string[];
-    userComponents: Record<string, ModuleExport>;
-    userLazyElements: string[];
-    userProps: Record<string, ModuleExport>;
-    userOmittedProps: OmittedProps;
-} => ({
-    reactSubexports: options.reactSubexports ?? [],
+const jsxUserOptions = (options: CodegenRunnerOptions) => ({
     userComponents: options.userComponents ?? {},
     userLazyElements: options.userLazyElements ?? [],
     userProps: options.userProps ?? {},
     userOmittedProps: options.userOmittedProps ?? {},
 });
 
-const emitJsxStore = async (input: {
-    options: CodegenRunnerOptions;
-    jsx: StoreOptions;
-    gi: StoreOptions;
-    loadLibrary: () => Library;
-    isGiRegenerated: boolean;
-    namespaces: number;
-}): Promise<StoreResult> => {
-    const { options, jsx, gi, loadLibrary, isGiRegenerated, namespaces } = input;
-    const { runJsxCodegen } = await import("./jsx.js");
-
-    const jsxResult = await runJsxCodegen({
-        getLibrary: loadLibrary,
-        jsx,
-        giStoreDir: gi.storeDir,
-        ...jsxUserOptions(options),
-        isGiRegenerated,
-        isForced: options.isForced === true,
-    });
-
-    return {
-        isRegenerated: isGiRegenerated || jsxResult.isRegenerated,
-        namespaces,
-        intrinsicElements: jsxResult.intrinsicElementCount,
+const emitGiStore = (options: CodegenRunnerOptions, loadLibrary: () => Library): GiStoreResult => {
+    const { gi, libraries, girPath } = options;
+    const giInputs = {
+        girFiles: [],
+        typelibFiles: [],
+        libraries,
+        girPath,
+        storeVersion: gi.version,
+        future: resolveBindingFlags(options.future),
     };
-};
+    const isRegenerated = options.isForced === true || !isGiStoreFresh(gi.storeDir, giInputs);
 
-const emitStoresWithConfig = async (config: {
-    options: CodegenRunnerOptions;
-    gi: StoreOptions;
-    jsx: StoreOptions | undefined;
-    libraries: string[];
-    girPath: string[];
-}): Promise<StoreResult> => {
-    const { options, gi, jsx, libraries, girPath } = config;
-    const isByteArrayTyped = options.isByteArrayTyped === true;
-    const isValueUnwrapped = options.isValueUnwrapped === true;
-    const isFinishTrimmed = options.isFinishTrimmed === true;
-    const isInoutInPlace = options.isInoutInPlace === true;
-    const future = { isByteArrayTyped, isValueUnwrapped, isFinishTrimmed, isInoutInPlace };
-    let library: Library | undefined;
-    const loadLibrary = (): Library => (library ??= Library.load(libraries, girPath, future));
-    const giInputs = { girFiles: [] as string[], libraries, girPath, storeVersion: gi.version, ...future };
-    const isGiRegenerated = options.isForced === true || !isGiStoreFresh(gi.storeDir, giInputs);
-
-    const namespaces = isGiRegenerated
-        ? runGiCodegen(loadLibrary(), { gi, libraries, girPath, ...future })
-        : 0;
-
-    if (jsx === undefined) {
-        return { isRegenerated: isGiRegenerated, namespaces, intrinsicElements: 0 };
+    if (!isRegenerated) {
+        return { isRegenerated, namespaces: 0, store: undefined };
     }
 
-    return emitJsxStore({ options, jsx, gi, loadLibrary, isGiRegenerated, namespaces });
+    options.onRegenerate?.();
+    const result = runGiCodegen(loadLibrary(), { gi, libraries, girPath });
+
+    return { isRegenerated, namespaces: result.namespaces, store: result.store };
 };
 
-const prepareStores = (stores: (StoreOptions | undefined)[]): void => {
-    for (const store of stores) {
-        if (store === undefined) {
-            continue;
-        }
+const sharedProject = (options: CodegenRunnerOptions): SharedProject => ({
+    libraries: options.libraries,
+    girPath: options.girPath,
+    future: resolveBindingFlags(options.future),
+    jsx:
+        options.jsx === undefined
+            ? null
+            : hashElementConfig({
+                  components: options.userComponents ?? {},
+                  lazyElements: options.userLazyElements ?? [],
+                  props: options.userProps ?? {},
+                  omittedProps: options.userOmittedProps ?? {},
+              }),
+});
 
-        sweepStagingDirs(store.storeDir);
-        ensureStoreLink(store);
-    }
-};
-
-const emitStores = async (options: CodegenRunnerOptions): Promise<StoreResult> => {
-    const { gi, jsx, libraries, girPath } = options;
+const emitStores = async (input: CodegenRunnerOptions): Promise<StoreResult> => {
+    const { gi, jsx, girPath } = input;
 
     if (girPath.length === 0) {
         throw new Error("codegen needs at least one GIR search path; pass the result of resolveGirPath");
     }
 
-    prepareStores([gi, jsx]);
+    const { owner } = gi;
+    const project = sharedProject(input);
+    const resolvesStore = (root: string): boolean => resolvesStoreIn(root, dirname(dirname(gi.storeDir)));
+    const shared =
+        owner === undefined
+            ? null
+            : { owner, ...shareStore(gi.storeDir, owner, resolvesStore, project, input.isSharingForced === true) };
+    const libraries = shared?.libraries ?? input.libraries;
+    const options = hasStoreLayout(gi, jsx) ? { ...input, libraries } : { ...input, libraries, isForced: true };
+    reclaimStoreArtifacts(gi);
 
-    return emitStoresWithConfig({ options, gi, jsx, libraries, girPath });
+    for (const store of [gi, jsx]) {
+        if (store !== undefined) {
+            sweepStagingDirs(store.storeDir);
+            linkStoreDependencies(store);
+            ensureStoreLink(store);
+        }
+    }
+
+    let library: Library | undefined;
+    const loadLibrary = (): Library => (library ??= Library.load(libraries, girPath, options.future));
+    const giResult = emitGiStore(options, loadLibrary);
+    let jsxStore: PreparedStore | undefined;
+    let intrinsicElements = 0;
+
+    try {
+        if (jsx !== undefined) {
+            const { runJsxCodegen } = await import("./jsx.js");
+            const result = await runJsxCodegen({
+                getLibrary: loadLibrary,
+                jsx,
+                ...jsxUserOptions(options),
+                isGiRegenerated: giResult.isRegenerated,
+                isForced: options.isForced === true,
+            });
+            jsxStore = result.store;
+            intrinsicElements = result.intrinsicElementCount;
+        }
+
+        if (giResult.store !== undefined || jsxStore !== undefined) {
+            publishStores({ gi: giResult.store, giLink: gi, jsx: jsxStore, jsxLink: jsx });
+        }
+
+        if (shared !== null) {
+            registerSharedProject(gi.storeDir, shared.owner, project, shared);
+            writeSharedStoreViews(gi, jsx ?? null, [[shared.owner, project], ...shared.others]);
+        }
+
+        return {
+            isRegenerated: giResult.isRegenerated || jsxStore !== undefined,
+            namespaces: giResult.namespaces,
+            intrinsicElements,
+        };
+    } catch (error) {
+        discardPreparedStore(giResult.store);
+        discardPreparedStore(jsxStore);
+        throw error;
+    }
 };
 
 export { runCodegen, runGlCodegen, type CodegenRunnerOptions, type CodegenRunnerResult };

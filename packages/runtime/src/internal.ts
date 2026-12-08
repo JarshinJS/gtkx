@@ -1,14 +1,104 @@
-export { checkError, createErrorDomain } from "./error.js";
-export { type ApplicationInstance, getApplicationInstance } from "./lifecycle.js";
-export { registerClassType, resolveWrapperClass, wrapHandle } from "./registry.js";
-export { hasSignalListener } from "./signal.js";
-export { resolveType } from "./type.js";
+import { markSyntheticSignalMembers as markSyntheticSignalMembersImpl } from "./mixin.js";
+import { naturalSignalMember } from "./signal-brand.js";
+import {
+    emitSignalByName as emitSignalByNameImpl,
+    signalConnect as signalConnectImpl,
+    signalEmit as signalEmitImpl,
+} from "./signal.js";
+
+const markSyntheticSignalMembers: typeof markSyntheticSignalMembersImpl = markSyntheticSignalMembersImpl;
+const emitSignalByName: typeof emitSignalByNameImpl = emitSignalByNameImpl;
+const signalConnect: typeof signalConnectImpl = signalConnectImpl;
+const signalEmit: typeof signalEmitImpl = signalEmitImpl;
+
+const retainWrapperClasses = (wrappers: readonly unknown[]): readonly unknown[] => wrappers;
+
+type SignalMethodMember = "connect" | "disconnect" | "emit" | "off" | "on" | "once";
+
+/**
+ * `unknown` when the receiver's type keeps the signal method `K`, and the natural member's brand
+ * when a GIR method of that name replaces it. It is an indexed access rather than a conditional
+ * type so it also resolves for the polymorphic `this` of a subclass body.
+ */
+type SignalMethodReceiver<T, K extends SignalMethodMember> = NonNullable<
+    (T & { [naturalSignalMember]?: Record<SignalMethodMember, unknown> })[typeof naturalSignalMember]
+>[K];
+
+export { preserveArrayNull } from "./descriptors.js";
+export { registerGeneratedClasses } from "./dropped-classes.js";
+/** @internal */
+export { registerElementMetadata } from "./element-metadata.js";
 export {
-    fromValue,
-    getBoxedValue,
-    getValueType,
-    inoutValueForBoxedDescriptor,
-    newValueForDescriptor,
-    outValueForBoxedDescriptor,
-    toValue,
-} from "./value.js";
+    type ElementPropertyEntry,
+    elementMetadataVersion,
+    registeredElementProperties,
+    registeredElementSignals,
+} from "./element-metadata.js";
+export { fixedArrayEntries, readPointerField, writePointerField } from "./field.js";
+export { markSyntheticSignalMembers };
+export { constructFitted, getObjectProperty, getProperty, registerConstructFactory, setProperty } from "./object.js";
+export { getParamSpecFlags, getParamSpecOwnerType, getParamSpecValueType } from "./param-spec.js";
+export {
+    getObjectPropertyDefault,
+    newParamSpecOverride,
+    propertyValueType,
+    registerInterfacePropertyTarget,
+} from "./properties.js";
+export { propertyWriteComplete } from "./property-brand.js";
+export type { DescriptorFreePropertySpec } from "./property-brand.js";
+export type {
+    BindingTransform,
+    Camelized,
+    Dashed,
+    ReadableProperties,
+    ReadablePropertyValue,
+    WritableProperties,
+    WritablePropertyValue,
+} from "./property-types.js";
+export { createRegexBindings } from "./regex.js";
+export {
+    collectWrappers,
+    getExactWrapperClass,
+    getVfuncRegistry,
+    keepWrapper,
+    peekTypeClass,
+    resolveWrapperClass,
+} from "./registry.js";
+export type { SignalMethodReceiver };
+export { classSignalMember, naturalSignalMember, signalEmitMapOverride, signalMapOverride } from "./signal-brand.js";
+export { emitSignalByName, signalConnect, signalEmit };
+export { hasSignalListener } from "./signal.js";
+export {
+    canonicalSignalName,
+    connectSignalByName,
+    installSignalDispatch,
+    type SignalEmitArguments,
+    type SignalEmitName,
+    type SignalEmitResult,
+    type SignalHandlerFor,
+    type SignalHandlerId,
+    type SignalMap,
+    type SignalName,
+} from "./signal.js";
+export { retainWrapperClasses };
+export { defineEnumType, defineStatics } from "./statics.js";
+export { fromValue, getBoxedValue, getValueType, intoValue, setBoxedValue, toValue } from "./value.js";
+export { registerClassOption } from "./class-options.js";
+export {
+    connectNativeSignal,
+    disconnectNativeSignalHandlers,
+    findNativeSignalHandler,
+    isNativeHandleAlive,
+    type NativeHandle,
+} from "./native-lifetime.js";
+export { initializeWrapper } from "./wrapper-brand.js";
+export { onTerminationSignal } from "./exit-hook.js";
+export { keepAlive } from "./keep-alive.js";
+export {
+    deferFinalization,
+    readCountedArray,
+    releaseHandle,
+    reportExternalMemory,
+    setWrapperBorrow,
+} from "./native.js";
+export { resolveFunction } from "./native-bindings.js";

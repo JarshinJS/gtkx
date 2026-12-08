@@ -1,7 +1,10 @@
+use std::ops::Deref;
+
 use libffi::middle as libffi;
 use napi_derive::napi;
 
 use super::prelude::*;
+use crate::api::bind::{FunctionPlan, FunctionSignature};
 use crate::ffi::closure::ClosureState;
 use crate::ffi::codec::Codec;
 use crate::value::ClosureHandle;
@@ -18,6 +21,12 @@ pub enum CallbackScope {
     Forever,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallbackReleasePolicy {
+    Scope,
+    AsyncCompletion,
+}
+
 /// Signature of the destroy the callee is handed: `destroyNotify` is a `GDestroyNotify`, taking the
 /// user data alone, and `closureNotify` is a `GClosureNotify`, taking the user data and the
 /// `GClosure` being finalized.
@@ -31,14 +40,20 @@ pub enum DestroyNotifyKind {
 
 #[derive(Debug, Clone)]
 pub struct CallbackCodec {
-    pub arg_codecs: Vec<Codec>,
-    pub return_codec: Box<Codec>,
+    pub signature: FunctionSignature,
     pub has_destroy: bool,
     pub destroy_kind: DestroyNotifyKind,
     pub has_user_data: bool,
-    pub user_data_index: Option<usize>,
-    pub can_throw: bool,
     pub scope: CallbackScope,
+    pub(crate) release_policy: CallbackReleasePolicy,
+}
+
+impl Deref for CallbackCodec {
+    type Target = FunctionPlan;
+
+    fn deref(&self) -> &Self::Target {
+        &self.signature
+    }
 }
 
 impl DestroyNotifyKind {
@@ -50,9 +65,20 @@ impl DestroyNotifyKind {
     }
 }
 
-impl Encoder for CallbackCodec {
-    reject_return_codec!("Callback");
+pub(crate) fn validate_callback_outputs(
+    arg_codecs: &[Codec],
+    return_codec: &Codec,
+) -> anyhow::Result<()> {
+    return_codec.validate_outbound_hash_tables()?;
+    for codec in arg_codecs {
+        if let Codec::Ref(reference) = codec {
+            reference.inner_codec().validate_outbound_hash_tables()?;
+        }
+    }
+    Ok(())
+}
 
+impl Encoder for CallbackCodec {
     fn append_ffi_arg_types(&self, types: &mut Vec<libffi::Type>) {
         types.push(libffi::Type::pointer());
         if self.has_user_data {
@@ -64,8 +90,31 @@ impl Encoder for CallbackCodec {
     }
 
     fn encode(&self, env: &Env, value: Unknown<'_>) -> anyhow::Result<ffi::Stash> {
+        self.encode_with_reference(env, value, false)
+    }
+}
+
+impl CallbackCodec {
+    pub(crate) fn encode_weak(&self, env: Env, value: Unknown<'_>) -> anyhow::Result<ffi::Stash> {
+        self.encode_with_reference(&env, value, true)
+    }
+
+    fn encode_with_reference(
+        &self,
+        env: &Env,
+        value: Unknown<'_>,
+        weak: bool,
+    ) -> anyhow::Result<ffi::Stash> {
         let js_fn = match value.get_type()? {
-            ValueType::Function => ClosureHandle::from_js_value(env, &value)?,
+            ValueType::Function => {
+                self.signature.ensure_callback()?;
+                validate_callback_outputs(&self.arg_codecs, &self.return_codec)?;
+                if weak {
+                    ClosureHandle::weak_from_js_value(env, &value)?
+                } else {
+                    ClosureHandle::from_js_value(env, &value)?
+                }
+            }
             ValueType::Null | ValueType::Undefined => {
                 return Ok(self.null_callback_value());
             }
@@ -74,14 +123,7 @@ impl Encoder for CallbackCodec {
 
         let is_oneshot = self.scope == CallbackScope::Async;
 
-        let state = ClosureState::boxed(
-            js_fn,
-            self.arg_codecs.clone(),
-            (*self.return_codec).clone(),
-            self.user_data_index,
-            self.can_throw,
-            is_oneshot,
-        );
+        let state = ClosureState::boxed(js_fn, self.signature.clone(), is_oneshot);
         let fn_ptr = state.code_ptr;
 
         let destroy = self.has_destroy.then(|| {
@@ -94,39 +136,82 @@ impl Encoder for CallbackCodec {
 
         let has_user_data = self.has_user_data;
 
-        match self.scope {
-            CallbackScope::Call => {
-                let state_ptr = (&raw const *state).cast::<c_void>().cast_mut();
-                Ok(ffi::Stash::Callback(ffi::CallbackValue::new(
-                    fn_ptr,
-                    state_ptr,
-                    has_user_data,
-                    destroy,
-                    Some(state),
-                )))
-            }
-            _ => Ok(ffi::Stash::Callback(
-                ffi::CallbackValue::new_pending_transfer(fn_ptr, has_user_data, destroy, state),
-            )),
+        if self.scope == CallbackScope::Call {
+            let state_ptr = (&raw const *state).cast::<c_void>().cast_mut();
+
+            return Ok(ffi::Stash::Callback(ffi::CallbackValue::new(
+                fn_ptr,
+                state_ptr,
+                has_user_data,
+                destroy,
+                Some(state),
+            )));
         }
+
+        let is_immortal = self.release_policy != CallbackReleasePolicy::AsyncCompletion
+            && (self.scope == CallbackScope::Forever
+                || (self.scope == CallbackScope::Notified && !has_user_data));
+        let value = ffi::CallbackValue::new_pending_transfer(fn_ptr, has_user_data, destroy, state);
+
+        if is_immortal {
+            value.retain_forever();
+        }
+
+        Ok(ffi::Stash::Callback(value))
     }
 }
 
-impl Decoder for CallbackCodec {}
+impl Decoder for CallbackCodec {
+    fn decode_call<'e>(&self, env: &'e Env, stash: &ffi::Stash) -> anyhow::Result<Unknown<'e>> {
+        unsafe {
+            self.read_value(
+                env,
+                stash.as_ptr("callback pointer")?,
+                "callback pointer",
+                Ownership::Borrowed,
+            )
+        }
+    }
+
+    unsafe fn read_value<'e>(
+        &self,
+        env: &'e Env,
+        ptr: *mut c_void,
+        _context: &str,
+        _transfer: Ownership,
+    ) -> anyhow::Result<Unknown<'e>> {
+        self.decode_pointer(env, ptr, None)
+    }
+}
+
+impl CallbackCodec {
+    pub(crate) fn decode_pointer<'e>(
+        &self,
+        env: &'e Env,
+        ptr: *mut c_void,
+        owner: Option<crate::handle::Handle>,
+    ) -> anyhow::Result<Unknown<'e>> {
+        if ptr.is_null() {
+            return Ok(value::js_null(env)?);
+        }
+        anyhow::ensure!(
+            !self.has_user_data && !self.has_destroy,
+            "A bare callback pointer cannot carry closure data"
+        );
+        Ok(ffi::closure::DecodedCallback {
+            function: External::new(crate::handle::Handle::function(ptr, owner, false, false)),
+            user_data: Either::B(Null),
+        }
+        .into_unknown(env)?)
+    }
+}
 
 impl PtrWriter for CallbackCodec {}
 
 impl CallbackCodec {
     #[must_use]
-    pub fn is_async_completion(&self) -> bool {
-        self.scope == CallbackScope::Async
-            && self.has_user_data
-            && self.user_data_index == Some(2)
-            && matches!(*self.return_codec, Codec::Void(_))
-            && matches!(
-                self.arg_codecs.as_slice(),
-                [Codec::Object(_), Codec::Object(_), _]
-            )
+    pub(crate) fn can_release_with_async_completion(&self) -> bool {
+        self.release_policy == CallbackReleasePolicy::AsyncCompletion
     }
 
     fn null_callback_value(&self) -> ffi::Stash {

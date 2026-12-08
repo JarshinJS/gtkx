@@ -1,9 +1,11 @@
 import { toCamelIdentifier } from "@gtkx/utils";
 import type { GirFunction } from "../../gir/function.js";
 import type { ModuleContext } from "../../writer/context.js";
+import { sharedLibraryOf } from "../../gir/namespace.js";
 import { tFn } from "../../analysis/descriptor.js";
 import { hasUnmarshalableParam } from "../../analysis/param-capability.js";
-import { arrayLiteral, renderBlock } from "../../writer/emit.js";
+import { inputParameters } from "../../analysis/param-structure.js";
+import { arrayLiteral, privateName, renderBlock } from "../../writer/emit.js";
 import { matchAsyncFinish } from "./async.js";
 import { callableDoc } from "./callable-doc.js";
 import {
@@ -29,12 +31,36 @@ type NamespaceFunctionOptions = {
     bindingName: string;
 };
 
+const DESCRIPTOR_FREE_PROPERTY_SPEC_FACTORIES: Set<string> = new Set([
+    "g_param_spec_boolean",
+    "g_param_spec_boxed",
+    "g_param_spec_char",
+    "g_param_spec_double",
+    "g_param_spec_enum",
+    "g_param_spec_flags",
+    "g_param_spec_float",
+    "g_param_spec_gtype",
+    "g_param_spec_int",
+    "g_param_spec_int64",
+    "g_param_spec_long",
+    "g_param_spec_object",
+    "g_param_spec_param",
+    "g_param_spec_string",
+    "g_param_spec_uchar",
+    "g_param_spec_uint",
+    "g_param_spec_uint64",
+    "g_param_spec_ulong",
+    "g_param_spec_variant",
+]);
+
+const CALLBACK_OWNER_FACTORIES: Set<string> = new Set(["gtk_custom_layout_new"]);
+
 const renderFnExpression = (context: ModuleContext, fn: GirFunction): string | undefined => {
     if (fn.cIdentifier === undefined) {
         return undefined;
     }
 
-    const library = context.namespace.sharedLibrary;
+    const library = sharedLibraryOf(context.namespace);
 
     if (library === undefined) {
         return undefined;
@@ -50,36 +76,55 @@ const renderFnExpression = (context: ModuleContext, fn: GirFunction): string | u
         isReturnSkipped: returnPlan.isSkipped,
         isReturnUnpacked: returnPlan.isUnpacked,
         canThrow: fn.throws,
+        returnsCallbackOwner: CALLBACK_OWNER_FACTORIES.has(fn.cIdentifier),
     });
 };
 
-const isMovedOntoEmittedMember = (context: ModuleContext, fn: GirFunction): boolean => {
-    const [typeName, memberName] = fn.movedTo?.split(".") ?? [];
-
-    if (typeName === undefined || memberName === undefined) {
-        return false;
-    }
-
-    const resolved = context.library.resolveType(context.namespace.name, typeName);
-
-    if (resolved?.kind !== "class" && resolved?.kind !== "interface" && resolved?.kind !== "record") {
-        return false;
-    }
-
-    const members = [...resolved.value.methods, ...resolved.value.functions, ...resolved.value.constructors];
-
-    return members.some((member) => member.name === memberName);
-};
-
-const canEmitNamespaceFunction = (context: ModuleContext, fn: GirFunction): boolean =>
+const isEmittableNamespaceFunction = (context: ModuleContext, fn: GirFunction): boolean =>
     fn.introspectable &&
-    !isMovedOntoEmittedMember(context, fn) &&
     fn.shadowedBy === undefined &&
     fn.cIdentifier !== undefined &&
     !hasUnmarshalableParam(context, fn);
 
+type EnumStaticFunction = {
+    name: string;
+    exportName: string;
+    fn: GirFunction;
+};
+
+/**
+ * Namespace functions GIR moves onto an enumeration or error domain, which become its statics under
+ * the member name, as in GJS, while keeping their namespace export.
+ */
+const enumStaticFunctions = (context: ModuleContext, enumName: string): EnumStaticFunction[] => {
+    const statics: EnumStaticFunction[] = [];
+
+    for (const fn of context.namespace.functions) {
+        const [typeName, memberName] = fn.movedTo?.split(".") ?? [];
+        const cIdentifier = fn.cIdentifier;
+
+        if (
+            typeName !== enumName ||
+            memberName === undefined ||
+            cIdentifier === undefined ||
+            sharedLibraryOf(context.namespace) === undefined ||
+            !isEmittableNamespaceFunction(context, fn)
+        ) {
+            continue;
+        }
+
+        const exportName = namespaceFunctionExportName(cIdentifier, fn.name, context.namespace.cSymbolPrefixes);
+
+        if (exportName.length > 0) {
+            statics.push({ name: toCamelIdentifier(memberName), exportName, fn });
+        }
+    }
+
+    return statics;
+};
+
 const generateNamespaceFunction = (context: ModuleContext, fn: GirFunction): void => {
-    if (!canEmitNamespaceFunction(context, fn)) {
+    if (!isEmittableNamespaceFunction(context, fn)) {
         return;
     }
 
@@ -101,7 +146,7 @@ const generateNamespaceFunction = (context: ModuleContext, fn: GirFunction): voi
         return;
     }
 
-    const bindingName = namespaceBindingName(cIdentifier, exportName);
+    const bindingName = nativeBindingName(cIdentifier);
     context.module.appendBinding(`const ${bindingName} = ${expression};`, cIdentifier);
     const finish = matchNamespaceFinish(context, fn);
     const declaration = renderNamespaceFunctionDeclaration({ context, fn, finish, exportName, bindingName });
@@ -110,17 +155,14 @@ const generateNamespaceFunction = (context: ModuleContext, fn: GirFunction): voi
     appendBootstrapRegistration(context, fn, exportName);
 };
 
-const namespaceBindingName = (cIdentifier: string, exportName: string): string => {
-    const bindingName = toCamelIdentifier(cIdentifier);
-
-    return bindingName === exportName ? `_${bindingName}` : bindingName;
-};
+/** Name of the module-private constant holding the native binding of a C function. */
+const nativeBindingName = (cIdentifier: string): string => privateName(toCamelIdentifier(cIdentifier));
 
 const matchNamespaceFinish = (context: ModuleContext, fn: GirFunction): NamespaceFinish | undefined => {
     const finishFn = matchAsyncFinish(context.library, fn, context.namespace.functions);
     const cIdentifier = finishFn?.cIdentifier;
 
-    if (finishFn === undefined || cIdentifier === undefined || !canEmitNamespaceFunction(context, finishFn)) {
+    if (finishFn === undefined || cIdentifier === undefined || !isEmittableNamespaceFunction(context, finishFn)) {
         return undefined;
     }
 
@@ -146,8 +188,13 @@ const renderNamespaceFunctionDeclaration = (options: NamespaceFunctionOptions): 
     }
 
     const signature = renderMethodSignature(context, fn);
-    const returnType = renderMethodReturnType(context, fn);
-    const body = renderMethodBody(context, fn, { bindingExpression: bindingName });
+    const renderedReturnType = renderMethodReturnType(context, fn);
+    const descriptorFreeSpec = DESCRIPTOR_FREE_PROPERTY_SPEC_FACTORIES.has(fn.cIdentifier ?? "")
+        ? context.addRuntimeInternalTypeImport("DescriptorFreePropertySpec")
+        : undefined;
+    const returnType =
+        descriptorFreeSpec === undefined ? renderedReturnType : `${descriptorFreeSpec}<${renderedReturnType}>`;
+    const body = renderMethodBody(context, fn, { bindingExpression: bindingName, returnTypeOverride: returnType });
 
     return renderBlock(`export function ${exportName}(${signature}): ${returnType}`, body);
 };
@@ -176,21 +223,25 @@ const stripLongestPrefix = (input: string, prefixes: string[]): string => {
     return best.length === 0 ? input : input.slice(best.length);
 };
 
+const appendInitBootstrap = (context: ModuleContext, exportName: string): void => {
+    context.addBootstrapCall(`${exportName}();`, { moduleExports: [exportName] });
+};
+
+const isCallableWithoutArguments = (context: ModuleContext, fn: GirFunction): boolean =>
+    inputParameters(context.library, fn).every(({ parameter }) => parameter.optional);
+
 const appendBootstrapRegistration = (context: ModuleContext, fn: GirFunction, exportName: string): void => {
-    if (fn.parameters.length > 0) {
-        return;
-    }
-
-    if (fn.name === "init") {
-        context.module.appendRegistration(`${exportName}();`, [exportName]);
-
-        return;
-    }
-
-    if (fn.name === "finalize") {
-        context.addRuntimeImport("onExit");
-        context.module.appendRegistration(`onExit(${exportName});`, [exportName]);
+    if (fn.name === "init" && isCallableWithoutArguments(context, fn)) {
+        appendInitBootstrap(context, exportName);
     }
 };
 
-export { renderFnExpression, generateNamespaceFunction, namespaceFunctionExportName };
+export {
+    enumStaticFunctions,
+    type EnumStaticFunction,
+    renderFnExpression,
+    generateNamespaceFunction,
+    isEmittableNamespaceFunction,
+    namespaceFunctionExportName,
+    nativeBindingName,
+};

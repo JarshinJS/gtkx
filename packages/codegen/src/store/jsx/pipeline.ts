@@ -9,7 +9,6 @@ import { collectGeneratedElements, type GeneratedElement } from "./generated-ele
 import { buildGirIndex } from "./gir-index.js";
 import { collectIntrinsicElementClasses, type GlibNamedClass } from "./intrinsic-elements.js";
 import { generateJsxSection } from "./jsx.js";
-import { generateMetadata } from "./metadata.js";
 import { type OmittedProps, setOmittedProps } from "./omitted-props.js";
 
 type JsxNamespaceFile = {
@@ -19,13 +18,11 @@ type JsxNamespaceFile = {
 
 type JsxFiles = {
     namespaces: JsxNamespaceFile[];
-    metadata: string;
     intrinsicElementCount: number;
     elements: GeneratedElement[];
 };
 
 type JsxGenerationOptions = {
-    reactSubexports?: string[];
     components?: ElementComponentOverrides;
     props?: ElementProps;
     omittedProps?: OmittedProps;
@@ -34,18 +31,18 @@ type JsxGenerationOptions = {
 
 type NamespaceFilesOptions = {
     library: Library;
+    girIndex: ReturnType<typeof buildGirIndex>;
     intrinsicElements: GlibNamedClass[];
     intrinsicElementByGlibName: Map<string, GlibNamedClass>;
     lazyByNamespace: Map<string, LazyElementSpec[]>;
-    reactSubexports: string[];
     components: ElementComponentOverrides;
 };
 
 type JsxNamespaceContext = {
+    girIndex: ReturnType<typeof buildGirIndex>;
     lazyElements: LazyElementSpec[];
     intrinsicElements: GlibNamedClass[];
     intrinsicElementByGlibName: Map<string, GlibNamedClass>;
-    reactSubexports: string[];
     components: ElementComponentOverrides;
 };
 
@@ -59,16 +56,14 @@ const generateJsxFiles = (library: Library, options: JsxGenerationOptions = {}):
 
     const { namespaces, intrinsicElementCount } = generateNamespaceFiles({
         library,
+        girIndex,
         intrinsicElements,
         intrinsicElementByGlibName,
         lazyByNamespace,
-        reactSubexports: options.reactSubexports ?? [],
         components: options.components ?? {},
     });
 
-    const metadata = generateMetadata(library);
-
-    return { namespaces, metadata, intrinsicElementCount, elements: collectGeneratedElements(intrinsicElements) };
+    return { namespaces, intrinsicElementCount, elements: collectGeneratedElements(intrinsicElements) };
 };
 
 const orderedIntrinsicNamespaces = (intrinsicElements: GlibNamedClass[]): GirNamespace[] => {
@@ -84,18 +79,17 @@ const orderedIntrinsicNamespaces = (intrinsicElements: GlibNamedClass[]): GirNam
 const generateNamespaceFiles = (
     options: NamespaceFilesOptions,
 ): { namespaces: JsxNamespaceFile[]; intrinsicElementCount: number } => {
-    const { library, intrinsicElements, intrinsicElementByGlibName, lazyByNamespace, reactSubexports, components } =
-        options;
+    const { library, girIndex, intrinsicElements, intrinsicElementByGlibName, lazyByNamespace, components } = options;
 
     const namespaces: JsxNamespaceFile[] = [];
     let intrinsicElementCount = 0;
 
     for (const namespace of orderedIntrinsicNamespaces(intrinsicElements)) {
         const { source, count } = generateJsxNamespace(namespace, library, {
+            girIndex,
             lazyElements: lazyByNamespace.get(namespace.name) ?? [],
             intrinsicElements,
             intrinsicElementByGlibName,
-            reactSubexports,
             components,
         });
 
@@ -111,14 +105,10 @@ const generateJsxNamespace = (
     library: Library,
     context: JsxNamespaceContext,
 ): { source: string; count: number } => {
-    const { lazyElements, intrinsicElements, intrinsicElementByGlibName, reactSubexports, components } = context;
+    const { girIndex, lazyElements, intrinsicElements, intrinsicElementByGlibName, components } = context;
     const targetDirectory = namespaceDirectory(targetNamespace);
     const imports = new ImportsBuilder();
     imports.addSideEffect(`@gtkx/gi/${targetDirectory}`);
-
-    if (reactSubexports.includes(targetDirectory)) {
-        imports.addSideEffect(`@gtkx/react/${targetDirectory}`);
-    }
 
     const elementComponents = generateElementComponentsSection(targetNamespace, library, {
         imports,
@@ -134,6 +124,7 @@ const generateJsxNamespace = (
         imports,
         intrinsicElements,
         intrinsicElementByGlibName,
+        girIndex,
     });
 
     const body = [imports.toSource().trimEnd(), "", jsxSection];

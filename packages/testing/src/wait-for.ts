@@ -3,13 +3,14 @@ import type { WaitForOptions } from "./types.js";
 import { runWithActEnvironment } from "./act.js";
 import { getConfig } from "./config.js";
 import { timeoutError } from "./errors.js";
-import { advanceFakeClock, delay, now } from "./timers.js";
+import { advanceFakeClock, cancelTimeout, delay, now, scheduleTimeout } from "./timers.js";
+import { requireWidget } from "./widget-target.js";
 
 type PollResult<T> = { status: "resolved"; value: T } | { status: "timedout"; lastError: Error | null };
 /** Widgets watched for removal; null counts as already removed. */
-type RemovalTarget = Gtk.Widget | Gtk.Widget[] | null;
+type RemovalTarget = Gtk.Accessible | Gtk.Accessible[] | null;
 /** The widgets to watch for removal, or a function re-read on every poll to locate them. */
-type ElementOrCallback = Gtk.Widget | Gtk.Widget[] | (() => RemovalTarget);
+type ElementOrCallback = Gtk.Accessible | Gtk.Accessible[] | (() => RemovalTarget);
 
 const DEFAULT_INTERVAL = 50;
 const ELEMENT_NOT_REMOVED = new Error("Element not yet removed");
@@ -39,21 +40,38 @@ const pollUntilSuccess = async <T>(
 ): Promise<PollResult<T>> => {
     const startTime = now();
     let lastError: Error | null = null;
+    const deadline = Promise.withResolvers<PollResult<T>>();
+    const timer = scheduleTimeout(() => {
+        deadline.resolve({ status: "timedout", lastError });
+    }, timeout);
 
-    while (now() - startTime < timeout) {
-        try {
-            const result = await callback();
-            await delay(0);
+    const poll = async (): Promise<PollResult<T>> => {
+        while (now() - startTime < timeout) {
+            try {
+                const result = await callback();
+                await delay(0);
 
-            return { status: "resolved", value: result };
-        } catch (error) {
-            lastError = error as Error;
+                return { status: "resolved", value: result };
+            } catch (error) {
+                lastError = error as Error;
+            }
+
+            if (now() - startTime >= timeout) {
+                break;
+            }
+
             await advanceFakeClock(interval);
             await delay(interval);
         }
-    }
 
-    return { status: "timedout", lastError };
+        return { status: "timedout", lastError };
+    };
+
+    try {
+        return await Promise.race([poll(), deadline.promise]);
+    } finally {
+        cancelTimeout(timer);
+    }
 };
 
 const buildTimeoutError = (
@@ -78,45 +96,37 @@ const buildTimeoutError = (
  * @returns The callback's result once it succeeds.
  */
 const waitFor = <T>(callback: () => T | Promise<T>, options?: WaitForOptions): Promise<T> => {
-    if (typeof callback !== "function") {
-        throw new TypeError("Received `callback` arg must be a function");
-    }
-
     const stackTraceError = options?.stackTraceError ?? new Error("STACK_TRACE_MESSAGE");
 
-    return Promise.resolve(
-        runWithActEnvironment(false, async () => {
-            const config = getConfig();
-            const { timeout = config.asyncUtilTimeout, interval = DEFAULT_INTERVAL, onTimeout } = options ?? {};
-            const result = await pollUntilSuccess(callback, timeout, interval);
+    return runWithActEnvironment(false, async () => {
+        const config = getConfig();
+        const { timeout = config.asyncUtilTimeout, interval = DEFAULT_INTERVAL, onTimeout } = options ?? {};
+        const result = await pollUntilSuccess(callback, timeout, interval);
 
-            if (result.status === "resolved") {
-                return result.value;
-            }
+        if (result.status === "resolved") {
+            return result.value;
+        }
 
-            throw buildTimeoutError(timeout, result.lastError, stackTraceError, onTimeout);
-        }),
-    );
+        throw buildTimeoutError(timeout, result.lastError, stackTraceError, onTimeout);
+    });
 };
 
 const getTarget = (elementOrCallback: ElementOrCallback): RemovalTarget =>
     typeof elementOrCallback === "function" ? elementOrCallback() : elementOrCallback;
 
-const isWidgetRemoved = (widget: Gtk.Widget | null): boolean => {
-    if (widget === null) {
-        return true;
-    }
+const isWidgetRemoved = (target: Gtk.Accessible): boolean => {
+    const widget = requireWidget(target);
 
-    try {
-        return widget.getRoot() === null;
-    } catch {
-        return true;
-    }
+    return widget.getRoot() === null;
 };
 
 const isTargetRemoved = (target: RemovalTarget): boolean => {
+    if (target === null) {
+        return true;
+    }
+
     if (Array.isArray(target)) {
-        return target.every((widget) => isWidgetRemoved(widget));
+        return target.every(isWidgetRemoved);
     }
 
     return isWidgetRemoved(target);
@@ -130,10 +140,7 @@ const isTargetRemoved = (target: RemovalTarget): boolean => {
  * returning them to observe for removal.
  * @param options Optional timeout and interval settings.
  */
-const waitForElementToBeRemoved = (
-    elementOrCallback: ElementOrCallback,
-    options?: WaitForOptions,
-): Promise<void> => {
+const waitForElementToBeRemoved = (elementOrCallback: ElementOrCallback, options?: WaitForOptions): Promise<void> => {
     const stackTraceError = new Error("STACK_TRACE_MESSAGE");
 
     if (isTargetRemoved(getTarget(elementOrCallback))) {

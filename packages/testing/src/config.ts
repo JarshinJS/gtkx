@@ -12,17 +12,20 @@ type Config = {
     /** Builds the error thrown when a query fails, given a message and optional container. */
     getElementError: (message: string, container?: Container) => Error;
 
-    /** Default timeout in milliseconds for async utilities such as waitFor. */
+    /**
+     * Default timeout in milliseconds for async utilities such as `waitFor` and `waitForElementToBeRemoved`: 1000
+     * until `configure` changes it. A call's `timeout` option overrides it for that call.
+     */
     asyncUtilTimeout: number;
 
     /** Timeout in milliseconds a user event waits for its widget to become actionable. */
     actionabilityTimeout: number;
 
     /**
-     * Timeout in milliseconds `render` waits for the window it shows the tree in to be laid out and
-     * activated. A window becoming active is a round trip through the compositor rather than an
-     * in-process check, so this is far longer than {@link Config.actionabilityTimeout}: it bounds
-     * how long a window that never activates takes to report, and costs nothing when one does.
+     * Maximum milliseconds `render` waits for window layout and activation. Activation needs a
+     * compositor round trip, so this is longer than {@link Config.actionabilityTimeout}. Rendering
+     * resolves as soon as activation succeeds, or the compositor maps the window without activating
+     * it, without waiting out the timeout.
      */
     windowActivationTimeout: number;
 };
@@ -50,9 +53,7 @@ function defaultGetElementError(message: string): Error {
 /**
  * Returns the current global testing configuration.
  */
-const getConfig = (): Config => {
-    return currentConfig;
-};
+const getConfig = (): Config => currentConfig;
 
 /**
  * Merges the given overrides into the global testing configuration.

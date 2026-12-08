@@ -1,17 +1,28 @@
 import { resolveExecutable, sortStrings, warn } from "@gtkx/utils";
 import { spawnSync } from "node:child_process";
+import { parse } from "yaml";
 
 type ToolResult = {
     output: string;
-    status: number;
+    stdout: string;
+    status: number | null;
+};
+
+type Diagnostic = {
+    severity: string;
+    tag: string;
+    hint?: string;
+    explanation: string;
 };
 
 type MetainfoResult = {
     subject: string;
     output: string;
-    status: number;
+    status: number | null;
     errors: string[];
     warnings: string[];
+    rules: string[];
+    notes: string[];
     areWarningsFatal: boolean;
 };
 
@@ -21,10 +32,18 @@ type ToolRequest = {
     subject: string;
 };
 
-const DIAGNOSTIC = /^(?<severity>[EIPW]): \S+ (?<rule>[\w-]+)/;
-const ERROR_SEVERITY = "E";
-const WARNING_SEVERITY = "W";
-const INFO_SEVERITY = "I";
+const ERROR_SEVERITY = "error";
+const WARNING_SEVERITY = "warning";
+const INFO_SEVERITY = "info";
+const PEDANTIC_SEVERITY = "pedantic";
+const FATAL_WARNING_RULES: Set<string> = new Set(["unknown-tag"]);
+const DESKTOP_ERROR = /(?:^|:\s)error:/iu;
+
+const FATAL_RULE_NOTES: Record<string, (detail: string) => string> = {
+    "unknown-tag": (element) =>
+        "GTKX treats unknown-tag as fatal for every target, whatever severity appstreamcli assigns it; " +
+        `the unsupported element is <${element}>`,
+};
 
 const REMEDY_FOR_RULE: Record<string, string> = {
     "component-summary-missing": "set `deploy.summary`",
@@ -33,6 +52,7 @@ const REMEDY_FOR_RULE: Record<string, string> = {
     "metainfo-legacy-path": "this file is generated; report it as a gtkx bug",
     "summary-has-dot-suffix": "drop the trailing period from `deploy.summary`",
     "summary-too-long": "shorten `deploy.summary`",
+    "unknown-tag": "remove the unsupported `deploy.metainfoExtra` element or use a `<custom>` value",
     "url-homepage-missing": "set `deploy.homepage`, or `homepage` in package.json",
 };
 
@@ -43,15 +63,24 @@ const runTool = ({ tool, args, subject }: ToolRequest): ToolResult => {
         throw new Error(`${subject} could not be validated: ${result.error.message}`, { cause: result.error });
     }
 
-    return { output: [result.stdout, result.stderr].join("\n").trim(), status: result.status ?? 0 };
+    return {
+        output: [result.stdout, result.stderr].join("\n").trim(),
+        stdout: result.stdout,
+        status: result.status,
+    };
 };
 
-const rulesIn = (output: string, severities: string[]): string[] =>
-    output
-        .split("\n")
-        .map((line) => DIAGNOSTIC.exec(line)?.groups)
-        .filter((groups) => groups !== undefined && severities.includes(groups.severity ?? ""))
-        .map((groups) => groups?.rule ?? "");
+const rulesIn = (diagnostics: Diagnostic[], severities: string[]): string[] =>
+    diagnostics.filter((diagnostic) => severities.includes(diagnostic.severity)).map((diagnostic) => diagnostic.tag);
+
+const fatalNotes = (diagnostics: Diagnostic[]): string[] =>
+    diagnostics
+        .filter((diagnostic) => diagnostic.severity !== ERROR_SEVERITY && FATAL_WARNING_RULES.has(diagnostic.tag))
+        .map(
+            (diagnostic) =>
+                FATAL_RULE_NOTES[diagnostic.tag]?.(diagnostic.hint ?? "") ??
+                `GTKX treats ${diagnostic.tag} as fatal for every target`,
+        );
 
 const remedyLines = (rules: string[]): string[] => {
     const remedies = sortStrings([...new Set(rules)])
@@ -61,11 +90,19 @@ const remedyLines = (rules: string[]): string[] => {
     return remedies.length === 0 ? [] : ["", "Fix it in gtkx.config.ts:", ...remedies];
 };
 
-const invalid = (subject: string, output: string, rules: string[]): Error =>
-    new Error([`${subject} is not valid:`, output.length > 0 ? output : "no output", ...remedyLines(rules)].join("\n"));
+const invalid = (subject: string, output: string, rules: string[], notes: string[]): Error =>
+    new Error(
+        [`${subject} is not valid:`, output.length > 0 ? output : "no output", ...notes, ...remedyLines(rules)].join(
+            "\n",
+        ),
+    );
 
-const isFatalResult = ({ status, errors, warnings, areWarningsFatal }: MetainfoResult): boolean => {
+const isFatalResult = ({ status, errors, warnings, rules, areWarningsFatal }: MetainfoResult): boolean => {
     if (errors.length > 0) {
+        return true;
+    }
+
+    if (rules.some((rule) => FATAL_WARNING_RULES.has(rule))) {
         return true;
     }
 
@@ -73,12 +110,12 @@ const isFatalResult = ({ status, errors, warnings, areWarningsFatal }: MetainfoR
         return true;
     }
 
-    return status !== 0 && warnings.length === 0;
+    return status === null || (status !== 0 && warnings.length === 0);
 };
 
 const assertNotFatal = (result: MetainfoResult): void => {
     if (isFatalResult(result)) {
-        throw invalid(result.subject, result.output, [...result.errors, ...result.warnings]);
+        throw invalid(result.subject, result.output, result.rules, result.notes);
     }
 };
 
@@ -101,24 +138,49 @@ const validateDesktopEntry = (path: string): void => {
         subject: "The desktop entry",
     });
 
-    if (status !== 0 || output.length > 0) {
-        throw invalid("The desktop entry", output, []);
+    const diagnostics = output.split("\n").filter((line) => line.length > 0);
+
+    if (status !== 0 || diagnostics.some((line) => DESKTOP_ERROR.test(line))) {
+        throw invalid("The desktop entry", output, [], []);
+    }
+
+    for (const diagnostic of diagnostics) {
+        warn(diagnostic);
     }
 };
 
 const validateMetainfo = (path: string, areWarningsFatal: boolean): void => {
     const subject = "The AppStream metainfo";
 
-    const { output, status } = runTool({
+    const { output, stdout, status } = runTool({
         tool: "appstreamcli",
-        args: ["validate", "--no-net", "--explain", path],
+        args: ["validate", "--no-net", "--format=yaml", path],
         subject,
     });
 
-    const errors = rulesIn(output, [ERROR_SEVERITY]);
-    const warnings = rulesIn(output, [WARNING_SEVERITY]);
-    assertNotFatal({ subject, output, status, errors, warnings, areWarningsFatal });
-    reportDiagnostics(subject, [...warnings, ...rulesIn(output, [INFO_SEVERITY])]);
+    const report = parse(stdout) as { Issues: Diagnostic[] } | null;
+    const diagnostics = (report?.Issues ?? []).filter(
+        (diagnostic) => diagnostic.severity !== PEDANTIC_SEVERITY || FATAL_WARNING_RULES.has(diagnostic.tag),
+    );
+    const errors = rulesIn(diagnostics, [ERROR_SEVERITY]);
+    const warnings = rulesIn(diagnostics, [WARNING_SEVERITY]);
+    const infos = rulesIn(diagnostics, [INFO_SEVERITY]);
+    const rules = [...errors, ...warnings, ...infos];
+    const notes = fatalNotes(diagnostics);
+    assertNotFatal({
+        subject,
+        output:
+            diagnostics.length === 0
+                ? output
+                : diagnostics.map((issue) => `${issue.tag}: ${issue.explanation}`).join("\n"),
+        status,
+        errors,
+        warnings,
+        rules,
+        notes,
+        areWarningsFatal,
+    });
+    reportDiagnostics(subject, [...warnings, ...infos]);
 };
 
 export { validateDesktopEntry, validateMetainfo };

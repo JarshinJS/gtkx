@@ -3,8 +3,8 @@ import * as Gsk from "@gtkx/gi/gsk";
 import * as Gtk from "@gtkx/gi/gtk";
 import { GtkFixed, GtkFixedLayoutChild, GtkFrame, GtkScrolledWindow } from "@gtkx/jsx/gtk";
 import type { Demo } from "../types.js";
+import { CssResource } from "../../css-resource.js";
 import { at } from "../../transform.js";
-import { useCssResource } from "../../use-css-resource.js";
 import fixedCss from "./fixed.css?raw";
 import sourceCode from "./fixed.tsx?raw";
 
@@ -43,14 +43,10 @@ const fixedDemo: Demo = {
 };
 
 function createAxis(x: number, y: number, z: number): Graphene.Vec3 {
-    const axis = new Graphene.Vec3();
+    const axis = Graphene.Vec3.alloc();
     axis.init(x, y, z);
 
     return axis;
-}
-
-function chainTransform(current: Gsk.Transform, next: Gsk.Transform | null): Gsk.Transform {
-    return next ?? current;
 }
 
 function createFaceTransform(face: CubeFace): Gsk.Transform {
@@ -66,52 +62,52 @@ function createFaceTransform(face: CubeFace): Gsk.Transform {
     forwardOffset.init(0, 0, d);
     const centeringOffset = new Graphene.Point3D();
     centeringOffset.init(-w, -h, 0);
-    let t = Gsk.Transform.new();
-    t = chainTransform(t, t.translate(centerPoint));
-    t = t.perspective(p);
-    t = chainTransform(t, t.rotate3d(-30, AXIS_X));
-    t = chainTransform(t, t.rotate3d(135, AXIS_Y));
-    t = chainTransform(t, t.translate3d(depthAdjust));
-    t = chainTransform(t, t.rotate3d(face.rotateX, AXIS_X));
-    t = chainTransform(t, t.rotate3d(face.rotateY, AXIS_Y));
-    t = chainTransform(t, t.translate3d(forwardOffset));
-    t = chainTransform(t, t.translate3d(centeringOffset));
-
-    return t;
+    return Gsk.Transform.new()
+        .translate(centerPoint)
+        .perspective(p)
+        .rotate3d(-30, AXIS_X)
+        .rotate3d(135, AXIS_Y)
+        .translate3d(depthAdjust)
+        .rotate3d(face.rotateX, AXIS_X)
+        .rotate3d(face.rotateY, AXIS_Y)
+        .translate3d(forwardOffset)
+        .translate3d(centeringOffset);
 }
 
 function FixedDemo() {
-    useCssResource(fixedCss);
-
     const faceTransforms = CUBE_FACES.map((face) => ({
         face,
         transform: createFaceTransform(face),
     }));
 
     return (
-        <GtkScrolledWindow name="scrolled">
-            <GtkFixed
-                name="outer-fixed"
-                halign={Gtk.Align.CENTER}
-                valign={Gtk.Align.CENTER}
-                overflow={Gtk.Overflow.VISIBLE}
-            >
-                <GtkFixedLayoutChild transform={at(0, 0)}>
-                    <GtkFixed name="inner-fixed" overflow={Gtk.Overflow.VISIBLE}>
-                        {faceTransforms.map(({ face, transform }) => (
-                            <GtkFixedLayoutChild key={face.name} transform={at(0, 0, transform)}>
-                                <GtkFrame
-                                    name={`cube-face-${face.name}`}
-                                    widthRequest={FACE_SIZE}
-                                    heightRequest={FACE_SIZE}
-                                    cssClasses={[face.name]}
-                                />
-                            </GtkFixedLayoutChild>
-                        ))}
-                    </GtkFixed>
-                </GtkFixedLayoutChild>
-            </GtkFixed>
-        </GtkScrolledWindow>
+        <>
+            <CssResource css={fixedCss} />
+            <GtkScrolledWindow name="scrolled">
+                <GtkFixed
+                    name="outer-fixed"
+                    halign={Gtk.Align.CENTER}
+                    valign={Gtk.Align.CENTER}
+                    overflow={Gtk.Overflow.VISIBLE}
+                >
+                    <GtkFixedLayoutChild transform={at(0, 0)}>
+                        <GtkFixed name="inner-fixed" overflow={Gtk.Overflow.VISIBLE}>
+                            {faceTransforms.map(({ face, transform }) => (
+                                <GtkFixedLayoutChild key={face.name} transform={at(0, 0, transform)}>
+                                    <GtkFrame
+                                        name={`cube-face-${face.name}`}
+                                        widthRequest={FACE_SIZE}
+                                        heightRequest={FACE_SIZE}
+                                        cssClasses={[face.name]}
+                                        accessibleRole={Gtk.AccessibleRole.PRESENTATION}
+                                    />
+                                </GtkFixedLayoutChild>
+                            ))}
+                        </GtkFixed>
+                    </GtkFixedLayoutChild>
+                </GtkFixed>
+            </GtkScrolledWindow>
+        </>
     );
 }
 

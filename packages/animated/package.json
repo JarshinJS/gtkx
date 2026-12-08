@@ -1,11 +1,13 @@
 {
     "name": "@gtkx/animated",
-    "version": "1.3.0",
-    "description": "Spring animations for GTK widgets, driven by the GTK4 frame clock.",
+    "version": "2.1.0",
+    "description": "React Spring animations for GTK widgets in GTKX.",
     "keywords": [
         "gtkx",
         "gtk",
         "gtk4",
+        "adwaita",
+        "gnome",
         "react",
         "react-spring",
         "animation",
@@ -28,8 +30,9 @@
     "exports": {
         "./package.json": "./package.json",
         ".": {
-            "source": "./src/index.ts",
             "types": "./dist/index.d.ts",
+            "import": "./dist/index.js",
+            "require": null,
             "default": "./dist/index.js"
         }
     },
@@ -37,42 +40,40 @@
         "./src/index.ts",
         "./dist/index.js",
         "./src/bootstrap.ts",
-        "./dist/bootstrap.js"
+        "./dist/bootstrap.js",
+        "./src/loop-guard.ts",
+        "./dist/loop-guard.js"
     ],
     "files": [
         "dist",
         "src"
     ],
     "scripts": {
-        "release": "tsx ../../scripts/release-package.ts"
-    },
-    "nx": {
-        "targets": {
-            "lint": {
-                "options": {
-                    "cwd": ".",
-                    "command": "eslint {projectRoot}"
-                }
-            }
-        }
+        "release": "node ../../scripts/release/publish-package.ts"
     },
     "engines": {
-        "node": ">=24"
+        "node": ">=26.7.0"
     },
     "dependencies": {
-        "@gtkx/react": "workspace:*",
-        "@gtkx/runtime": "workspace:*",
-        "@react-spring/core": "^10.1.2",
-        "@react-spring/shared": "^10.1.2",
         "@react-spring/types": "^10.1.2"
     },
     "peerDependencies": {
-        "react": "^19.2"
+        "@gtkx/react": "workspace:*",
+        "@gtkx/runtime": "workspace:*",
+        "@react-spring/core": "^10",
+        "@react-spring/shared": "^10",
+        "@types/react": "^19.3",
+        "react": "^19.3"
     },
     "devDependencies": {
         "@gtkx/config": "workspace:*",
+        "@gtkx/react": "workspace:*",
+        "@gtkx/runtime": "workspace:*",
         "@gtkx/testing": "workspace:*",
         "@gtkx/vitest": "workspace:*",
+        "@react-spring/core": "^10.1.2",
+        "@react-spring/shared": "^10.1.2",
+        "@types/react": "catalog:",
         "vitest": "catalog:"
     }
 }

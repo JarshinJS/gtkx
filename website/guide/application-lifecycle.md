@@ -1,0 +1,227 @@
+---
+title: "Application Lifecycle"
+description: "Start the application from the entry point, know when it ends, end pending work, handle termination signals and the command line, and run an application without React."
+---
+
+# Application Lifecycle
+
+A GTKX app is a GTK application that React renders: the application element starts it, its windows keep it running, and it ends when they are gone.
+
+## The application element
+
+The entry point renders the app into a root:
+
+```tsx [src/index.tsx]
+import { createRoot } from "@gtkx/react";
+import { App } from "./app.js";
+
+createRoot().render(<App />);
+```
+
+`createRoot()` without a container renders at the top level, where the application element goes. The application element is `AdwApplication`, or the element of any other `Gtk.Application` class, such as `GtkApplication`:
+
+```tsx [src/app.tsx]
+import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+import { quit } from "@gtkx/react";
+
+export const App = () => (
+    <AdwApplication>
+        <AdwApplicationWindow
+            title="Notes"
+            defaultWidth={600}
+            defaultHeight={400}
+            onCloseRequest={quit}
+        />
+    </AdwApplication>
+);
+```
+
+When it mounts, the application element creates the application and runs it with the process's command-line arguments. Its `applicationId` defaults to the one in [`gtkx.config.ts`](/guide/configuration-and-codegen#the-config-file), including a `$development` override under `gtkx dev`. Its children render once the application activates, so the windows among them become the application's windows, and they unmount when it shuts down. [`useApplication()`](/guide/native-state#the-application) returns the application to any component inside. When the run ends with a nonzero status, GTKX sets it as the process's exit code.
+
+The application ID makes the app single-instance. A second launch hands its arguments to the running instance and exits without rendering, and the running instance receives `activate` again. Present its window there, or the second launch appears to do nothing:
+
+```tsx [src/app.tsx]
+import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+import { quit } from "@gtkx/react";
+
+export const App = () => (
+    <AdwApplication
+        onActivate={(application) => application.getActiveWindow()?.present()}
+    >
+        <AdwApplicationWindow
+            title="Notes"
+            defaultWidth={600}
+            defaultHeight={400}
+            onCloseRequest={quit}
+        />
+    </AdwApplication>
+);
+```
+
+### When the app ends
+
+A GTK application runs while it has a window or a [`hold()`](https://docs.gtk.org/gio/method.Application.hold.html). GTKX holds the application until its first activated render commits, then releases it, so:
+
+- Closing the last window ends the app. A window without an `onCloseRequest` handler closes when the user closes it. Under [`future.v3ControlledRestore`](/guide/controlled-props#windows-popovers-and-menus), a window rendered with `visible` stays open instead, and hiding it with `visible={false}` keeps the app running.
+- `quit()` from `@gtkx/react` unmounts every root and quits each application it unmounts, even one that holds itself.
+- A first render that shows no window ends the app at once, and `gtkx dev` reports `Application quit`. An app that waits for saved data before rendering anything quits before the data arrives. Render the window first and show a placeholder inside it; see [Restoring state](/guide/navigation#restoring-state) for React Navigation's state persistence.
+- `root.unmount()` and `root.render(null)` remove the windows. The application then ends unless something holds it.
+
+To keep a windowless app running for background work, call `hold()` on the application and `release()` when the work finishes. Each `hold()` needs one `release()`; an extra `release()` throws a `RangeError`.
+
+## Ending work on unmount
+
+When the application quits, GTKX unmounts the tree, and the Node process exits once its event loop has no work left. A pending `fetch`, a pending GTKX promise such as a GIO read, or a running timer keeps the process alive after its window has closed. Abort requests, cancel native operations through their `Gio.Cancellable`, and clear timers in the cleanup of the effect that started them, and start timers in effects rather than at module level:
+
+```tsx
+import { useEffect, useState } from "react";
+
+export const useFeed = (url: string, intervalMs: number): string | null => {
+    const [body, setBody] = useState<string | null>(null);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        const refresh = (): void => {
+            fetch(url, { signal: controller.signal })
+                .then((response) => response.text())
+                .then(setBody)
+                .catch((error: unknown) => {
+                    if (!controller.signal.aborted) console.error(error);
+                });
+        };
+
+        refresh();
+        const timer = setInterval(refresh, intervalMs);
+
+        return () => {
+            clearInterval(timer);
+            controller.abort();
+        };
+    }, [url, intervalMs]);
+
+    return body;
+};
+```
+
+`gtkx dev` waits a few seconds after the application quits. If the process is still running then, it prints a warning naming the kinds of pending work, such as `Timeout` for a timer or `TCPSocketWrap` for an open connection, and stops. Run the built bundle to see the same work keep a production process alive.
+
+## Handling termination signals
+
+Listen for `SIGINT` and `SIGTERM` with Node's [`process.on`](https://nodejs.org/api/process.html#signal-events), not `GLibUnix.signalAdd`. GTKX quits the application on `SIGINT`, `SIGTERM` and `SIGHUP` while no other listener handles the signal, then ends the process with that signal. A listener you add takes over, so finish your cleanup and call `quit()`:
+
+```tsx
+import { quit } from "@gtkx/react";
+import { useEffect } from "react";
+
+export const useQuitOnSignals = (save: () => void): void => {
+    useEffect(() => {
+        const handleSignal = (): void => {
+            save();
+            quit();
+        };
+
+        process.on("SIGINT", handleSignal);
+        process.on("SIGTERM", handleSignal);
+
+        return () => {
+            process.off("SIGINT", handleSignal);
+            process.off("SIGTERM", handleSignal);
+        };
+    }, [save]);
+};
+```
+
+Removing the last `GLibUnix.signalAdd` source for a signal, for example on unmount, resets the signal to its default action, which silently disables GTKX's exit handling and every `process.on` listener.
+
+## Command-line apps
+
+With `Gio.ApplicationFlags.HANDLES_COMMAND_LINE`, every launch's arguments reach the primary instance through the [`command-line`](https://docs.gtk.org/gio/signal.Application.command-line.html) signal instead of `activate`, including the first launch. GTKX renders the application's children once the application is activated or opened, so the handler must call `application.activate()` to show the window.
+
+A second launch waits for the primary instance's reply. GLib sends it when the `Gio.ApplicationCommandLine` is finalized or its [`done()`](https://docs.gtk.org/gio/method.ApplicationCommandLine.done.html) method is called. GTKX finalizes it only after JavaScript garbage-collects the wrapper, so without `done()` the second launch can wait for minutes. Set the exit status before calling `done()`, because `done()` freezes it before GLib applies the handler's return value:
+
+```tsx
+import * as Gio from "@gtkx/gi/gio";
+import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+import { quit } from "@gtkx/react";
+
+const handleCommandLine = (
+    commandLine: Gio.ApplicationCommandLine,
+    application: Gio.Application,
+): number => {
+    application.activate();
+    commandLine.setExitStatus(0);
+    commandLine.done();
+    return 0;
+};
+
+export const App = () => (
+    <AdwApplication
+        flags={Gio.ApplicationFlags.HANDLES_COMMAND_LINE}
+        onCommandLine={handleCommandLine}
+    >
+        <AdwApplicationWindow title="Tasks" onCloseRequest={quit} />
+    </AdwApplication>
+);
+```
+
+A handler that answers after asynchronous work should call `setExitStatus` and `done()` when that work completes.
+
+The `mainOptions` prop declares the options the application accepts. GLib parses them in the launching process and lists them in `--help`. The `onHandleLocalOptions` handler reads them there, before the launch reaches the primary instance, and returns `-1` to continue the launch or an exit status to end it. With `HANDLES_COMMAND_LINE`, the `command-line` handler reads them from `commandLine.getOptionsDict()`. The list can't change once the application has started, and a render with a different list throws, so define it outside the component:
+
+```tsx [src/app.tsx]
+import * as GLib from "@gtkx/gi/glib";
+import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+import { quit } from "@gtkx/react";
+
+const mainOptions = [
+    {
+        longName: "list",
+        shortName: "l",
+        description: "Print the task list and exit",
+    },
+];
+
+const handleLocalOptions = (options: GLib.VariantDict): number => {
+    if (!options.contains("list")) return -1;
+    console.log("No tasks");
+    return 0;
+};
+
+export const App = () => (
+    <AdwApplication
+        mainOptions={mainOptions}
+        onHandleLocalOptions={handleLocalOptions}
+    >
+        <AdwApplicationWindow title="Tasks" onCloseRequest={quit} />
+    </AdwApplication>
+);
+```
+
+`gtkx dev` passes the application's arguments after `--`, as [Application arguments](/guide/cli#application-arguments) describes, and even `--help` needs a display; see [No display connection](/guide/troubleshooting#no-display-connection).
+
+## Running without React
+
+In an app that uses the generated bindings without React, construct the application and run it with `runAsync()`, as a GJS app calls `run()`:
+
+```ts [src/index.ts]
+import * as Gtk from "@gtkx/gi/gtk";
+import process from "node:process";
+
+const application = new Gtk.Application({
+    applicationId: "com.example.Notes",
+});
+
+application.on("activate", () => {
+    const window =
+        application.getActiveWindow() ??
+        new Gtk.ApplicationWindow({ application, title: "Notes" });
+    window.present();
+});
+
+process.exitCode = await application.runAsync([
+    "notes",
+    ...process.argv.slice(2),
+]);
+```
+
+<span id="keeping-a-helper-process-alive"></span>The `runAsync` documentation in the generated bindings, shown by your editor and in [`gtkx docs`](/guide/cli#gtkx-docs) pages, states when a run ends, how windows, holds and `quit()` affect it, and what a second run does.

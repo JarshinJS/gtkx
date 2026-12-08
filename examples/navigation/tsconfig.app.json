@@ -1,5 +1,5 @@
 {
-    "extends": ["../../tsconfig.app.json", "../../tsconfig.react-navigation.json"],
+    "extends": "../../tsconfig.app.json",
     "files": ["${configDir}/node_modules/.gtkx/env.d.ts"],
     "references": [
         {
@@ -7,9 +7,6 @@
         },
         {
             "path": "../../packages/navigation/tsconfig.lib.json"
-        },
-        {
-            "path": "../../packages/testing/tsconfig.lib.json"
         },
         {
             "path": "../../packages/cli/tsconfig.lib.json"

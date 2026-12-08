@@ -1,6 +1,8 @@
 import type * as GObject from "@gtkx/gi/gobject";
-import { getWrapperClass, TYPE_INVALID, typeFromName, typeIsA } from "@gtkx/runtime";
-import { getOrInsert, pickBy } from "@gtkx/utils";
+import { TYPE_INVALID, typeFromName, typeIsA } from "@gtkx/runtime";
+import { constructFitted, getExactWrapperClass } from "@gtkx/runtime/internal";
+import { createLogger, type Logger, pickBy } from "@gtkx/utils";
+import { future } from "virtual:gtkx-config";
 import type { Props } from "./registry.js";
 import { type TypeInfo, typeInfoFor } from "./metadata.js";
 import {
@@ -23,6 +25,7 @@ const CONTENT_TYPE_NAMES: { kind: ContentKind; name: string }[] = [
     { kind: "anchor", name: "GtkTextChildAnchor" },
 ];
 
+const log: Logger = createLogger("react");
 const getContentTypes = createContentTypeCache();
 const contentKinds: Map<bigint, ContentKind | null> = new Map();
 
@@ -46,40 +49,83 @@ const findContentKind = (type: bigint): ContentKind | null => {
     return null;
 };
 
-const contentKindFor = (type: bigint): ContentKind | null => getOrInsert(contentKinds, type, findContentKind);
+const contentKindFor = (type: bigint): ContentKind | null => contentKinds.getOrInsertComputed(type, findContentKind);
+
+const APPLIED_AFTER_CONSTRUCTION = new Set(["cssClasses", "visible"]);
 
 const constructInput = (info: TypeInfo, props: Props): Props =>
     pickBy(
         props,
         (value, name) =>
             value !== undefined &&
-            !info.deferred.has(name) &&
-            (info.constructOnly.has(name) || info.construct.has(name)),
+            !APPLIED_AFTER_CONSTRUCTION.has(name) &&
+            !info.childNamingProps.has(name) &&
+            !info.anchoredProps.has(name) &&
+            (info.createProps.has(name) || info.constructOnly.has(name) || info.construct.has(name)),
     );
 
-const instantiate = (type: bigint, input: Props): GObject.Object => {
-    const cls = getWrapperClass(type) as WidgetConstructor;
+const instantiate = (typeName: string, type: bigint, input: Props): GObject.Object => {
+    const cls = getExactWrapperClass(type, typeName) as WidgetConstructor;
 
-    return new cls(input);
+    return constructFitted(cls, input);
 };
 
-const createObject = (typeName: string, type: bigint, input: Props): GObject.Object => {
+const createObject = (typeName: string, type: bigint, input: Props): { object: GObject.Object; initialized: Props } => {
     const create = ELEMENTS[typeName]?.behaviors?.find((behavior) => behavior.create !== undefined)?.create;
 
-    return create === undefined ? instantiate(type, input) : create(input);
+    return create === undefined
+        ? { object: instantiate(typeName, type, input), initialized: input }
+        : { object: create(input), initialized: {} };
 };
 
-const resolveElementNode = (typeName: string, props: Props, dispatch: Dispatch): ElementNode | LazyNode => {
-    const info = typeInfoFor(typeName);
+const STYLE_MANAGER_MESSAGE =
+    "<AdwStyleManager> constructs a style manager of its own, which libadwaita does not support beside the one it " +
+    "keeps for the display. Pass it as the styleManager prop of <AdwApplication> instead, which configures that one";
 
-    if (info.isLazy) {
-        return createLazyNode(typeName, props, dispatch);
+const refuseDisplayObject = (typeName: string): void => {
+    if (typeName === "GtkSettings") {
+        throw new Error(
+            "<GtkSettings> cannot be rendered: GTK reads only the settings object it creates for the display. " +
+                "Set the properties of Gtk.Settings.getDefault() in an effect instead.",
+        );
     }
 
-    const type = typeFromName(typeName);
-    const object = createObject(typeName, type, constructInput(info, props));
+    if (typeName !== "AdwStyleManager") {
+        return;
+    }
 
-    return createElementNode(typeName, object, dispatch, contentKindFor(type));
+    if (future.v3StyleManagerElementErrors) {
+        throw new Error(`${STYLE_MANAGER_MESSAGE}.`);
+    }
+
+    if (process.env.NODE_ENV !== "production") {
+        log.warn(
+            `${STYLE_MANAGER_MESSAGE}. GTKX 3 will throw here; set future.v3StyleManagerElementErrors to throw now.`,
+        );
+    }
+};
+
+const resolveElementNode = (
+    typeName: string,
+    props: Props,
+    dispatch: Dispatch,
+    routedObjects: Props,
+    isParentOwned: boolean,
+): ElementNode | LazyNode => {
+    const info = typeInfoFor(typeName);
+
+    if (info.isLazy || isParentOwned) {
+        return createLazyNode(typeName, props, dispatch, isParentOwned);
+    }
+
+    refuseDisplayObject(typeName);
+
+    const type = typeFromName(typeName);
+    const { object, initialized } = createObject(typeName, type, constructInput(info, { ...props, ...routedObjects }));
+    const node = createElementNode(typeName, object, dispatch, contentKindFor(type));
+    node.props = initialized;
+
+    return node;
 };
 
 export { resolveElementNode };

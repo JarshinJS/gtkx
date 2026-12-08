@@ -1,33 +1,35 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::os::raw::c_int;
+use std::os::raw::{c_int, c_uint};
+use std::sync::Mutex;
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use glib::ffi::{
-    G_IO_ERR, G_IO_HUP, G_IO_IN, G_IO_OUT, G_IO_PRI, GFALSE, GMainContext, GPollFD,
-    g_main_context_check, g_main_context_default, g_main_context_iteration, g_main_context_prepare,
-    g_main_context_query, g_main_context_release,
+    G_IO_IN, G_IO_OUT, G_IO_PRI, G_PRIORITY_DEFAULT_IDLE, GMainContext, GPollFD,
+    g_main_context_check, g_main_context_default, g_main_context_dispatch,
+    g_main_context_get_poll_func, g_main_context_prepare, g_main_context_query,
+    g_main_context_release,
 };
 use libloading::os::unix::Library;
 use napi::Env;
+use napi::bindgen_prelude::JsObjectValue as _;
 
-use crate::host::{error_reporter, log_writer, panic_handler};
+use crate::host::{error_reporter, panic_handler};
+
+mod node_api;
 
 const UV_POLL: c_int = 8;
 const UV_PREPARE: c_int = 9;
 const UV_TIMER: c_int = 13;
 
 const UV_READABLE: c_int = 1;
-const UV_WRITABLE: c_int = 2;
-const UV_DISCONNECT: c_int = 4;
-const UV_PRIORITIZED: c_int = 8;
 
 const HANDLE_ALIGN: usize = 16;
 
-const DISPATCH_BUDGET: Duration = Duration::from_millis(4);
+static CONTEXT_OWNER: Mutex<Option<ThreadId>> = Mutex::new(None);
 
 type UvVoidCb = unsafe extern "C" fn(*mut c_void);
 type UvPollCb = unsafe extern "C" fn(*mut c_void, c_int, c_int);
@@ -37,7 +39,6 @@ struct UvApi {
     handle_size: unsafe extern "C" fn(c_int) -> usize,
     handle_set_data: unsafe extern "C" fn(*mut c_void, *mut c_void),
     handle_get_data: unsafe extern "C" fn(*const c_void) -> *mut c_void,
-    reference: unsafe extern "C" fn(*mut c_void),
     unreference: unsafe extern "C" fn(*mut c_void),
     close: unsafe extern "C" fn(*mut c_void, Option<UvVoidCb>),
     prepare_init: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
@@ -57,7 +58,6 @@ impl UvApi {
                 handle_size: *lib.get(b"uv_handle_size")?,
                 handle_set_data: *lib.get(b"uv_handle_set_data")?,
                 handle_get_data: *lib.get(b"uv_handle_get_data")?,
-                reference: *lib.get(b"uv_ref")?,
                 unreference: *lib.get(b"uv_unref")?,
                 close: *lib.get(b"uv_close")?,
                 prepare_init: *lib.get(b"uv_prepare_init")?,
@@ -123,35 +123,54 @@ fn close_uv_handle(handle: *mut c_void) {
     unsafe { (uv().close)(handle, Some(on_close)) };
 }
 
-fn glib_events_to_uv(events: u16) -> c_int {
+fn glib_events_to_epoll(events: u16) -> u32 {
     let events = u32::from(events);
     let mut result = 0;
     if events & G_IO_IN != 0 {
-        result |= UV_READABLE;
+        result |= libc::EPOLLIN as u32;
     }
     if events & G_IO_OUT != 0 {
-        result |= UV_WRITABLE;
-    }
-    if events & (G_IO_HUP | G_IO_ERR) != 0 {
-        result |= UV_DISCONNECT;
+        result |= libc::EPOLLOUT as u32;
     }
     if events & G_IO_PRI != 0 {
-        result |= UV_PRIORITIZED;
+        result |= libc::EPOLLPRI as u32;
     }
     result
 }
 
-fn desired_uv_events(fds: &[GPollFD]) -> HashMap<c_int, c_int> {
+fn desired_epoll_events(fds: &[GPollFD]) -> HashMap<c_int, u32> {
     let mut desired = HashMap::new();
     for pfd in fds {
-        *desired.entry(pfd.fd).or_insert(0) |= glib_events_to_uv(pfd.events);
-    }
-    for uv_events in desired.values_mut() {
-        if *uv_events == 0 {
-            *uv_events = UV_DISCONNECT;
-        }
+        *desired.entry(pfd.fd).or_insert(0) |= glib_events_to_epoll(pfd.events);
     }
     desired
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    Modified,
+    Added,
+    Unwatchable,
+}
+
+/// Points the private epoll set at `fd`, adding it when the set has no registration for the open
+/// file the number now refers to.
+fn watch_descriptor(epoll: c_int, fd: c_int, events: u32) -> Registration {
+    let mut event = libc::epoll_event {
+        events,
+        u64: u64::from(fd.unsigned_abs()),
+    };
+    if unsafe { libc::epoll_ctl(epoll, libc::EPOLL_CTL_MOD, fd, &raw mut event) } == 0 {
+        return Registration::Modified;
+    }
+    if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+        return Registration::Unwatchable;
+    }
+    if unsafe { libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, fd, &raw mut event) } == 0 {
+        Registration::Added
+    } else {
+        Registration::Unwatchable
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,108 +190,231 @@ fn wakeup_for(timeout: c_int, sources_ready: bool, has_unwatchable_fds: bool) ->
     }
 }
 
-struct RunloopState {
-    uv_loop: *mut c_void,
+/// What the main context waits for once its ready sources are dispatched.
+struct Sources {
+    /// How many entries at the front of the descriptor buffer `GLib` polls.
+    descriptors: usize,
+    /// `GLib`'s poll timeout in milliseconds, negative when no source has a deadline.
+    timeout: c_int,
+    /// Whether a source is already ready to dispatch.
+    ready: bool,
+    /// The priority of the work the iteration dispatches, when no polled descriptor turned out
+    /// ready: that of the most urgent source that was ready before polling.
+    priority: Option<c_int>,
+}
+
+/// Runs the prepare, query and check steps of an iteration, leaving the descriptors `GLib` polls at
+/// the front of `fds`. With `poll`, it polls them without waiting before the check, as a
+/// non-blocking iteration does; otherwise it checks the sources without polling.
+fn query_sources(ctx: *mut GMainContext, fds: &mut Vec<GPollFD>, poll: bool) -> Sources {
+    let mut max_priority: c_int = 0;
+    let prepared_ready = unsafe { g_main_context_prepare(ctx, &raw mut max_priority) } != 0;
+
+    let mut timeout: c_int = -1;
+    let descriptors = loop {
+        let capacity = c_int::try_from(fds.len()).unwrap_or(c_int::MAX);
+        let needed = unsafe {
+            g_main_context_query(
+                ctx,
+                max_priority,
+                &raw mut timeout,
+                fds.as_mut_ptr(),
+                capacity,
+            )
+        };
+        let needed_len = usize::try_from(needed).unwrap_or(0);
+        if needed <= capacity {
+            break needed_len;
+        }
+        fds.resize(
+            needed_len,
+            GPollFD {
+                fd: 0,
+                events: 0,
+                revents: 0,
+            },
+        );
+    };
+
+    for pfd in &mut fds[..descriptors] {
+        pfd.revents = 0;
+    }
+
+    if poll && descriptors > 0 {
+        let poll_descriptors = unsafe { g_main_context_get_poll_func(ctx) }
+            .expect("a main context always has a poll function");
+        unsafe {
+            poll_descriptors(
+                fds.as_mut_ptr(),
+                c_uint::try_from(descriptors).unwrap_or(c_uint::MAX),
+                0,
+            )
+        };
+    }
+    let polled_ready = fds[..descriptors].iter().any(|pfd| pfd.revents != 0);
+
+    let check_ready = unsafe {
+        g_main_context_check(
+            ctx,
+            max_priority,
+            fds.as_mut_ptr(),
+            c_int::try_from(descriptors).unwrap_or(c_int::MAX),
+        )
+    } != 0;
+
+    Sources {
+        descriptors,
+        timeout,
+        ready: prepared_ready || check_ready,
+        priority: (prepared_ready && !polled_ready).then_some(max_priority),
+    }
+}
+
+/// Runs one iteration of the main context without blocking, as `g_main_context_iteration` does.
+fn iterate(ctx: *mut GMainContext, fds: &mut Vec<GPollFD>) -> Sources {
+    let sources = query_sources(ctx, fds, true);
+    unsafe { g_main_context_dispatch(ctx) };
+    sources
+}
+
+/// How long a round keeps dispatching once it has run idle work, at `G_PRIORITY_DEFAULT_IDLE` or
+/// below. `GLib` would dispatch the host's I/O, as descriptor sources at default priority, before
+/// such work, so the round returns to the host soon after it starts. The budget trades the host's
+/// latency for idle throughput: every host turn waits up to this long while idle work stays ready,
+/// and idle work gets this long per turn while the host is busy.
+const IDLE_BUDGET: Duration = Duration::from_micros(250);
+
+/// Dispatches ready sources until none is left, the budget is spent, a callback tears the runloop
+/// down, or [`IDLE_BUDGET`] has passed since the round first ran idle work. Work above idle
+/// priority, such as GTK's frame clock and layout, keeps the whole budget. With
+/// `stop_after_javascript`, it also stops after an iteration that called JavaScript, for a host
+/// that runs the microtasks such an iteration queues only once the dispatch returns.
+fn dispatch_ready(
     ctx: *mut GMainContext,
+    fds: &mut Vec<GPollFD>,
+    dispatch_budget: Duration,
+    installed: fn() -> bool,
+    stop_after_javascript: bool,
+) {
+    let started = Instant::now();
+    let mut idle_started: Option<Instant> = None;
+    loop {
+        let calls = crate::ffi::closure::javascript_calls();
+        let iteration_started = Instant::now();
+        let sources = crate::host::node_env::run_dispatch_scope(|| iterate(ctx, fds));
+        if sources
+            .priority
+            .is_some_and(|priority| priority >= G_PRIORITY_DEFAULT_IDLE)
+        {
+            idle_started.get_or_insert(iteration_started);
+        }
+        let ran_javascript = crate::ffi::closure::javascript_calls() != calls;
+        if !sources.ready
+            || idle_started.is_some_and(|idle| idle.elapsed() >= IDLE_BUDGET)
+            || (stop_after_javascript && ran_javascript)
+            || started.elapsed() >= dispatch_budget
+            || !installed()
+        {
+            break;
+        }
+    }
+}
+
+/// The descriptors `GLib` polls live in a private epoll set that libuv watches through one poll
+/// handle. `GLib` closes and reuses descriptors whenever its sources do, so registering them with
+/// libuv directly would leave stale watchers that remove or refuse Node's own handles on reused
+/// numbers.
+///
+/// The kernel keeps a registration until every duplicate of its open file is closed, and a closed
+/// number can no longer remove it. When a watched number turns out closed or reused, the whole set
+/// is replaced, so a registration whose file a duplicate keeps alive cannot stay ready forever.
+struct RunloopState {
+    ctx: *mut GMainContext,
+    uv_loop: *mut c_void,
     prepare: *mut c_void,
     timer: *mut c_void,
-    pollers: HashMap<c_int, *mut c_void>,
+    epoll: c_int,
+    poller: *mut c_void,
+    watched: HashSet<c_int>,
     fds: Vec<GPollFD>,
     n_fds: usize,
+    dispatch_budget: Duration,
 }
 
 impl RunloopState {
     fn arm_wakeups(&mut self) {
-        let mut max_priority: c_int = 0;
-        let prepared_ready =
-            unsafe { g_main_context_prepare(self.ctx, &raw mut max_priority) } != 0;
-
-        let mut timeout: c_int = -1;
-        loop {
-            let capacity = c_int::try_from(self.fds.len()).unwrap_or(c_int::MAX);
-            let needed = unsafe {
-                g_main_context_query(
-                    self.ctx,
-                    max_priority,
-                    &raw mut timeout,
-                    self.fds.as_mut_ptr(),
-                    capacity,
-                )
-            };
-            let needed_len = usize::try_from(needed).unwrap_or(0);
-            if needed <= capacity {
-                self.n_fds = needed_len;
-                break;
-            }
-            self.fds.resize(
-                needed_len,
-                GPollFD {
-                    fd: 0,
-                    events: 0,
-                    revents: 0,
-                },
-            );
-        }
-
-        for pfd in &mut self.fds[..self.n_fds] {
-            pfd.revents = 0;
-        }
-
-        let check_ready = unsafe {
-            g_main_context_check(
-                self.ctx,
-                max_priority,
-                self.fds.as_mut_ptr(),
-                c_int::try_from(self.n_fds).unwrap_or(c_int::MAX),
-            )
-        } != 0;
-
-        let has_unwatchable_fds = self.reconcile_pollers();
+        let sources = query_sources(self.ctx, &mut self.fds, false);
+        self.n_fds = sources.descriptors;
+        let has_unwatchable_fds = self.reconcile_watched();
         self.arm_timer(wakeup_for(
-            timeout,
-            prepared_ready || check_ready,
+            sources.timeout,
+            sources.ready,
             has_unwatchable_fds,
         ));
     }
 
-    fn reconcile_pollers(&mut self) -> bool {
-        let uv = uv();
-        let desired = desired_uv_events(&self.fds[..self.n_fds]);
+    fn reconcile_watched(&mut self) -> bool {
+        let desired = desired_epoll_events(&self.fds[..self.n_fds]);
+        if self.register(&desired) {
+            self.replace_epoll_set();
+            self.register(&desired);
+        }
+        desired.keys().any(|fd| !self.watched.contains(fd))
+    }
 
+    /// Updates the set to `desired`, returning whether a watched number was closed or reused, so
+    /// that its registration may have outlived it.
+    fn register(&mut self, desired: &HashMap<c_int, u32>) -> bool {
+        let mut orphaned = false;
         let stale: Vec<c_int> = self
-            .pollers
-            .keys()
+            .watched
+            .iter()
             .copied()
             .filter(|fd| !desired.contains_key(fd))
             .collect();
         for fd in stale {
-            if let Some(handle) = self.pollers.remove(&fd) {
-                close_uv_handle(handle);
-            }
+            self.watched.remove(&fd);
+            orphaned |= unsafe {
+                libc::epoll_ctl(self.epoll, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut())
+            } != 0;
         }
 
-        let mut has_unwatchable_fds = false;
-        for (fd, uv_events) in desired {
-            let handle = match self.pollers.entry(fd) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    let handle = alloc_uv_handle(UV_POLL);
-                    if unsafe { (uv.poll_init)(self.uv_loop, handle, fd) } != 0 {
-                        unsafe { free_uv_handle(handle) };
-                        has_unwatchable_fds = true;
-                        continue;
-                    }
-                    unsafe { (uv.unreference)(handle) };
-                    *entry.insert(handle)
-                }
-            };
-            if unsafe { (uv.poll_start)(handle, uv_events, on_poll) } != 0 {
-                self.pollers.remove(&fd);
-                close_uv_handle(handle);
-                has_unwatchable_fds = true;
+        for (&fd, &events) in desired {
+            let registration = watch_descriptor(self.epoll, fd, events);
+            orphaned |= registration != Registration::Modified && self.watched.contains(&fd);
+            if registration == Registration::Unwatchable {
+                self.watched.remove(&fd);
+            } else {
+                self.watched.insert(fd);
             }
         }
-        has_unwatchable_fds
+        orphaned
+    }
+
+    fn replace_epoll_set(&mut self) {
+        let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if epoll < 0 {
+            error_reporter::report_str(&format!(
+                "Failed to replace the GLib descriptor set: {}",
+                std::io::Error::last_os_error()
+            ));
+            return;
+        }
+        let poller = match start_poller(self.uv_loop, epoll) {
+            Ok(poller) => poller,
+            Err((call, rc)) => {
+                unsafe { libc::close(epoll) };
+                error_reporter::report_str(&format!(
+                    "{call} failed while replacing the GLib descriptor set (uv error {rc})"
+                ));
+                return;
+            }
+        };
+        close_uv_handle(self.poller);
+        unsafe { libc::close(self.epoll) };
+        self.epoll = epoll;
+        self.poller = poller;
+        self.watched.clear();
     }
 
     fn arm_timer(&self, wakeup: Wakeup) {
@@ -291,23 +433,29 @@ impl RunloopState {
 }
 
 unsafe extern "C" fn on_prepare(_handle: *mut c_void) {
-    let Some(ctx) = RUNLOOP.with_borrow(|slot| slot.as_ref().map(|state| state.ctx)) else {
+    let Some((ctx, dispatch_budget, mut fds)) = RUNLOOP.with_borrow_mut(|slot| {
+        slot.as_mut().map(|state| {
+            (
+                state.ctx,
+                state.dispatch_budget,
+                std::mem::take(&mut state.fds),
+            )
+        })
+    }) else {
         return;
     };
 
-    let deadline = Instant::now() + DISPATCH_BUDGET;
-    loop {
-        let mut dispatched = false;
-        crate::host::node_env::run_dispatch_scope(|| {
-            dispatched = unsafe { g_main_context_iteration(ctx, GFALSE) } != 0;
-        });
-        if !dispatched || Instant::now() >= deadline || RUNLOOP.with_borrow(Option::is_none) {
-            break;
-        }
-    }
+    dispatch_ready(
+        ctx,
+        &mut fds,
+        dispatch_budget,
+        || RUNLOOP.with_borrow(Option::is_some),
+        false,
+    );
 
     RUNLOOP.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
+            state.fds = fds;
             state.arm_wakeups();
         }
     });
@@ -317,49 +465,124 @@ unsafe extern "C" fn on_timer(_handle: *mut c_void) {}
 
 unsafe extern "C" fn on_poll(_handle: *mut c_void, _status: c_int, _events: c_int) {}
 
-pub fn install(env: &Env) -> napi::Result<()> {
-    if RUNLOOP.with_borrow(Option::is_some) {
-        return Ok(());
+fn start_poller(uv_loop: *mut c_void, epoll: c_int) -> Result<*mut c_void, (&'static str, c_int)> {
+    let uv = uv();
+    let poller = alloc_uv_handle(UV_POLL);
+    let rc = unsafe { (uv.poll_init)(uv_loop, poller, epoll) };
+    if rc != 0 {
+        unsafe { free_uv_handle(poller) };
+        return Err(("uv_poll_init", rc));
     }
+    let rc = unsafe { (uv.poll_start)(poller, UV_READABLE, on_poll) };
+    if rc != 0 {
+        close_uv_handle(poller);
+        return Err(("uv_poll_start", rc));
+    }
+    unsafe { (uv.unreference)(poller) };
+    Ok(poller)
+}
 
-    log_writer::install();
-    panic_handler::install();
+fn context_owner() -> std::sync::MutexGuard<'static, Option<ThreadId>> {
+    CONTEXT_OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
-    let uv = UvApi::load().map_err(|err| {
-        napi::Error::new(
-            napi::Status::GenericFailure,
-            format!("Failed to resolve libuv symbols from the Node process: {err}"),
-        )
-    })?;
-    UV_API.with(|slot| slot.set(Some(uv)));
+fn clear_context_owner() {
+    let current = thread::current().id();
+    let mut owner = context_owner();
 
-    let uv_loop = env.get_uv_event_loop()?.cast::<c_void>();
+    if owner.as_ref() == Some(&current) {
+        *owner = None;
+    }
+}
+
+/// The host's libuv, or `None` when the host has none to integrate with. Deno does not export the
+/// symbols. Bun exports all of them, so they resolve, but its `uv_poll_*` functions are stubs that
+/// abort the process, so Bun is recognized by its global instead.
+fn host_libuv(env: Env) -> napi::Result<Option<UvApi>> {
+    if env.get_global()?.has_named_property("Bun")? {
+        return Ok(None);
+    }
+    Ok(UvApi::load().ok())
+}
+
+fn acquire_context() -> napi::Result<*mut GMainContext> {
     let ctx = unsafe { g_main_context_default() };
 
     if unsafe { glib::ffi::g_main_context_acquire(ctx) } == 0 {
-        return Err(napi::Error::new(
-            napi::Status::GenericFailure,
-            "Failed to acquire the default GLib main context on the Node thread",
-        ));
+        let message = if context_owner().is_some() {
+            "GTKX is already running on another thread, and only the thread that started it can use it. A thread starts GTKX when it first loads GTKX code, such as @gtkx/gi, @gtkx/react or @gtkx/i18n. Load @gtkx/* on one thread and post plain data to it from the others"
+        } else {
+            "Failed to acquire the default GLib main context on the Node thread"
+        };
+
+        return Err(napi::Error::new(napi::Status::GenericFailure, message));
+    }
+
+    *context_owner() = Some(thread::current().id());
+    crate::host::release_queue::install();
+    Ok(ctx)
+}
+
+fn release_context(ctx: *mut GMainContext) {
+    unsafe { g_main_context_release(ctx) };
+    clear_context_owner();
+}
+
+/// Integrates `GLib`'s default main context with the event loop of the current thread: through
+/// libuv where the host provides it, as Node does, and otherwise through Node-API alone.
+pub fn install(env: &Env, dispatch_budget: Duration) -> napi::Result<()> {
+    if RUNLOOP.with_borrow(Option::is_some) || node_api::is_installed() {
+        return Ok(());
+    }
+
+    panic_handler::install();
+
+    let Some(uv) = host_libuv(*env)? else {
+        let ctx = acquire_context()?;
+        node_api::install(env, ctx, dispatch_budget).inspect_err(|_| release_context(ctx))?;
+        return add_teardown_hook(*env);
+    };
+    UV_API.with(|slot| slot.set(Some(uv)));
+
+    let uv_loop = env.get_uv_event_loop()?.cast::<c_void>();
+    let ctx = acquire_context()?;
+
+    let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if epoll < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return Err(fail_install(ctx, -1, &[], "epoll_create1", errno));
     }
 
     let prepare = alloc_uv_handle(UV_PREPARE);
     let rc = unsafe { (uv.prepare_init)(uv_loop, prepare) };
     if rc != 0 {
         unsafe { free_uv_handle(prepare) };
-        return Err(fail_install(ctx, &[], "uv_prepare_init", rc));
+        return Err(fail_install(ctx, epoll, &[], "uv_prepare_init", rc));
     }
 
     let timer = alloc_uv_handle(UV_TIMER);
     let rc = unsafe { (uv.timer_init)(uv_loop, timer) };
     if rc != 0 {
         unsafe { free_uv_handle(timer) };
-        return Err(fail_install(ctx, &[prepare], "uv_timer_init", rc));
+        return Err(fail_install(ctx, epoll, &[prepare], "uv_timer_init", rc));
     }
+
+    let poller = match start_poller(uv_loop, epoll) {
+        Ok(poller) => poller,
+        Err((call, rc)) => return Err(fail_install(ctx, epoll, &[prepare, timer], call, rc)),
+    };
 
     let rc = unsafe { (uv.prepare_start)(prepare, on_prepare) };
     if rc != 0 {
-        return Err(fail_install(ctx, &[prepare, timer], "uv_prepare_start", rc));
+        return Err(fail_install(
+            ctx,
+            epoll,
+            &[prepare, timer, poller],
+            "uv_prepare_start",
+            rc,
+        ));
     }
 
     unsafe {
@@ -369,11 +592,13 @@ pub fn install(env: &Env) -> napi::Result<()> {
 
     RUNLOOP.with(|slot| {
         *slot.borrow_mut() = Some(RunloopState {
-            uv_loop,
             ctx,
+            uv_loop,
             prepare,
             timer,
-            pollers: HashMap::new(),
+            epoll,
+            poller,
+            watched: HashSet::new(),
             fds: vec![
                 GPollFD {
                     fd: 0,
@@ -383,14 +608,29 @@ pub fn install(env: &Env) -> napi::Result<()> {
                 8
             ],
             n_fds: 0,
+            dispatch_budget,
         });
     });
+
+    add_teardown_hook(*env)
+}
+
+/// `worker.terminate()` stops the isolate without ever running JavaScript again, so `quit` gets no
+/// chance to tear the loop down. Node still pumps this thread's uv loop while it disposes the
+/// worker, and a prepare handle that is still started would call back into an environment that is
+/// already gone; the Node-API backend's helper thread would keep polling for it.
+fn add_teardown_hook(env: Env) -> napi::Result<()> {
+    env.add_env_cleanup_hook((), |()| {
+        crate::host::release_queue::retire();
+        teardown();
+    })?;
 
     Ok(())
 }
 
 fn fail_install(
     ctx: *mut GMainContext,
+    epoll: c_int,
     initialized: &[*mut c_void],
     call: &str,
     rc: c_int,
@@ -398,128 +638,35 @@ fn fail_install(
     for &handle in initialized {
         close_uv_handle(handle);
     }
-    unsafe { g_main_context_release(ctx) };
+    if epoll >= 0 {
+        unsafe { libc::close(epoll) };
+    }
+    release_context(ctx);
     napi::Error::new(
         napi::Status::GenericFailure,
-        format!("{call} failed while installing the GLib runloop (uv error {rc})"),
+        format!("{call} failed while installing the GLib runloop (error {rc})"),
     )
-}
-
-pub fn set_keep_alive(enable: bool) {
-    RUNLOOP.with_borrow(|slot| {
-        if let Some(state) = slot.as_ref() {
-            let uv = uv();
-            unsafe {
-                if enable {
-                    (uv.reference)(state.prepare);
-                } else {
-                    (uv.unreference)(state.prepare);
-                }
-            }
-        }
-    });
 }
 
 pub fn teardown() {
     let ctx = RUNLOOP.with_borrow_mut(|slot| {
         let state = slot.take()?;
-        for handle in state.pollers.into_values() {
-            close_uv_handle(handle);
-        }
+        close_uv_handle(state.poller);
         close_uv_handle(state.prepare);
         close_uv_handle(state.timer);
+        unsafe { libc::close(state.epoll) };
         Some(state.ctx)
     });
 
-    let Some(ctx) = ctx else {
-        return;
-    };
-
-    unsafe { g_main_context_release(ctx) };
+    if let Some(ctx) = ctx.or_else(node_api::teardown) {
+        release_context(ctx);
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn condition(mask: u32) -> u16 {
-        u16::try_from(mask).expect("a GLib GIOCondition mask fits in a gushort")
-    }
-
-    fn pfd(fd: c_int, events: u32) -> GPollFD {
-        GPollFD {
-            fd,
-            events: condition(events),
-            revents: 0,
-        }
-    }
-
-    #[test]
-    fn glib_events_map_to_uv_readiness() {
-        assert_eq!(glib_events_to_uv(condition(G_IO_IN)), UV_READABLE);
-        assert_eq!(glib_events_to_uv(condition(G_IO_OUT)), UV_WRITABLE);
-        assert_eq!(glib_events_to_uv(condition(G_IO_HUP)), UV_DISCONNECT);
-        assert_eq!(glib_events_to_uv(condition(G_IO_ERR)), UV_DISCONNECT);
-        assert_eq!(glib_events_to_uv(condition(G_IO_PRI)), UV_PRIORITIZED);
-        assert_eq!(
-            glib_events_to_uv(condition(G_IO_IN | G_IO_OUT)),
-            UV_READABLE | UV_WRITABLE
-        );
-        assert_eq!(
-            glib_events_to_uv(condition(G_IO_HUP | G_IO_ERR)),
-            UV_DISCONNECT
-        );
-        assert_eq!(
-            glib_events_to_uv(condition(G_IO_IN | G_IO_HUP | G_IO_PRI)),
-            UV_READABLE | UV_DISCONNECT | UV_PRIORITIZED
-        );
-        assert_eq!(glib_events_to_uv(0), 0);
-    }
-
-    #[test]
-    fn desired_uv_events_merge_per_fd() {
-        let fds = [pfd(3, G_IO_IN), pfd(3, G_IO_OUT), pfd(5, G_IO_IN)];
-        let desired = desired_uv_events(&fds);
-        assert_eq!(desired.len(), 2);
-        assert_eq!(desired.get(&3).copied(), Some(UV_READABLE | UV_WRITABLE));
-        assert_eq!(desired.get(&5).copied(), Some(UV_READABLE));
-    }
-
-    #[test]
-    fn desired_uv_events_watch_zero_event_fds_for_disconnect() {
-        let fds = [pfd(6, 0)];
-        assert_eq!(
-            desired_uv_events(&fds).get(&6).copied(),
-            Some(UV_DISCONNECT)
-        );
-    }
-
-    #[test]
-    fn desired_uv_events_cover_hangup_error_and_priority_interest() {
-        let fds = [pfd(4, G_IO_HUP), pfd(5, G_IO_ERR), pfd(7, G_IO_PRI)];
-        let desired = desired_uv_events(&fds);
-        assert_eq!(desired.len(), 3);
-        assert_eq!(desired.get(&4).copied(), Some(UV_DISCONNECT));
-        assert_eq!(desired.get(&5).copied(), Some(UV_DISCONNECT));
-        assert_eq!(desired.get(&7).copied(), Some(UV_PRIORITIZED));
-    }
-
-    #[test]
-    fn wakeup_follows_glib_timeout_when_nothing_is_ready() {
-        assert_eq!(wakeup_for(-1, false, false), Wakeup::Idle);
-        assert_eq!(wakeup_for(0, false, false), Wakeup::Now);
-        assert_eq!(wakeup_for(25, false, false), Wakeup::In(25));
-    }
-
-    #[test]
-    fn wakeup_is_immediate_when_sources_are_ready() {
-        assert_eq!(wakeup_for(-1, true, false), Wakeup::Now);
-        assert_eq!(wakeup_for(25, true, false), Wakeup::Now);
-    }
-
-    #[test]
-    fn wakeup_is_immediate_when_a_poll_fd_is_unwatchable() {
-        assert_eq!(wakeup_for(-1, false, true), Wakeup::Now);
-        assert_eq!(wakeup_for(25, false, true), Wakeup::Now);
-    }
+/// Makes the runloop look at the main context again soon, after native code that JavaScript called
+/// outside a dispatch may have changed it. `GLib` wakes a waiting poll for most changes, but not for
+/// a source attached on the thread that owns the context, such as an idle or a timeout. The libuv
+/// backend looks again before every loop iteration and needs no request.
+pub(crate) fn request_dispatch() {
+    node_api::request_dispatch();
 }

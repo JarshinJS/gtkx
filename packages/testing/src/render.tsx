@@ -1,35 +1,36 @@
-import type { RootElement } from "@gtkx/react";
+import type { Root, RootElement } from "@gtkx/react";
+import * as Gio from "@gtkx/gi/gio";
 import * as Gtk from "@gtkx/gi/gtk";
-import {
-    createReconcilerRoot,
-    isRootElement,
-    type ReconcilerRoot,
-    setReconcilerErrorHandler,
-    settleAccessible,
-} from "@gtkx/react/internal";
+import { createRoot } from "@gtkx/react";
+import { isRootElement, ParentWindowContext, settleAccessible } from "@gtkx/react/internal";
 import { type ErrorInfo, type ReactNode, StrictMode } from "react";
 import type { RenderResult } from "./bound-queries.js";
-import type { QueryMap, RenderOptions, ScreenshotOptions } from "./types.js";
+import type { QueryMap, RenderOptions } from "./types.js";
 import { runInAct, runWithActEnvironment } from "./act.js";
-import { addToCleanupQueue, runCleanup } from "./cleanup-registry.js";
+import { addToCleanupQueue, runCleanup, runCleanupCallbacks } from "./cleanup-registry.js";
 import { getConfig } from "./config.js";
 import { scheduleWhenWindowReady } from "./frame-sync.js";
-import { createHarnessWindow, presentHarnessWindow } from "./harness-window.js";
+import { createHarnessWindow, presentHarnessTransients, presentHarnessWindow } from "./harness-window.js";
 import { logWidget, type PrettyWidgetOptions } from "./pretty-widget.js";
 import { logRoles } from "./role-helpers.js";
 import { clearScreen, setScreen } from "./screen.js";
 import { captureScreen } from "./screenshot.js";
 import { type Container, roots, TOPLEVELS } from "./traversal.js";
-import { resetClipboard } from "./user-event/index.js";
-import { findPresentedWindowFailure, findRenderedWindowFailure, mappedToplevels } from "./window-state.js";
+import { resetClipboard, resetUserEventState } from "./user-event/index.js";
+import { requireWidget } from "./widget-target.js";
+import {
+    findPresentedWindowFailure,
+    findRenderedWindowFailure,
+    mappedToplevels,
+    watchActivationDecision,
+} from "./window-state.js";
 import { within } from "./within.js";
 
-/** A mounted render tracked so cleanup can unmount it. */
 type ActiveRender = {
-    /** Root that rerenders drive and that cleanup tears the tree down through. */
-    root: ReconcilerRoot;
-    /** Harness window created for the render, null when it renders into a container the caller supplied. */
+    root: Root;
     window: Gtk.Window | null;
+    errors: RenderErrorState;
+    application: Gio.Application | null;
 };
 
 type ResolvedContainer = {
@@ -37,15 +38,13 @@ type ResolvedContainer = {
     window: Gtk.Window | null;
 };
 
-type ReconcilerErrorState = {
+type RenderErrorState = {
     lastError: Error | null;
-    isHandlerInstalled: boolean;
 };
 
 type WindowFailureReporter = (window: Gtk.Window) => string | null;
 type SettleAction = "render" | "rerender";
 
-const reconcilerErrors: ReconcilerErrorState = { lastError: null, isHandlerInstalled: false };
 const activeRenders: Set<ActiveRender> = new Set();
 
 const settleWindow = async (
@@ -54,6 +53,7 @@ const settleWindow = async (
     action: SettleAction,
 ): Promise<void> => {
     const timeout = getConfig().windowActivationTimeout;
+    using _decision = window === null ? null : watchActivationDecision(window);
 
     await runWithActEnvironment(
         false,
@@ -69,20 +69,23 @@ const settleWindow = async (
     if (failure !== null) {
         throw new Error(
             `${action} timed out after ${String(timeout)}ms waiting for the window it rendered into: ${failure}. ` +
-            "Platform state such as focus is only readable once that window is allocated and active.",
+                "Platform state such as focus is only readable once that window is allocated and active.",
         );
     }
 };
 
-const update = async (element: ReactNode, root: ReconcilerRoot): Promise<void> => {
-    await runInAct(() => {
-        root.update(element);
-    });
+const flushRender = async (active: ActiveRender, action: () => void): Promise<void> => {
+    try {
+        await runInAct(async () => {
+            action();
+            await Promise.resolve();
+        });
 
-    if (reconcilerErrors.lastError) {
-        const captured = reconcilerErrors.lastError;
-        reconcilerErrors.lastError = null;
-        throw captured;
+        if (active.errors.lastError !== null) {
+            throw active.errors.lastError;
+        }
+    } finally {
+        active.errors.lastError = null;
     }
 };
 
@@ -91,29 +94,16 @@ const disposeActiveRender = async (active: ActiveRender): Promise<void> => {
         return;
     }
 
-    await active.root.unmount(async (root) => {
-        await update(null, root);
+    try {
+        await flushRender(active, active.root.unmount);
+    } finally {
         active.window?.destroy();
-    });
+        active.application?.quit();
+    }
 };
 
 const disposeAllActiveRenders = async (): Promise<void> => {
-    for (const active of activeRenders) {
-        await disposeActiveRender(active);
-    }
-};
-
-const handleError = (error: unknown): void => {
-    reconcilerErrors.lastError = error instanceof Error ? error : new Error(String(error));
-};
-
-const installErrorHandler = (): void => {
-    if (reconcilerErrors.isHandlerInstalled) {
-        return;
-    }
-
-    setReconcilerErrorHandler(handleError);
-    reconcilerErrors.isHandlerInstalled = true;
+    await runCleanupCallbacks(activeRenders.values().map((active) => () => disposeActiveRender(active)));
 };
 
 const resolveContainer = (container: RenderOptions["container"]): ResolvedContainer => {
@@ -125,10 +115,13 @@ const resolveContainer = (container: RenderOptions["container"]): ResolvedContai
         return { containerInfo: container, window: null };
     }
 
-    const window = createHarnessWindow();
-    window.setDecorated(false);
+    if (container !== undefined) {
+        requireWidget(container);
+    }
 
-    return { containerInfo: window, window };
+    const { window, content } = createHarnessWindow();
+
+    return { containerInfo: content, window };
 };
 
 const firstToplevelWidget = (baseElement: Container): Gtk.Widget => {
@@ -186,75 +179,101 @@ const settleRender = async (
     await settleWindow(settleTarget(resolved, container), findFailure, action);
 };
 
-const renderErrorHandlers = <Q extends QueryMap>(options: RenderOptions<Q> | undefined) => ({
-    onUncaughtError: handleError,
-    onCaughtError: (error: unknown, errorInfo: ErrorInfo): void => {
-        handleError(error);
-        options?.onCaughtError?.(error, errorInfo);
+const renderErrorHandlers = <Q extends QueryMap>(errors: RenderErrorState, options: RenderOptions<Q> | undefined) => ({
+    onUncaughtError: (error: unknown): void => {
+        errors.lastError = error instanceof Error ? error : new Error(String(error));
     },
+    onCaughtError: options?.onCaughtError,
     onRecoverableError: (error: unknown, errorInfo: ErrorInfo): void => {
         options?.onRecoverableError?.(error, errorInfo);
     },
 });
 
-const applyEnableAnimations = (areAnimationsEnabled: boolean): void => {
+const applyDisplaySettings = (areAnimationsEnabled: boolean): void => {
     const settings = Gtk.Settings.getDefault();
 
     if (settings) {
         settings.gtkEnableAnimations = areAnimationsEnabled;
+        settings.gtkCursorBlink = false;
     }
 };
 
 /**
- * Renders a React element into a GTK4 widget tree and returns queries
- * scoped to it along with controls for rerendering and unmounting. When no
- * container is supplied, a harness window is created and presented, and the editable it hands the
- * focus to keeps its text unselected, with its caret at the end. The returned promise settles once
- * the window the tree is shown in has been laid out and activation has arrived, so platform state
- * such as focus is already readable when it resolves. A presented harness window is waited on until
- * it is itself active; a window the caller or the tree owns is waited on until the application holds
- * activation, since only a present can claim it. Rendering into a container that is not shown waits
- * for nothing, and a window that never becomes readable within `windowActivationTimeout` throws an
- * error naming the condition that failed rather than resolving with unreadable platform state. A
- * tree mounted into a container that sits outside every toplevel, or inside a window that is not
- * visible, is out of reach of a pointer and a keyboard, so every `userEvent` helper aimed at it
- * rejects after `actionabilityTimeout` naming that condition, and `fireEvent` drives it instead.
+ * Renders React into native widgets and returns queries, debug helpers, and lifecycle controls.
  *
- * @param element The React element to render.
- * @param options Optional container, wrapper, custom queries, and other render settings.
- * @returns A render result with bound queries, debug helpers, and lifecycle controls.
- * @throws When the window the tree is shown in is not laid out and activated in time.
+ * @remarks
+ * Without a container, creates and presents an 800 by 600 harness window, which the tree sees as its
+ * parent window. The rendered widgets stack in a vertical box at their natural heights, so only those
+ * that expand fill the window. The window grows to fit them up to 32,767 pixels tall and clips them
+ * beyond that, because GTK's cairo renderer crashes on a taller window. Windows the tree opens over
+ * it, such as an Adwaita dialog rendered on its own, are shown again after it, so the topmost one is
+ * active as in a running application. Initially focused editables keep their text unselected, with
+ * the caret at the end. Carets do not blink, so a focused editable does not keep the display
+ * redrawing and GLib idle callbacks still run.
+ *
+ * Waits for layout and activation before resolving, so focus and other platform state can be
+ * read immediately. A new harness waits for its topmost window's activation; a caller-owned or rendered
+ * window waits for application activation, since only presentation can claim it. Either wait also ends
+ * once the compositor maps the window without activating it, as it does a layer surface that takes no
+ * keyboard focus. A container that is not shown requires no activation wait.
+ *
+ * Widgets outside all toplevels or inside a hidden window cannot receive pointer or keyboard
+ * input. `userEvent` rejects after `actionabilityTimeout`; use `fireEvent` to drive them directly.
+ *
+ * Errors an error boundary catches go to `onCaughtError` and do not fail the test. An error no boundary
+ * catches rejects this render, or the next rerender, unmount or cleanup, with that error.
+ *
+ * @param element React element to render.
+ * @param options Container, wrapper, custom queries, and render settings.
+ * @returns Bound queries, debug helpers, and rerender/unmount controls.
+ * @throws If a shown window is not laid out and activated within `windowActivationTimeout`, or the tree
+ * throws an error no boundary catches.
  */
 const render = async <Q extends QueryMap = Record<never, never>>(
     element: ReactNode,
     options?: RenderOptions<Q>,
 ): Promise<RenderResult<Q>> => {
-    installErrorHandler();
-    applyEnableAnimations(options?.areAnimationsEnabled === true);
+    applyDisplaySettings(options?.areAnimationsEnabled === true);
     const baseElement: Container = options?.baseElement ?? TOPLEVELS;
     const Wrapper = options?.wrapper;
     const resolved = resolveContainer(options?.container);
 
-    const root = createReconcilerRoot({
-        containerInfo: resolved.containerInfo,
-        ...renderErrorHandlers(options),
-    });
+    const errors: RenderErrorState = { lastError: null };
+    const root = createRoot(resolved.containerInfo, renderErrorHandlers(errors, options));
 
-    const active: ActiveRender = { root, window: resolved.window };
+    const active: ActiveRender = { root, window: resolved.window, errors, application: null };
     activeRenders.add(active);
     addToCleanupQueue(disposeAllActiveRenders);
     addToCleanupQueue(clearScreen);
     addToCleanupQueue(resetClipboard);
+    addToCleanupQueue(resetUserEventState);
 
     const wrap = (node: ReactNode): ReactNode => {
         const wrapped = Wrapper ? <Wrapper>{node}</Wrapper> : node;
+        const hosted =
+            resolved.window === null ? (
+                wrapped
+            ) : (
+                <ParentWindowContext.Provider value={resolved.window}>{wrapped}</ParentWindowContext.Provider>
+            );
 
-        return options?.isReactStrictMode ? <StrictMode>{wrapped}</StrictMode> : wrapped;
+        return options?.isReactStrictMode ? <StrictMode>{hosted}</StrictMode> : hosted;
     };
 
-    await update(wrap(element), root);
-    presentHarnessWindow(resolved.window);
+    const previousApplication = Gio.Application.getDefault();
+
+    try {
+        await flushRender(active, () => {
+            root.render(wrap(element));
+        });
+    } finally {
+        const application = Gio.Application.getDefault();
+        active.application = application === previousApplication ? null : application;
+    }
+
+    const transients = presentHarnessWindow(resolved.window);
     await settleRender(resolved, options?.container, "render");
+    await settleWindow(realizedWindow(presentHarnessTransients(transients)), findPresentedWindowFailure, "render");
     const container = resolveResultContainer(resolved, options?.container, baseElement);
 
     const result: RenderResult<Q> = {
@@ -265,7 +284,9 @@ const render = async <Q extends QueryMap = Record<never, never>>(
             await disposeActiveRender(active);
         },
         rerender: async (newElement: ReactNode) => {
-            await update(wrap(newElement), root);
+            await flushRender(active, () => {
+                root.render(wrap(newElement));
+            });
             await settleRender(resolved, options?.container, "rerender");
         },
         debug: (element: Container | Container[] = baseElement, debugOptions?: PrettyWidgetOptions) => {
@@ -274,7 +295,7 @@ const render = async <Q extends QueryMap = Record<never, never>>(
         logRoles: () => {
             logRoles(baseElement);
         },
-        screenshot: (screenshotOptions?: ScreenshotOptions) => captureScreen(screenshotOptions),
+        screenshot: captureScreen,
     };
 
     setScreen(result);
@@ -283,8 +304,9 @@ const render = async <Q extends QueryMap = Record<never, never>>(
 };
 
 /**
- * Unmounts every active render and runs all registered cleanup callbacks,
- * resetting the screen and clipboard. Called automatically after each test.
+ * Unmounts every active render, quits the applications those renders started, and runs all
+ * registered cleanup callbacks, resetting the screen, the clipboard and the input the default `userEvent` still holds.
+ * Called automatically after each test.
  */
 const cleanup = async (): Promise<void> => {
     await runCleanup();

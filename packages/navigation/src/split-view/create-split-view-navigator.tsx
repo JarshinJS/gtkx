@@ -48,6 +48,7 @@ const createSplitViewScreen: StaticScreenFactory<SplitViewTypeBag> = createScree
 /** Renders the screens of a {@link createSplitViewNavigator} in an `AdwNavigationSplitView`. */
 function SplitViewNavigator({
     collapsed,
+    collapseCondition,
     contentPlaceholder,
     sidebarPosition,
     minSidebarWidth,
@@ -56,7 +57,7 @@ function SplitViewNavigator({
     popOnEscape,
     ...options
 }: SplitViewNavigatorProps): ReactNode {
-    const { state, describe, descriptors, navigation, NavigationContent } = useNavigationBuilder<
+    const { state, describe, descriptors, navigation, render } = useNavigationBuilder<
         StackNavigationState<ParamListBase>,
         StackRouterOptions,
         StackActionHelpers<ParamListBase>,
@@ -64,22 +65,21 @@ function SplitViewNavigator({
         SplitViewNavigationEventMap
     >(splitViewRouter, options);
 
-    return (
-        <NavigationContent>
-            <SplitView
-                state={state}
-                navigation={navigation}
-                descriptors={descriptors}
-                describe={describe}
-                collapsed={collapsed}
-                contentPlaceholder={contentPlaceholder}
-                sidebarPosition={sidebarPosition}
-                minSidebarWidth={minSidebarWidth}
-                maxSidebarWidth={maxSidebarWidth}
-                sidebarWidthFraction={sidebarWidthFraction}
-                popOnEscape={popOnEscape}
-            />
-        </NavigationContent>
+    return render(
+        <SplitView
+            state={state}
+            navigation={navigation}
+            descriptors={descriptors}
+            describe={describe}
+            collapsed={collapsed}
+            collapseCondition={collapseCondition}
+            contentPlaceholder={contentPlaceholder}
+            sidebarPosition={sidebarPosition}
+            minSidebarWidth={minSidebarWidth}
+            maxSidebarWidth={maxSidebarWidth}
+            sidebarWidthFraction={sidebarWidthFraction}
+            popOnEscape={popOnEscape}
+        />,
     );
 }
 
@@ -91,7 +91,20 @@ function createSplitViewNavigator<
     const ParamList extends ParamListBase,
     const NavigatorID extends string | undefined = string | undefined,
     const TypeBag extends NavigatorTypeBagBase = SplitViewTypeBag<ParamList, NavigatorID>,
-    const Config extends StaticConfig<TypeBag> | undefined = undefined,
+>(): TypedNavigator<TypeBag, undefined>;
+/**
+ * Creates a master/detail navigator rendered with `AdwNavigationSplitView`: the first screen fills the sidebar
+ * pane, the rest are a stack in the content pane, and a narrow window collapses the two into one.
+ */
+function createSplitViewNavigator<
+    const ParamList extends ParamListBase,
+    const NavigatorID extends string | undefined = string | undefined,
+    const TypeBag extends NavigatorTypeBagBase = SplitViewTypeBag<ParamList, NavigatorID>,
+    const Config extends StaticConfig<TypeBag> = StaticConfig<TypeBag>,
+>(config: Config): TypedNavigator<TypeBag, Config>;
+function createSplitViewNavigator<
+    const TypeBag extends NavigatorTypeBagBase,
+    const Config extends StaticConfig<TypeBag> | undefined,
 >(config?: Config): TypedNavigator<TypeBag, Config> {
     return createNavigatorFactory(SplitViewNavigator)(config) as TypedNavigator<TypeBag, Config>;
 }

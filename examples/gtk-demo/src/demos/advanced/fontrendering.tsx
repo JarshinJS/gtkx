@@ -19,6 +19,7 @@ import * as PangoCairo from "@gtkx/gi/pangocairo";
 import {
     GtkBox,
     GtkButton,
+    GtkCallbackAction,
     GtkCheckButton,
     GtkDrawingArea,
     GtkEntry,
@@ -32,6 +33,7 @@ import {
     GtkSeparator,
     GtkShortcut,
     GtkShortcutController,
+    GtkShortcutTrigger,
     GtkToggleButton,
 } from "@gtkx/jsx/gtk";
 import { createContext, type RefObject, useContext, useEffect, useRef, useState } from "react";
@@ -173,6 +175,7 @@ const PANGO_SCALE = 1024;
 const DEFAULT_TEXT = "Fonts render";
 const ZWNJ = "‌";
 const ANIMATION_DURATION_US = 500_000;
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const FontRenderingContext = createContext<FontRenderingContextValue | null>(null);
 
 const hintStyleOptions = [
@@ -188,7 +191,7 @@ const fontRenderingDemo: Demo = {
     description:
         "Demonstrates various aspects of font rendering, such as hinting, antialiasing and grid " +
         "alignment.\n\nThe demo lets you explore font rendering options interactively to get a feeling for " +
-        "they affect the shape and positioning of the glyphs.",
+        "how they affect the shape and positioning of the glyphs.",
     keywords: [],
     component: FontRenderingDemo,
     titlebar: FontRenderingTitlebar,
@@ -265,30 +268,38 @@ const createTextLayout = (context: Pango.Context, fontDesc: Pango.FontDescriptio
 
 const repeatedGlyphText = (ch: string): string => `${ch}${ZWNJ}${ch}${ZWNJ}${ch}${ZWNJ}${ch}`;
 
-const setupGridLayout = (
+const createGridLayout = (
     context: Pango.Context,
     fontDesc: Pango.FontDescription,
     text: string,
-): { logicalRect: Pango.Rectangle; ch: string; iter: Pango.LayoutIter } | null => {
-    let ch = text[0] ?? " ";
-    const layout = createTextLayout(context, fontDesc, repeatedGlyphText(ch));
-    let [, logicalRect] = layout.getPixelExtents();
-    const iter = layout.getIter();
-    const glyphItem = iter.getRun();
+): { layout: Pango.Layout; logicalRect: Pango.Rectangle; glyphs: Pango.GlyphString; ch: string } | null => {
+    const build = (ch: string) => {
+        const layout = createTextLayout(context, fontDesc, repeatedGlyphText(ch));
+        const glyphs = layout.getIter().getRun()?.glyphs;
 
-    if (!glyphItem?.glyphs) {
+        return glyphs ? { layout, glyphs } : null;
+    };
+
+    let ch = graphemeSegmenter.segment(text).containing(0)?.segment ?? " ";
+    let result = build(ch);
+
+    if (!result) {
         return null;
     }
 
-    if (glyphItem.glyphs.numGlyphs < 8) {
+    if (result.glyphs.numGlyphs < 8) {
         ch = "a";
-        layout.setText(repeatedGlyphText(ch), -1);
-        [, logicalRect] = layout.getPixelExtents();
+        result = build(ch);
+
+        if (!result) {
+            return null;
+        }
     }
 
-    enlargeGlyphWidths(glyphItem.glyphs);
+    const [, logicalRect] = result.layout.getPixelExtents();
+    enlargeGlyphWidths(result.glyphs);
 
-    return { logicalRect, ch, iter };
+    return { ...result, logicalRect, ch };
 };
 
 const withMeasurementContext = <T,>(inputs: MeasurementInputs, body: (pangoContext: Pango.Context) => T): T => {
@@ -323,7 +334,7 @@ const measureTextSurface = (inputs: MeasurementInputs): { width: number; height:
 
 const measureGridSurface = (inputs: MeasurementInputs): { width: number; height: number } => {
     const result = withMeasurementContext(inputs, (pangoContext) => {
-        const layoutSetup = setupGridLayout(pangoContext, inputs.fontDesc, inputs.text);
+        const layoutSetup = createGridLayout(pangoContext, inputs.fontDesc, inputs.text);
 
         if (!layoutSetup) {
             return null;
@@ -344,7 +355,7 @@ const measureGridSurface = (inputs: MeasurementInputs): { width: number; height:
     return { width: result.width * inputs.scale, height: result.height * inputs.scale };
 };
 
-const renderSmallSurface = ({
+const didRenderSmallSurface = ({
     small,
     fontOptions,
     fontDesc,
@@ -356,39 +367,31 @@ const renderSmallSurface = ({
     fontDesc: Pango.FontDescription;
     ch: string;
     shouldHintMetrics: boolean;
-}): { iter: Pango.LayoutIter } | null => {
+}): boolean => {
     const { cr: smallCr, pangoContext: smallCtx } = createFontContext({
         surface: small,
         fontOptions,
         shouldHintMetrics,
     });
 
-    const smallLayout = createTextLayout(smallCtx, fontDesc, repeatedGlyphText(ch));
-    let [, smallLogical] = smallLayout.getPixelExtents();
-    const smallIter = smallLayout.getIter();
-    const smallGlyphItem = smallIter.getRun();
+    const gridLayout = createGridLayout(smallCtx, fontDesc, ch);
 
-    if (!smallGlyphItem?.glyphs) {
-        return null;
+    if (!gridLayout) {
+        return false;
     }
 
-    if (smallGlyphItem.glyphs.numGlyphs < 8) {
-        smallLayout.setText(repeatedGlyphText("a"), -1);
-        [, smallLogical] = smallLayout.getPixelExtents();
-    }
-
-    enlargeGlyphWidths(smallGlyphItem.glyphs);
+    const { layout, logicalRect, glyphs } = gridLayout;
     smallCr.setSourceRgb(1, 1, 1);
     smallCr.paint();
     smallCr.setSourceRgb(0, 0, 0);
 
     for (let j = 0; j < 4; j++) {
-        applyGlyphOffsets(smallGlyphItem.glyphs, j);
-        smallCr.moveTo(0, j * smallLogical.height);
-        PangoCairo.showLayout(smallCr, smallLayout);
+        applyGlyphOffsets(glyphs, j);
+        smallCr.moveTo(0, j * logicalRect.height);
+        PangoCairo.showLayout(smallCr, layout);
     }
 
-    return { iter: smallIter };
+    return true;
 };
 
 const paintSmallSurface = ({
@@ -439,11 +442,7 @@ function useFontRenderingState() {
 
     const pixelAlphaRef = useRef(1);
     const outlineAlphaRef = useRef(0);
-    const drawingAreaRef = useRef<Gtk.DrawingArea | null>(null);
-
-    const setDrawingArea = (node: Gtk.DrawingArea | null) => {
-        drawingAreaRef.current = node;
-    };
+    const [drawingArea, setDrawingArea] = useState<Gtk.DrawingArea | null>(null);
 
     return {
         mode,
@@ -464,7 +463,7 @@ function useFontRenderingState() {
         setOverlays,
         pixelAlphaRef,
         outlineAlphaRef,
-        drawingAreaRef,
+        drawingArea,
         setDrawingArea,
     };
 }
@@ -566,12 +565,12 @@ const advanceOverlayAnimation = ({
 };
 
 function useOverlayAnimation(state: FontRenderingState) {
-    const { overlays, pixelAlphaRef, outlineAlphaRef, drawingAreaRef } = state;
+    const { overlays, pixelAlphaRef, outlineAlphaRef, drawingArea } = state;
     const animationRef = useRef<OverlayAnimation | null>(null);
     const [isAnimating, setIsAnimating] = useState(false);
 
     useEffect(() => {
-        if (!drawingAreaRef.current) {
+        if (!drawingArea) {
             return;
         }
 
@@ -583,9 +582,9 @@ function useOverlayAnimation(state: FontRenderingState) {
             animationRef,
             setIsAnimating,
         });
-    }, [overlays.shouldShowPixels, overlays.shouldShowOutlines, pixelAlphaRef, outlineAlphaRef, drawingAreaRef]);
+    }, [overlays.shouldShowPixels, overlays.shouldShowOutlines, pixelAlphaRef, outlineAlphaRef, drawingArea]);
 
-    useTickCallback(isAnimating ? drawingAreaRef : null, (widget, frameClock) =>
+    useTickCallback(isAnimating ? drawingArea : null, (widget, frameClock) =>
         advanceOverlayAnimation({
             widget,
             frameClock,
@@ -593,7 +592,8 @@ function useOverlayAnimation(state: FontRenderingState) {
             pixelAlphaRef,
             outlineAlphaRef,
             setIsAnimating,
-        }));
+        }),
+    );
 }
 
 const drawSmallSurface = (ctx: DrawTextModeContext) => {
@@ -612,10 +612,6 @@ const drawSmallSurface = (ctx: DrawTextModeContext) => {
     smallCr.setSourceRgba(0, 0, 0, state.pixelAlphaRef.current);
     smallCr.translate(10, 10);
     PangoCairo.showLayout(smallCr, smallLayout);
-    PangoCairo.layoutPath(smallCr, smallLayout);
-    smallCr.save();
-    smallCr.newPath();
-    smallCr.restore();
     const scaledWidth = surfaceWidth * state.scale;
     const scaledHeight = surfaceHeight * state.scale;
     const offsetX = Math.max(0, Math.floor((ctx.width - scaledWidth) / 2));
@@ -760,6 +756,7 @@ const computeTextLayout = ({
         width: Math.ceil(inkRect.width / PANGO_SCALE),
         height: Math.ceil(inkRect.height / PANGO_SCALE),
     };
+    offscreen.finish();
 
     return { inkPixel, logicalRect, baseline, target };
 };
@@ -813,9 +810,11 @@ function useDrawGridMode(state: FontRenderingState) {
         const target = cr.getTarget();
         const tmpSurface = Surface.createSimilar(target, Content.COLOR_ALPHA, 1, 1);
         const { pangoContext } = createFontContext({ surface: tmpSurface, fontOptions, shouldHintMetrics });
-        const layoutSetup = setupGridLayout(pangoContext, fontDesc, text);
+        const layoutSetup = createGridLayout(pangoContext, fontDesc, text);
 
         if (!layoutSetup) {
+            tmpSurface.finish();
+
             return;
         }
 
@@ -823,9 +822,9 @@ function useDrawGridMode(state: FontRenderingState) {
         const surfaceWidth = Math.round((logicalRect.width * 3) / 2);
         const surfaceHeight = logicalRect.height * 4;
         const small = Surface.createSimilar(target, Content.COLOR_ALPHA, surfaceWidth, surfaceHeight);
-        const smallSetup = renderSmallSurface({ small, fontOptions, fontDesc, ch, shouldHintMetrics });
+        const didRender = didRenderSmallSurface({ small, fontOptions, fontDesc, ch, shouldHintMetrics });
 
-        if (!smallSetup) {
+        if (!didRender) {
             small.finish();
             tmpSurface.finish();
 
@@ -848,7 +847,7 @@ function FontRenderingTitlebar() {
     return (
         <GtkHeaderBar
             name="fontrendering-header"
-            titleWidget={(
+            titleWidget={
                 <GtkBox cssClasses={["linked"]}>
                     <GtkToggleButton
                         ref={setTextToggle}
@@ -871,7 +870,7 @@ function FontRenderingTitlebar() {
                         }}
                     />
                 </GtkBox>
-            )}
+            }
         />
     );
 }
@@ -902,6 +901,7 @@ const FontRenderingTextRow = ({ state }: { state: FontRenderingState }) => {
             <GtkGridLayoutChild column={2} row={0}>
                 <GtkEntry
                     name="entry"
+                    accessibleLabel="Text"
                     text={text}
                     onChanged={(entry) => {
                         setText(entry.getText());
@@ -916,6 +916,7 @@ const FontRenderingTextRow = ({ state }: { state: FontRenderingState }) => {
             <GtkGridLayoutChild column={2} row={1}>
                 <GtkFontDialogButton
                     name="font-button"
+                    accessibleLabel="Font"
                     fontDesc={fontDesc}
                     dialog={<GtkFontDialog />}
                     onNotifyFontDesc={(value) => {
@@ -956,15 +957,17 @@ const FontRenderingOverlayChecks = ({ state }: { state: FontRenderingState }) =>
 
 const FontRenderingHintControls = ({ state }: { state: FontRenderingState }) => {
     const { hintStyle, setHintStyle, isAntialiased, setIsAntialiased, shouldHintMetrics, setShouldHintMetrics } = state;
+    const [hintingDropdown, setHintingDropdown] = useState<Gtk.DropDown | null>(null);
 
     return (
         <>
             <GtkGridLayoutChild column={4} row={0} columnSpan={2}>
                 <GtkBox spacing={6}>
-                    <GtkLabel useUnderline cssClasses={["dim-label"]}>
+                    <GtkLabel useUnderline cssClasses={["dim-label"]} mnemonicWidget={hintingDropdown}>
                         _Hinting
                     </GtkLabel>
                     <DropDown
+                        ref={setHintingDropdown}
                         name="hinting"
                         valign={Gtk.Align.CENTER}
                         selectedId={hintStyleOptions.find((o) => o.value === hintStyle)?.id}
@@ -1031,6 +1034,7 @@ const FontRenderingZoomButtons = ({
                     halign={Gtk.Align.CENTER}
                     valign={Gtk.Align.CENTER}
                     accessibleLabel="Zoom in"
+                    tooltipText="Zoom in"
                 />
             </GtkGridLayoutChild>
             <GtkGridLayoutChild column={7} row={1}>
@@ -1043,6 +1047,7 @@ const FontRenderingZoomButtons = ({
                     halign={Gtk.Align.CENTER}
                     valign={Gtk.Align.CENTER}
                     accessibleLabel="Zoom out"
+                    tooltipText="Zoom out"
                 />
             </GtkGridLayoutChild>
         </>
@@ -1091,26 +1096,34 @@ function FontRenderingProvider({ children }: DemoProviderProps) {
 const FontRenderingZoomShortcuts = ({ zoomIn, zoomOut }: ZoomShortcutsProps) => (
     <GtkShortcutController
         scope={Gtk.ShortcutScope.MANAGED}
-        shortcuts={(
+        shortcuts={
             <>
                 <GtkShortcut
-                    trigger={Gtk.ShortcutTrigger.parseString("<Control>plus")}
-                    action={Gtk.CallbackAction.new(() => {
-                        zoomIn();
+                    trigger={<GtkShortcutTrigger accelerator="<Control>plus" />}
+                    action={
+                        <GtkCallbackAction
+                            callback={() => {
+                                zoomIn();
 
-                        return true;
-                    })}
+                                return true;
+                            }}
+                        />
+                    }
                 />
                 <GtkShortcut
-                    trigger={Gtk.ShortcutTrigger.parseString("<Control>minus")}
-                    action={Gtk.CallbackAction.new(() => {
-                        zoomOut();
+                    trigger={<GtkShortcutTrigger accelerator="<Control>minus" />}
+                    action={
+                        <GtkCallbackAction
+                            callback={() => {
+                                zoomOut();
 
-                        return true;
-                    })}
+                                return true;
+                            }}
+                        />
+                    }
                 />
             </>
-        )}
+        }
     />
 );
 

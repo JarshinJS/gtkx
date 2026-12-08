@@ -1,24 +1,27 @@
 import type * as Gtk from "@gtkx/gi/gtk";
 import { createLogger } from "@gtkx/utils";
 import { attachParsingErrorLogger, registerProviderForDefaultDisplay } from "./provider.js";
-import { hasNul, NUL_REASON, printableRule } from "./rule-text.js";
-import { containmentFailure } from "./self-contained.js";
 
 const log = createLogger("css");
 
-const unusableReason = (rule: string): string | null => (hasNul(rule) ? NUL_REASON : containmentFailure(rule));
-
 class StyleSheet {
-    private css = "";
+    private readonly priority: number;
+    private readonly sections: string[][] = [];
+    private readonly ownedSections: Map<string, string[]> = new Map();
+    private sharedSection: string[] | null = null;
     private provider: Gtk.CssProvider | null = null;
     private updateScheduled = false;
+
+    constructor(priority: number) {
+        this.priority = priority;
+    }
 
     private ensureProvider(): Gtk.CssProvider {
         if (this.provider) {
             return this.provider;
         }
 
-        const provider = registerProviderForDefaultDisplay();
+        const provider = registerProviderForDefaultDisplay({ priority: this.priority });
         this.provider = provider;
         attachParsingErrorLogger(provider, log, "CSS");
 
@@ -34,21 +37,47 @@ class StyleSheet {
 
         queueMicrotask(() => {
             this.updateScheduled = false;
-            this.ensureProvider().loadFromString(this.css);
+            this.ensureProvider().loadFromString(this.sections.flat().join("\n"));
         });
     }
 
-    insert(rule: string): void {
-        const reason = unusableReason(rule);
+    private appendSection(): string[] {
+        const section: string[] = [];
+        this.sections.push(section);
 
-        if (reason !== null) {
-            log.warn(`Dropped a malformed CSS rule that ${reason}: ${printableRule(rule)}`);
+        return section;
+    }
 
-            return;
+    private sectionFor(owner: string | undefined): string[] {
+        if (owner === undefined) {
+            this.sharedSection ??= this.appendSection();
+
+            return this.sharedSection;
         }
 
-        this.css += this.css.length > 0 ? `\n${rule}` : rule;
+        let section = this.ownedSections.get(owner);
+
+        if (section === undefined) {
+            section = this.appendSection();
+            this.ownedSections.set(owner, section);
+            this.sharedSection = null;
+        }
+
+        return section;
+    }
+
+    insert(rule: string, owner?: string): void {
+        this.sectionFor(owner).push(rule);
         this.scheduleUpdate();
+    }
+
+    clear(owner: string): void {
+        const section = this.ownedSections.get(owner);
+
+        if (section !== undefined) {
+            section.length = 0;
+            this.scheduleUpdate();
+        }
     }
 }
 

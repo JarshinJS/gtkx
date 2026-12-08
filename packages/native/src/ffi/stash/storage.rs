@@ -1,16 +1,17 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::c_void;
 
 use glib::translate::IntoGlib as _;
 
-use crate::handle::UnrefFn;
+use crate::handle::{Handle, RecordLease, UnrefFn};
 
 pub struct StashStorage {
     ptr: *mut c_void,
     data: StashData,
-    retained_handle: Option<crate::handle::Handle>,
-    resource_output: RefCell<Option<crate::handle::Handle>>,
     pending_transfer: Cell<Vec<PendingTransfer>>,
+    reference_owners: Vec<Handle>,
+    reference_leases: Vec<RecordLease>,
+    reference_extent: Option<usize>,
 }
 
 impl std::fmt::Debug for StashStorage {
@@ -23,7 +24,7 @@ impl std::fmt::Debug for StashStorage {
 }
 
 #[derive(Debug)]
-#[must_use = "a PendingTransfer owns memory and leaks unless it is stored or released"]
+#[must_use]
 pub struct PendingTransfer {
     ptr: *mut c_void,
     release: ReleaseKind,
@@ -34,7 +35,7 @@ pub enum ReleaseKind {
     GFree,
     ObjectUnref,
     BoxedFree(glib::Type),
-    Fundamental(UnrefFn),
+    Function(UnrefFn),
     StrFreeV,
     StringElements,
     HashTableUnref,
@@ -50,7 +51,13 @@ impl PendingTransfer {
         Self { ptr, release }
     }
 
-    pub fn release_now(self) {
+    pub fn disarm(mut self) {
+        self.ptr = std::ptr::null_mut();
+    }
+}
+
+impl Drop for PendingTransfer {
+    fn drop(&mut self) {
         if self.ptr.is_null() {
             return;
         }
@@ -65,7 +72,7 @@ impl PendingTransfer {
                 ReleaseKind::BoxedFree(type_) => {
                     glib::gobject_ffi::g_boxed_free(type_.into_glib(), self.ptr);
                 }
-                ReleaseKind::Fundamental(unref) => unref(self.ptr),
+                ReleaseKind::Function(unref) => unref(self.ptr),
                 ReleaseKind::StrFreeV => {
                     glib::ffi::g_strfreev(self.ptr.cast::<*mut std::ffi::c_char>());
                 }
@@ -190,7 +197,7 @@ pub fn build_list(ops: &ListOps, ptrs: &[*mut c_void]) -> *mut c_void {
 
 #[derive(Debug)]
 pub enum ListPayload {
-    Handles(Vec<crate::handle::Handle>),
+    Handles(Vec<Handle>),
     Strings {
         strings: Vec<std::ffi::CString>,
         items_duped: bool,
@@ -220,6 +227,7 @@ pub struct GPtrArrayData {
 #[derive(Debug)]
 pub enum StashData {
     Unit,
+    Handle(Handle),
     U8Vec(Vec<u8>),
     I8Vec(Vec<i8>),
     U16Vec(Vec<u16>),
@@ -231,7 +239,8 @@ pub enum StashData {
     F32Vec(Vec<f32>),
     F64Vec(Vec<f64>),
     StringArray(Vec<std::ffi::CString>, Vec<*mut c_void>),
-    ObjectArray(Vec<crate::handle::Handle>, Vec<*mut c_void>),
+    ObjectArray(Vec<Handle>, Vec<*mut c_void>),
+    NestedArray(Vec<super::Stash>, Vec<*mut c_void>),
     List(ListData),
     CString(std::ffi::CString),
     GArray(GArrayData),
@@ -239,38 +248,20 @@ pub enum StashData {
     GByteArray(Option<glib::ByteArray>),
     Buffer(Vec<u8>),
     PtrSlot(Vec<*mut c_void>, Option<Box<StashStorage>>),
-    StrV(glib::StrV),
-    HashTable,
-    CallerAllocation(CallerAllocation),
+    HashTable(HashTableData),
 }
 
-/// A zero-initialized `g_malloc`ed buffer handed to a callee that fills it in place, kept at
-/// malloc alignment so SIMD-aligned element types can be written into it, and freed on drop.
+/// A `GHashTable` built here and handed to a callee.
+///
+/// A callee that takes the table but not its contents — transfer container — steals the entries
+/// out of it without running the destroy notifies, so the keys and values allocated here stay
+/// this side's to free. `retained_entries` holds exactly those allocations, and is empty both
+/// when the table is only borrowed, where unreferencing it frees the entries through its destroy
+/// notifies, and when the callee takes the entries along with the table.
 #[derive(Debug)]
-pub struct CallerAllocation {
-    ptr: *mut c_void,
-    byte_len: usize,
-}
-
-impl CallerAllocation {
-    #[must_use]
-    pub fn zeroed(byte_len: usize) -> Self {
-        Self {
-            ptr: unsafe { glib::ffi::g_malloc0(byte_len) },
-            byte_len,
-        }
-    }
-
-    #[must_use]
-    pub fn ptr(&self) -> *mut c_void {
-        self.ptr
-    }
-}
-
-impl Drop for CallerAllocation {
-    fn drop(&mut self) {
-        unsafe { glib::ffi::g_free(self.ptr) };
-    }
+pub struct HashTableData {
+    pub owns_table: bool,
+    pub retained_entries: Vec<*mut c_void>,
 }
 
 impl StashStorage {
@@ -278,20 +269,33 @@ impl StashStorage {
         Self {
             ptr,
             data,
-            retained_handle: None,
-            resource_output: RefCell::new(None),
             pending_transfer: Cell::new(Vec::new()),
+            reference_owners: Vec::new(),
+            reference_leases: Vec::new(),
+            reference_extent: None,
         }
     }
 
-    pub(crate) fn retaining_handle(ptr: *mut c_void, handle: crate::handle::Handle) -> Self {
-        Self {
-            ptr,
-            data: StashData::Unit,
-            retained_handle: Some(handle),
-            resource_output: RefCell::new(None),
-            pending_transfer: Cell::new(Vec::new()),
+    pub(crate) fn with_reference_owner(
+        mut self,
+        owner: &Handle,
+        independent: bool,
+    ) -> anyhow::Result<Self> {
+        if let Some(lease) = owner.acquire_record_lease()? {
+            self.reference_leases.push(lease);
         }
+        let retained = if independent {
+            owner.retain_owned()?
+        } else {
+            owner.clone()
+        };
+        self.reference_owners.push(retained);
+        Ok(self)
+    }
+
+    pub(crate) fn with_reference_extent(mut self, byte_len: usize) -> Self {
+        self.reference_extent = Some(byte_len);
+        self
     }
 
     pub fn unit(ptr: *mut c_void) -> Self {
@@ -301,7 +305,7 @@ impl StashStorage {
     #[must_use]
     pub fn with_pending_transfer(self, ptr: *mut c_void, release: ReleaseKind) -> Self {
         let mut transfers = self.pending_transfer.take();
-        transfers.push(PendingTransfer { ptr, release });
+        transfers.push(PendingTransfer::new(ptr, release));
         self.pending_transfer.set(transfers);
         self
     }
@@ -315,10 +319,17 @@ impl StashStorage {
     }
 
     pub fn disarm_pending_transfer(&self) {
-        self.pending_transfer.set(Vec::new());
+        for pending in self.pending_transfer.take() {
+            pending.disarm();
+        }
 
         if let StashData::PtrSlot(_, Some(inner)) = &self.data {
             inner.disarm_pending_transfer();
+        }
+        if let StashData::NestedArray(items, _) = &self.data {
+            for item in items {
+                item.disarm_pending_transfer();
+            }
         }
     }
 
@@ -336,20 +347,11 @@ impl StashStorage {
         &self.data
     }
 
-    pub(crate) fn retained_handle(&self) -> Option<&crate::handle::Handle> {
-        self.retained_handle.as_ref()
-    }
-
-    pub(crate) fn set_resource_output(&self, handle: crate::handle::Handle) {
-        self.resource_output.replace(Some(handle));
-    }
-
-    pub(crate) fn resource_output(&self) -> Option<crate::handle::Handle> {
-        self.resource_output.borrow().clone()
-    }
-
     pub fn owns_element_buffer(&self) -> bool {
-        self.byte_len().is_some()
+        matches!(
+            self.data,
+            StashData::Handle(_) | StashData::NestedArray(_, _) | StashData::PtrSlot(_, _)
+        ) || self.byte_len().is_some()
     }
 
     pub fn byte_len(&self) -> Option<usize> {
@@ -364,23 +366,49 @@ impl StashStorage {
             StashData::I64Vec(v) => Some(size_of_val(v.as_slice())),
             StashData::F32Vec(v) => Some(size_of_val(v.as_slice())),
             StashData::F64Vec(v) => Some(size_of_val(v.as_slice())),
-            StashData::CallerAllocation(allocation) => Some(allocation.byte_len),
             StashData::Unit
+            | StashData::Handle(_)
             | StashData::StringArray(_, _)
             | StashData::ObjectArray(_, _)
+            | StashData::NestedArray(_, _)
             | StashData::List(_)
             | StashData::CString(_)
             | StashData::GArray(_)
             | StashData::GPtrArray(_)
             | StashData::GByteArray(_)
             | StashData::PtrSlot(_, _)
-            | StashData::StrV(_)
-            | StashData::HashTable => None,
+            | StashData::HashTable(_) => self.reference_extent,
         }
     }
 }
 
 impl StashStorage {
+    fn free_hashtable(&self, data: &HashTableData) {
+        for entry in &data.retained_entries {
+            if !entry.is_null() {
+                unsafe { glib::ffi::g_free(*entry) };
+            }
+        }
+        if data.owns_table && !self.ptr.is_null() {
+            unsafe {
+                glib::ffi::g_hash_table_unref(self.ptr.cast::<glib::ffi::GHashTable>());
+            }
+        }
+    }
+
+    fn free_list(data: &ListData) {
+        if !data.should_free || data.ptr.is_null() {
+            return;
+        }
+        let free = match &data.payload {
+            ListPayload::Strings {
+                items_duped: true, ..
+            } => data.ops.free_full,
+            ListPayload::Handles(_) | ListPayload::Strings { .. } => data.ops.free,
+        };
+        unsafe { free(data.ptr) };
+    }
+
     fn free_garray(data: &GArrayData) {
         if data.should_free && !data.ptr.is_null() {
             unsafe { glib::ffi::g_array_unref(data.ptr) };
@@ -396,32 +424,15 @@ impl StashStorage {
 
 impl Drop for StashStorage {
     fn drop(&mut self) {
-        for pending in self.pending_transfer.take() {
-            pending.release_now();
-        }
+        drop(self.pending_transfer.take());
         match &self.data {
-            StashData::HashTable => {
-                if !self.ptr.is_null() {
-                    unsafe {
-                        glib::ffi::g_hash_table_unref(self.ptr.cast::<glib::ffi::GHashTable>());
-                    }
-                }
-            }
-            StashData::List(data) => {
-                if data.should_free && !data.ptr.is_null() {
-                    let free = match &data.payload {
-                        ListPayload::Strings {
-                            items_duped: true, ..
-                        } => data.ops.free_full,
-                        ListPayload::Handles(_) | ListPayload::Strings { .. } => data.ops.free,
-                    };
-                    unsafe { free(data.ptr) };
-                }
-            }
+            StashData::HashTable(data) => self.free_hashtable(data),
+            StashData::List(data) => Self::free_list(data),
             StashData::GArray(data) => Self::free_garray(data),
             StashData::GPtrArray(data) => Self::free_gptrarray(data),
             StashData::GByteArray(_)
             | StashData::Unit
+            | StashData::Handle(_)
             | StashData::U8Vec(_)
             | StashData::I8Vec(_)
             | StashData::U16Vec(_)
@@ -434,11 +445,10 @@ impl Drop for StashStorage {
             | StashData::F64Vec(_)
             | StashData::StringArray(_, _)
             | StashData::ObjectArray(_, _)
+            | StashData::NestedArray(_, _)
             | StashData::CString(_)
             | StashData::Buffer(_)
-            | StashData::PtrSlot(_, _)
-            | StashData::StrV(_)
-            | StashData::CallerAllocation(_) => {}
+            | StashData::PtrSlot(_, _) => {}
         }
     }
 }

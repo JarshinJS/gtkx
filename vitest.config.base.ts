@@ -1,26 +1,28 @@
-import { availableParallelism } from "node:os";
-import { defineConfig } from "vitest/config";
+import { existsSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { defineConfig, type Plugin } from "vitest/config";
+import { workspaceAliases } from "./scripts/resolve-workspace-aliases.js";
 
 const INLINE_DEPS: RegExp[] = [/@gtkx\/(?!native)/, /[/\\]\.gtkx[/\\]/];
-const CPUS_PER_WORKER = 4;
-const configuredWorkers = Number(process.env.GTKX_MAX_WORKERS);
-const defaultWorkers = Math.max(1, Math.floor(availableParallelism() / CPUS_PER_WORKER));
+const BINDINGS_LINK = fileURLToPath(new URL("node_modules/@gtkx/gi", import.meta.url));
 
-const maxWorkers = Number.isSafeInteger(configuredWorkers) && configuredWorkers > 0
-    ? configuredWorkers
-    : defaultWorkers;
+const bindingsCacheKey: Plugin = {
+    name: "gtkx:bindings-cache-key",
+    configureVitest({ defineCacheKeyGenerator }) {
+        const generation = existsSync(BINDINGS_LINK) ? realpathSync(BINDINGS_LINK) : "";
+        defineCacheKeyGenerator(() => generation);
+    },
+};
 
 const sourceResolveConfig = defineConfig({
-    ssr: {
-        resolve: {
-            conditions: ["source", "module", "node", "development|production"],
-        },
+    plugins: [bindingsCacheKey],
+    resolve: {
+        alias: [...workspaceAliases].map(([specifier, replacement]) => ({
+            find: new RegExp(`^${RegExp.escape(specifier)}$`),
+            replacement,
+        })),
     },
     test: {
-        maxWorkers,
-        env: {
-            G_DEBUG: "fatal-criticals",
-        },
         server: {
             deps: {
                 inline: INLINE_DEPS,

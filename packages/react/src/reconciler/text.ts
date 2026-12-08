@@ -1,10 +1,11 @@
+import { defaultPropName } from "@gtkx/config/elements";
 import type * as GObject from "@gtkx/gi/gobject";
 import * as Gdk from "@gtkx/gi/gdk";
 import * as Gtk from "@gtkx/gi/gtk";
 import { drain, indexBeforeOrEnd } from "@gtkx/utils";
 import type { ContentChild, ContentKind, ElementNode, ParentNode, TextNode } from "./node.js";
 import type { Props } from "./registry.js";
-import { ELEMENT_KIND, TEXT_KIND } from "./node.js";
+import { ELEMENT_KIND, isUncommitted, TEXT_KIND } from "./node.js";
 import { applyMutation } from "./signals.js";
 
 type OffsetResult = { wasFound: boolean; offset: number };
@@ -12,29 +13,33 @@ type OffsetResult = { wasFound: boolean; offset: number };
 type BufferBuild = {
     buffer: Gtk.TextBuffer;
     view: Gtk.TextView | null;
+    offset: number;
     marks: { node: ElementNode; offset: number }[];
 };
 
 const dirtyHosts: Set<ElementNode> = new Set();
 const tagTables: WeakMap<object, Gtk.TextTagTable> = new WeakMap();
+const placedAnchors: WeakSet<Gtk.TextChildAnchor> = new WeakSet();
 const TEXT_CONTENT_KINDS: Set<string> = new Set(["label", "buffer", "tag"]);
 const PAINTABLE_PROP = "paintable";
 const TEXT_PROP = "text";
+const BUFFER_TEXT_PROPS = [TEXT_PROP, defaultPropName(TEXT_PROP)];
 
-const CONTENT_MIX_RULES: { kind: ContentKind; prop: string; message: string }[] = [
+const CONTENT_MIX_RULES: { kind: ContentKind; props: string[]; message: string }[] = [
     {
         kind: "label",
-        prop: "label",
+        props: ["label"],
         message: "<GtkLabel> cannot mix a `label` prop with text children; use one or the other",
     },
     {
         kind: "buffer",
-        prop: "text",
-        message: "<GtkTextBuffer> cannot mix a `text` prop with content children; use one or the other",
+        props: BUFFER_TEXT_PROPS,
+        message:
+            "<GtkTextBuffer> cannot mix a `text` or `defaultText` prop with content children; use one or the other",
     },
     {
         kind: "anchor",
-        prop: PAINTABLE_PROP,
+        props: [PAINTABLE_PROP],
         message: "<GtkTextChildAnchor> cannot mix a `paintable` prop with a child widget; use one or the other",
     },
 ];
@@ -58,6 +63,34 @@ const currentText = (object: GObject.Object): string | null => {
 
 const hasSameText = (object: GObject.Object, prop: string, value: unknown): boolean =>
     prop === TEXT_PROP && typeof value === "string" && currentText(object) === value;
+
+/** Runs `write`, which replaces the text `editable` shows, keeping its cursor and selection within the text it then holds. */
+const keepingEditableSelection = (editable: Gtk.Editable, write: () => void): void => {
+    const cursor = editable.cursorPosition;
+    const bound = editable.selectionBound;
+    write();
+    const length = charLength(editable.text);
+    editable.selectRegion(Math.min(bound, length), Math.min(cursor, length));
+};
+
+/** Writes `text` to `editable`, keeping its cursor and selection within the text it then holds. */
+const writeEditableText = (editable: Gtk.Editable, text: string): void => {
+    keepingEditableSelection(editable, () => {
+        editable.text = text;
+    });
+};
+
+/** Runs `write`, which replaces the text of `buffer`, keeping its cursor and selection within the text it then holds. */
+const keepingBufferSelection = (buffer: Gtk.TextBuffer, write: () => void): void => {
+    const cursor = buffer.cursorPosition;
+    const bound = buffer.getIterAtMark(buffer.getSelectionBound()).getOffset();
+    write();
+    const length = buffer.getCharCount();
+    buffer.selectRange(
+        buffer.getIterAtOffset(Math.min(cursor, length)),
+        buffer.getIterAtOffset(Math.min(bound, length)),
+    );
+};
 
 const contentTextLength = (node: ContentChild): number => {
     if (node.kind === TEXT_KIND) {
@@ -120,7 +153,7 @@ const enclosingTagNodes = (node: TextNode): ElementNode[] => {
 const textRestrictionError = (text: string): Error =>
     new Error(
         "Text strings must be rendered within a <GtkLabel> or <GtkTextBuffer> element; " +
-        `received ${JSON.stringify(text)}`,
+            `received ${JSON.stringify(text)}`,
     );
 
 const canAcceptText = (host: ElementNode): boolean =>
@@ -147,21 +180,53 @@ const getRootHost = (node: ElementNode): ElementNode | null => {
     return null;
 };
 
+/** Queues the text of the host that holds `host` for the end of the commit, once React has committed that host. */
 const markTextDirty = (host: ElementNode): void => {
     const root = getRootHost(host);
 
-    if (root !== null) {
+    if (root !== null && !isUncommitted(root)) {
         dirtyHosts.add(root);
     }
 };
 
 const enclosingHost = (node: TextNode): ElementNode | null => mapElementParent(node.parent, getRootHost);
 
+const holdsPlacedAnchor = (node: ContentChild): boolean => {
+    if (node.kind === TEXT_KIND) {
+        return false;
+    }
+
+    if (node.contentKind === "tag") {
+        return node.content.some(holdsPlacedAnchor);
+    }
+
+    return node.object instanceof Gtk.TextChildAnchor && placedAnchors.has(node.object);
+};
+
+/** Throws when moving `child`, already in `content`, before `before` carries an anchor in the buffer past another. */
+const validateAnchorMove = (content: ContentChild[], child: ContentChild, before: ContentChild | null): void => {
+    if (!holdsPlacedAnchor(child)) {
+        return;
+    }
+
+    const from = content.indexOf(child);
+    const to = indexBeforeOrEnd(content, before, (item, target) => item === target);
+    const passed = to > from ? content.slice(from + 1, to) : content.slice(to, from);
+
+    if (passed.some(holdsPlacedAnchor)) {
+        throw new Error(
+            "<GtkTextChildAnchor> cannot move past another anchor in its buffer; " +
+                "give the anchor that moves a new key so it is created anew",
+        );
+    }
+};
+
 const addContent = (host: ElementNode, child: ContentChild, before: ContentChild | null): void => {
     const content = host.content;
     const existing = content.indexOf(child);
 
     if (existing !== -1) {
+        validateAnchorMove(content, child, before);
         content.splice(existing, 1);
     }
 
@@ -175,11 +240,27 @@ const addContent = (host: ElementNode, child: ContentChild, before: ContentChild
     markTextDirty(host);
 };
 
+const releaseAnchoredWidget = (node: ContentChild): void => {
+    if (node.kind !== ELEMENT_KIND || !(node.object instanceof Gtk.Widget)) {
+        return;
+    }
+
+    const view = node.object.getParent();
+
+    if (view instanceof Gtk.TextView) {
+        view.remove(node.object);
+    }
+};
+
 const removeContent = (host: ElementNode, child: ContentChild): void => {
     const index = host.content.indexOf(child);
 
     if (index !== -1) {
         host.content.splice(index, 1);
+    }
+
+    if (host.contentKind === "anchor") {
+        releaseAnchoredWidget(child);
     }
 
     markTextDirty(host);
@@ -191,7 +272,7 @@ const validateContentMix = (node: ElementNode, props: Props): void => {
     }
 
     const violated = CONTENT_MIX_RULES.find(
-        (rule) => rule.kind === node.contentKind && props[rule.prop] !== undefined,
+        (rule) => rule.kind === node.contentKind && rule.props.some((prop) => props[prop] !== undefined),
     );
 
     if (violated !== undefined) {
@@ -214,6 +295,7 @@ const detachTag = (tag: Gtk.TextTag, table: Gtk.TextTagTable, name: string | nul
 
     if (existing !== null && existing !== tag) {
         table.remove(existing);
+        tagTables.delete(existing);
     }
 };
 
@@ -234,14 +316,54 @@ const ensureTag = (table: Gtk.TextTagTable, node: ElementNode): void => {
     tagTables.set(tag, table);
 };
 
+const releaseTag = (tag: Gtk.TextTag): void => {
+    const table = tagTables.get(tag);
+
+    if (table === undefined) {
+        return;
+    }
+
+    applyMutation(() => {
+        table.remove(tag);
+    });
+    tagTables.delete(tag);
+};
+
+const releaseMark = (mark: Gtk.TextMark): void => {
+    const buffer = mark.getBuffer();
+
+    if (buffer === null) {
+        return;
+    }
+
+    applyMutation(() => {
+        buffer.deleteMark(mark);
+    });
+};
+
+const releaseTextResource = (node: ElementNode): void => {
+    if (node.contentKind === "tag" && node.object instanceof Gtk.TextTag) {
+        releaseTag(node.object);
+    } else if (node.object instanceof Gtk.TextMark) {
+        releaseMark(node.object);
+    }
+};
+
+const buildIter = (build: BufferBuild): Gtk.TextIter => build.buffer.getIterAtOffset(build.offset);
+
+const insertText = (build: BufferBuild, text: string): void => {
+    build.buffer.insert(buildIter(build), text, -1);
+    build.offset += charLength(text);
+};
+
 const insertTag = (build: BufferBuild, node: ElementNode): void => {
-    const start = build.buffer.getCharCount();
+    const start = build.offset;
     insertContent(build, node.content);
     const tag = node.object;
 
     if (tag instanceof Gtk.TextTag) {
         ensureTag(build.buffer.getTagTable(), node);
-        build.buffer.applyTag(tag, build.buffer.getIterAtOffset(start), build.buffer.getEndIter());
+        build.buffer.applyTag(tag, build.buffer.getIterAtOffset(start), buildIter(build));
     }
 };
 
@@ -254,25 +376,52 @@ const contentPaintable = (node: ElementNode): Gdk.Paintable | null => {
 const isContentPaintableProp = (node: ElementNode, name: string): boolean =>
     name === PAINTABLE_PROP && node.contentKind === "anchor";
 
+/**
+ * Places `anchor` at the build position. GTK takes an anchor only once, so an anchor already in the buffer stays where
+ * it is and the old content before it is deleted. Returns false for an anchor GTK has deleted from the buffer.
+ */
+const placeAnchor = (build: BufferBuild, anchor: Gtk.TextChildAnchor): boolean => {
+    if (!placedAnchors.has(anchor)) {
+        build.buffer.insertChildAnchor(buildIter(build), anchor);
+        placedAnchors.add(anchor);
+
+        return true;
+    }
+
+    if (anchor.getDeleted()) {
+        return false;
+    }
+
+    build.buffer.delete(buildIter(build), build.buffer.getIterAtChildAnchor(anchor));
+
+    return true;
+};
+
 const insertAnchor = (build: BufferBuild, node: ElementNode): void => {
     const paintable = contentPaintable(node);
 
     if (paintable !== null) {
-        build.buffer.insertPaintable(build.buffer.getEndIter(), paintable);
+        build.buffer.insertPaintable(buildIter(build), paintable);
+        build.offset += 1;
 
         return;
     }
 
     const anchor = node.object;
 
-    if (!(anchor instanceof Gtk.TextChildAnchor)) {
+    if (!(anchor instanceof Gtk.TextChildAnchor) || !placeAnchor(build, anchor)) {
         return;
     }
 
-    build.buffer.insertChildAnchor(build.buffer.getEndIter(), anchor);
+    build.offset += 1;
     const child = node.content[0];
 
-    if (build.view !== null && child?.kind === ELEMENT_KIND && child.object instanceof Gtk.Widget) {
+    if (
+        build.view !== null &&
+        child?.kind === ELEMENT_KIND &&
+        child.object instanceof Gtk.Widget &&
+        child.object.getParent() === null
+    ) {
         build.view.addChildAtAnchor(child.object, anchor);
     }
 };
@@ -283,14 +432,14 @@ const insertElement = (build: BufferBuild, node: ElementNode): void => {
     } else if (node.contentKind === "anchor") {
         insertAnchor(build, node);
     } else {
-        build.marks.push({ node, offset: build.buffer.getCharCount() });
+        build.marks.push({ node, offset: build.offset });
     }
 };
 
 const insertContent = (build: BufferBuild, nodes: ContentChild[]): void => {
     for (const child of nodes) {
         if (child.kind === TEXT_KIND) {
-            build.buffer.insert(build.buffer.getEndIter(), child.text, -1);
+            insertText(build, child.text);
         } else {
             insertElement(build, child);
         }
@@ -316,14 +465,15 @@ const placeMark = (buffer: Gtk.TextBuffer, node: ElementNode, offset: number): v
 const rebuildBuffer = (node: ElementNode): void => {
     const buffer = node.object;
 
-    if (node.props.text !== undefined || !(buffer instanceof Gtk.TextBuffer)) {
+    if (BUFFER_TEXT_PROPS.some((prop) => node.props[prop] !== undefined) || !(buffer instanceof Gtk.TextBuffer)) {
         return;
     }
 
     applyMutation(() => {
-        buffer.setText("", -1);
-        const build: BufferBuild = { buffer, view: node.bufferView, marks: [] };
+        buffer.removeAllTags(buffer.getStartIter(), buffer.getEndIter());
+        const build: BufferBuild = { buffer, view: node.bufferView, offset: 0, marks: [] };
         insertContent(build, node.content);
+        buffer.delete(buildIter(build), buffer.getEndIter());
 
         for (const mark of build.marks) {
             placeMark(buffer, mark.node, mark.offset);
@@ -399,15 +549,20 @@ const didUpdateTextSurgically = (host: ElementNode, node: TextNode, oldText: str
 
 export {
     TEXT_PROP,
+    charLength,
     textRestrictionError,
     bufferText,
     hasSameText,
+    keepingBufferSelection,
+    keepingEditableSelection,
+    writeEditableText,
     canAcceptText,
     isContentPaintableProp,
     markTextDirty,
     enclosingHost,
     addContent,
     removeContent,
+    releaseTextResource,
     validateContentMix,
     flushTextHosts,
     didUpdateTextSurgically,

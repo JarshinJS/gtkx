@@ -1,174 +1,134 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/gtkx-org/gtkx/main/logo.svg" alt="GTKX" width="100" />
-</p>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gtkx-org/gtkx/main/website/public/logo-wordmark-dark.svg" />
+    <img src="https://raw.githubusercontent.com/gtkx-org/gtkx/main/website/public/logo-wordmark-light.svg" alt="GTKX" width="214" height="64" />
+  </picture>
+</h1>
 
-<h1 align="center">GTKX</h1>
-
 <p align="center">
-  The React framework for Linux, built on GTK.<br />
-  Write native GTK4 desktop applications with React and TypeScript.
-  Real GTK widgets, the GNOME stack, and standard web tooling.
+  The React framework for Linux<br />
+  Adwaita and GTK 4 widgets, TypeScript, and Node.js.
 </p>
 
 <p align="center">
   <a href="https://www.npmjs.com/package/create-gtkx"><img src="https://img.shields.io/npm/v/create-gtkx?color=cb3837&logo=npm&label=create-gtkx" alt="npm version" /></a>
   <a href="https://www.npmjs.com/package/create-gtkx"><img src="https://img.shields.io/npm/dm/create-gtkx?color=cb3837&logo=npm&label=downloads" alt="npm downloads" /></a>
-  <img src="https://img.shields.io/badge/node-%E2%89%A524-339933?logo=node.js&logoColor=white" alt="Node >= 24" />
+  <img src="https://img.shields.io/node/v/create-gtkx?color=339933&logo=node.js&logoColor=white&label=node" alt="Node.js version" />
   <a href="https://github.com/gtkx-org/gtkx/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-blue.svg" alt="License: MPL-2.0" /></a>
   <a href="https://github.com/gtkx-org/gtkx/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/gtkx-org/gtkx/ci.yml?branch=main&logo=github&label=CI" alt="CI status" /></a>
-  <img src="https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white" alt="TypeScript" />
 </p>
 
 <p align="center">
   <a href="https://gtkx.dev">Homepage</a> &middot;
   <a href="https://gtkx.dev/guide/getting-started">Documentation</a> &middot;
   <a href="https://github.com/gtkx-org/gtkx/tree/main/examples">Examples</a> &middot;
-  <a href="https://github.com/gtkx-org/gtkx/blob/main/CONTRIBUTING.md">Contributing</a>
+  <a href="https://gtkx.dev/contributing/">Contributing</a> &middot;
+  <a href="https://opencollective.com/gtkx">Sponsor</a>
 </p>
 
----
+GTKX brings the workflow of modern web development to native GTK and Adwaita apps: declarative UI with React, a dev server with Fast Refresh, native UI tests in Vitest, and Flatpak, Debian, RPM, and AppImage packaging. [Why GTKX](https://gtkx.dev/guide/why-gtkx) explains the approach, and [Comparisons](https://gtkx.dev/guide/why-gtkx#comparisons) sets it against GJS, node-gtk, React Native, gtk4-rs and Relm4, and Electron and Tauri.
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/gtkx-org/gtkx/main/examples/tutorial/assets/screenshot.png" alt="The Tasks app: an Adwaita window with a sidebar of smart views and colored lists on the left, and a boxed task list on the right." />
-</p>
+## Start an app
 
-<p align="center">
-  <em>The Tasks app you build in the <a href="https://gtkx.dev/tutorial/">tutorial</a>.</em>
-</p>
+GTKX 2.1 is the current stable release. To move a 1.x project, follow [Upgrading to 2.0](https://gtkx.dev/guide/upgrading-to-2); the [1.x documentation](https://gtkx.dev/v1/guide/getting-started) stays online.
 
-## Demo
+GTKX 2.1 requires Linux, Node.js 26.7 or later, GTK 4.20 or later, libadwaita 1.8 or later, and native development libraries. Follow [Getting Started](https://gtkx.dev/guide/getting-started) to install and check them before scaffolding:
 
-The intrinsic elements in this snippet render GTK4 widgets, and ordinary React hooks and events drive them:
+```sh
+npm create gtkx@latest my-app
+cd my-app
+npm run dev
+```
+
+The native addon ships prebuilt for x64 and arm64 glibc Linux. Building it from source requires Rust and the [workspace prerequisites](https://gtkx.dev/contributing/development).
+
+## Build with React
+
+GTKX renders native Adwaita and GTK widgets. Use React state and events to update them, Node.js for filesystem and network access, and npm packages that do not require a browser DOM.
+
+This is a complete entry point in a scaffolded app:
 
 ```tsx
-import * as Gtk from "@gtkx/gi/gtk";
-import { GtkApplication, GtkApplicationWindow, GtkBox, GtkButton, GtkLabel } from "@gtkx/jsx/gtk";
+import {
+  AdwApplication, AdwApplicationWindow,
+  AdwHeaderBar, AdwToolbarView,
+} from "@gtkx/jsx/adw";
+import { GtkLabel } from "@gtkx/jsx/gtk";
 import { createRoot, quit } from "@gtkx/react";
-import { useState } from "react";
-
-const Counter = () => {
-  const [count, setCount] = useState(0);
-
-  return (
-    <GtkApplicationWindow
-      title="Hello GTKX"
-      defaultWidth={400}
-      defaultHeight={300}
-      onCloseRequest={quit}
-    >
-      <GtkBox
-        orientation={Gtk.Orientation.VERTICAL}
-        spacing={20}
-        marginTop={40}
-        marginBottom={40}
-        marginStart={40}
-        marginEnd={40}
-        valign={Gtk.Align.CENTER}
-        halign={Gtk.Align.CENTER}
-      >
-        <GtkLabel cssClasses={["title-1"]}>Welcome to GTKX!</GtkLabel>
-        <GtkLabel cssClasses={["title-2"]}>{`Count: ${count}`}</GtkLabel>
-        <GtkButton
-          label="Increment"
-          onClicked={() => setCount((c) => c + 1)}
-          cssClasses={["suggested-action", "pill"]}
-        />
-      </GtkBox>
-    </GtkApplicationWindow>
-  );
-};
 
 const App = () => (
-  <GtkApplication>
-    <Counter />
-  </GtkApplication>
+  <AdwApplication>
+    <AdwApplicationWindow title="My App" onCloseRequest={quit}>
+      <AdwToolbarView top={<AdwHeaderBar />}>
+        <GtkLabel>Hello from GTKX</GtkLabel>
+      </AdwToolbarView>
+    </AdwApplicationWindow>
+  </AdwApplication>
 );
 
 createRoot().render(<App />);
 ```
 
-This is the [`hello-world`](https://github.com/gtkx-org/gtkx/tree/main/examples/hello-world) example, with `app.tsx` and `index.tsx` combined into a single snippet. `@gtkx/gi` and `@gtkx/jsx` are per-project bindings generated by the CLI, not packages you install from npm.
+The CLI generates `@gtkx/jsx` elements and `@gtkx/gi` bindings from your configured native libraries. These generated packages live in your app’s `node_modules`.
 
-## Why GTKX
+## Learn GTKX
 
-### A declarative layer for the GNOME stack
+<p align="center">
+  <img src="https://raw.githubusercontent.com/gtkx-org/gtkx/main/tutorial/assets/screenshot.png" alt="The Notes app: an Adwaita window with a list of notes on the left and a note rendered as Markdown on the right." />
+</p>
 
-GTK4 is mature, and GtkBuilder XML can lay out a static interface, but nothing re-renders that interface when your application state changes, and nothing hot-reloads it as you work. GTKX adds that missing layer, and the tooling around it, on top of the stack you already know:
+<p align="center">
+  <em>The Notes app you build in the <a href="https://gtkx.dev/tutorial/">tutorial</a>.</em>
+</p>
 
-- a React reconciler that exposes every GObject as a JSX element,
-- a CLI for scaffolding, development, and production builds,
-- a dev server with Fast Refresh that patches your running UI in place,
-- CSS-in-JS styling, React Spring animations, React Navigation stack, tab, drawer, and split view navigators, and high-level list, grid, and dialog components,
-- a Testing Library-style API for querying and driving your widgets in tests,
-- and a Model Context Protocol (MCP) server that exposes your live app to AI agents.
+- [Tutorial](https://gtkx.dev/tutorial/): build the Notes app, test it, and package it for distribution.
+- [Guides](https://gtkx.dev/guide/why-gtkx): forms, navigation, animation, styling, testing, and deployment.
+- [API reference](https://gtkx.dev/reference/): GTKX package exports. Widget props are documented in the generated `.gtkx/reference/` in your app.
+- [Examples](https://github.com/gtkx-org/gtkx/tree/main/examples): a counter, a WebKitGTK browser, ports of the GTK and libadwaita demos, spring animations, navigation, and Storybook stories.
 
-### The full GNOME API surface
+## Packages
 
-React Native and similar frameworks hide the native toolkit so one API can run everywhere. GTKX exposes it: GTK4, Adwaita, and any other GObject-Introspection library on your system. Linux-only by design.
+Apps created with `create-gtkx` already depend on the packages they need to run and test. Add libraries as your app needs them.
 
-### Why Node.js, and why generated bindings
+| Package                                   | Description                                                              |
+| ----------------------------------------- | ------------------------------------------------------------------------ |
+| **Apps**                                  |                                                                          |
+| [`create-gtkx`](packages/create-gtkx)     | Create native GTK and Adwaita apps with React and GTKX.                  |
+| [`@gtkx/react`](packages/react)           | React renderer for native GTK and Adwaita apps.                          |
+| [`@gtkx/cli`](packages/cli)               | Development and packaging commands for GTK apps built with GTKX.         |
+| [`@gtkx/config`](packages/config)         | Typed configuration for GTK apps built with GTKX.                        |
+| **Libraries**                             |                                                                          |
+| [`@gtkx/components`](packages/components) | GTK collection views, selection controls, and toasts for React.          |
+| [`@gtkx/css`](packages/css)               | CSS-in-JS styling for GTK widgets in GTKX.                               |
+| [`@gtkx/navigation`](packages/navigation) | React Navigation navigators for GTK and Adwaita apps.                    |
+| [`@gtkx/forms`](packages/forms)           | React Hook Form controls for GTK and Adwaita apps.                       |
+| [`@gtkx/animated`](packages/animated)     | React Spring animations for GTK widgets in GTKX.                         |
+| [`@gtkx/i18n`](packages/i18n)             | Gettext localization for GTK apps through react-i18next.                 |
+| [`@gtkx/cairo`](packages/cairo)           | Cairo drawing for GTK apps built with GTKX.                              |
+| [`@gtkx/gl`](packages/gl)                 | OpenGL 4.6 core bindings for GTK GL areas in GTKX.                       |
+| **Testing and tools**                     |                                                                          |
+| [`@gtkx/testing`](packages/testing)       | Test GTKX apps against real GTK widgets.                                 |
+| [`@gtkx/vitest`](packages/vitest)         | Vitest plugin that runs GTK tests in isolated headless displays.         |
+| [`@gtkx/storybook`](packages/storybook)   | Native Adwaita explorer for Storybook stories of GTKX components.        |
+| [`@gtkx/mcp`](packages/mcp)               | MCP server that inspects running GTKX apps and their generated bindings. |
+| **Bindings and internals**                |                                                                          |
+| [`@gtkx/codegen`](packages/codegen)       | Generate TypeScript and JSX bindings for GTK and GObject libraries.      |
+| [`@gtkx/runtime`](packages/runtime)       | Runtime for generated GTK and GObject Introspection bindings in GTKX.    |
+| [`@gtkx/native`](packages/native)         | Node.js addon that calls GTK and other C libraries for GTKX.             |
+| [`@gtkx/utils`](packages/utils)           | Shared Node.js utilities used by GTKX packages.                          |
 
-GTKX runs on Node.js, which puts native modules, the npm ecosystem, and the tooling built for Node.js APIs within reach. GJS is GNOME's own runtime, built on SpiderMonkey rather than V8; node-gtk runs on Node.js but is lightly maintained, on the older nan/V8 ABI rather than N-API, and still centered on GTK3. The [Why GTKX guide](https://gtkx.dev/guide/why-gtkx) covers what running on Node.js means day to day.
+## Contribute
 
-GTKX generates the TypeScript types and the native FFI calls from the same GObject-Introspection data, so the types cannot drift from the calls they back. Codegen covers the whole GTK4 and Adwaita surface.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the pull request rules, the [Code of Conduct](CODE_OF_CONDUCT.md), and the [security policy](SECURITY.md). Architecture and maintainer procedures are in the [contributor docs](https://gtkx.dev/contributing/).
 
-At runtime, the native Rust core calls straight into the system GTK4, Adwaita, and GLib libraries through libffi, without loading libgirepository at all.
+## Support GTKX
 
-## Quick start
+[Contribute through Open Collective](https://opencollective.com/gtkx) to help cover recurring costs. Our [funding plan](FUNDING.md) explains expenses, fees, and the operating reserve.
 
-GTKX is Linux-only and needs Node.js 24 or later. See [Requirements](#requirements).
+## Credits
 
-Scaffold a new app with the `create-gtkx` initializer:
-
-```sh
-npm create gtkx
-```
-
-The same command works with other package managers: `pnpm create gtkx` or `yarn create gtkx`.
-
-Then run your new app:
-
-```sh
-cd my-app
-npm run dev
-```
-
-To go further, follow the [tutorial](https://gtkx.dev/tutorial/).
-
-## Documentation
-
-The documentation at **[gtkx.dev](https://gtkx.dev)** includes a step-by-step tutorial that builds a complete GNOME app, from scaffolding to packaging and shipping, plus guides and a full API reference.
-
-**[Read the docs &rarr;](https://gtkx.dev/guide/why-gtkx)**
-
-## Requirements
-
-GTKX is Linux-only. You need:
-
-- Linux with the GTK4 (4.20 or later) and GLib development libraries, plus Adwaita (1.8 or later) once your project binds `Adw-1`
-- Node.js 24 or later
-
-The `@gtkx/native` addon ships prebuilt for x64 and arm64 glibc Linux; other targets need to build it from the GTKX repository, which requires a Rust toolchain.
-
-## Examples
-
-Explore the [example apps](https://github.com/gtkx-org/gtkx/tree/main/examples):
-
-- [`hello-world`](https://github.com/gtkx-org/gtkx/tree/main/examples/hello-world): the counter above.
-- [`gtk-demo`](https://github.com/gtkx-org/gtkx/tree/main/examples/gtk-demo): a React port of the official GTK4 widget showcase, covering lists, dialogs, gestures, CSS, and OpenGL.
-- [`browser`](https://github.com/gtkx-org/gtkx/tree/main/examples/browser): a WebKitWebView-based web browser.
-- [`animations`](https://github.com/gtkx-org/gtkx/tree/main/examples/animations): a tour of `@gtkx/animated`, React Spring animations driven by the GTK frame clock.
-- [`navigation`](https://github.com/gtkx-org/gtkx/tree/main/examples/navigation): a tour of `@gtkx/navigation`, React Navigation's stack, tab, and drawer navigators rendered with libadwaita.
-- [`tutorial`](https://github.com/gtkx-org/gtkx/tree/main/examples/tutorial): the Tasks app the documentation builds.
-
-## Status
-
-GTKX is stable and ready for production use.
-
-## Contributing
-
-Contributions are welcome. See [CONTRIBUTING.md](https://github.com/gtkx-org/gtkx/blob/main/CONTRIBUTING.md), the [Code of Conduct](https://github.com/gtkx-org/gtkx/blob/main/CODE_OF_CONDUCT.md), and the [security policy](https://github.com/gtkx-org/gtkx/blob/main/SECURITY.md). Building the repo needs Node.js 24 or later, pnpm, and a Rust toolchain.
+[Why GTKX](https://gtkx.dev/guide/why-gtkx#credits) credits the projects GTKX builds on.
 
 ## License
 
-GTKX is licensed under [MPL-2.0](https://github.com/gtkx-org/gtkx/blob/main/LICENSE).
+[MPL-2.0](LICENSE).

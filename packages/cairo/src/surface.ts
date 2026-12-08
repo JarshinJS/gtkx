@@ -11,8 +11,9 @@ import {
     type WrapperClassResolver,
     write,
 } from "@gtkx/runtime";
-import type { RectangleInt } from "./structs.js";
+import { reportExternalMemory } from "@gtkx/runtime/internal";
 import type { DeviceOffset, DeviceScale, FallbackResolution, InkExtents, RectangleData } from "./types.js";
+import { Device } from "./device.js";
 import { type Content, type Format, type Status, SurfaceType } from "./enums.js";
 import { FontOptions } from "./font-options.js";
 import {
@@ -21,11 +22,8 @@ import {
     cairoGType,
     DEVICE_T,
     FONT_OPTIONS_T,
-    RECTANGLE_INT_T,
     RECTANGLE_T,
-    SURFACE_ACCESS_T,
     SURFACE_FULL_T,
-    SURFACE_MAPPING_LEASE,
     SURFACE_T,
 } from "./lib.js";
 import { checkSurface } from "./status.js";
@@ -33,9 +31,7 @@ import { checkSurface } from "./status.js";
 const SURFACE_TYPE = cairoGType("cairo_gobject_surface_get_type");
 const RECTANGLE_SIZE = 32;
 const DOUBLE = t.fieldAt(t.float64);
-const UINT8 = t.fieldAt(t.uint8);
 const DEVICE_PAIR_ARGS = [SURFACE_T, t.float64, t.float64];
-const GUARDED_DEVICE_PAIR_ARGS = [SURFACE_MAPPING_LEASE.guard(SURFACE_T), t.float64, t.float64];
 const DEVICE_PAIR_OUT_ARGS = [SURFACE_T, t.ref(t.float64), t.ref(t.float64)];
 const SIMILAR_ARGS = [SURFACE_T, t.int32, t.int32, t.int32];
 const cairoSurfaceCreateSimilar = bindCairo("cairo_surface_create_similar", SIMILAR_ARGS, SURFACE_FULL_T);
@@ -43,34 +39,29 @@ const cairoSurfaceCreateSimilarImage = bindCairo("cairo_surface_create_similar_i
 
 const cairoSurfaceCreateForRectangle = bindCairo(
     "cairo_surface_create_for_rectangle",
-    [SURFACE_ACCESS_T, t.float64, t.float64, t.float64, t.float64],
-    SURFACE_MAPPING_LEASE.alias(SURFACE_FULL_T, 0),
+    [SURFACE_T, t.float64, t.float64, t.float64, t.float64],
+    SURFACE_FULL_T,
 );
 
-const cairoSurfaceWriteToPng = bindCairo(
-    "cairo_surface_write_to_png",
-    [SURFACE_ACCESS_T, t.string("full")],
-    t.int32,
-);
-
+const cairoSurfaceWriteToPng = bindCairo("cairo_surface_write_to_png", [SURFACE_T, t.string("borrowed")], t.int32);
 const cairoSurfaceStatus = bindCairo("cairo_surface_status", [SURFACE_T], t.int32);
-const cairoSurfaceFinish = bindCairo("cairo_surface_finish", [SURFACE_MAPPING_LEASE.guard(SURFACE_T)], t.void);
-const cairoSurfaceFlush = bindCairo("cairo_surface_flush", [SURFACE_ACCESS_T], t.void);
+const cairoSurfaceFinish = bindCairo("cairo_surface_finish", [SURFACE_T], t.void);
+const cairoSurfaceFlush = bindCairo("cairo_surface_flush", [SURFACE_T], t.void);
 const cairoSurfaceGetDevice = bindCairo("cairo_surface_get_device", [SURFACE_T], DEVICE_T);
 const cairoSurfaceGetFontOptions = bindCairo("cairo_surface_get_font_options", [SURFACE_T, FONT_OPTIONS_T], t.void);
 const cairoSurfaceGetContent = bindCairo("cairo_surface_get_content", [SURFACE_T], t.int32);
-const cairoSurfaceMarkDirty = bindCairo("cairo_surface_mark_dirty", [SURFACE_ACCESS_T], t.void);
+const cairoSurfaceMarkDirty = bindCairo("cairo_surface_mark_dirty", [SURFACE_T], t.void);
 
 const cairoSurfaceMarkDirtyRectangle = bindCairo(
     "cairo_surface_mark_dirty_rectangle",
-    [SURFACE_ACCESS_T, t.int32, t.int32, t.int32, t.int32],
+    [SURFACE_T, t.int32, t.int32, t.int32, t.int32],
     t.void,
 );
 
-const cairoSurfaceSetDeviceOffset = bindCairo("cairo_surface_set_device_offset", GUARDED_DEVICE_PAIR_ARGS, t.void);
+const cairoSurfaceSetDeviceOffset = bindCairo("cairo_surface_set_device_offset", DEVICE_PAIR_ARGS, t.void);
 const cairoSurfaceGetDeviceOffset = bindCairo("cairo_surface_get_device_offset", DEVICE_PAIR_OUT_ARGS, t.void);
 const cairoSurfaceGetDeviceScale = bindCairo("cairo_surface_get_device_scale", DEVICE_PAIR_OUT_ARGS, t.void);
-const cairoSurfaceSetDeviceScale = bindCairo("cairo_surface_set_device_scale", GUARDED_DEVICE_PAIR_ARGS, t.void);
+const cairoSurfaceSetDeviceScale = bindCairo("cairo_surface_set_device_scale", DEVICE_PAIR_ARGS, t.void);
 const cairoSurfaceSetFallbackResolution = bindCairo("cairo_surface_set_fallback_resolution", DEVICE_PAIR_ARGS, t.void);
 
 const cairoSurfaceGetFallbackResolution = bindCairo(
@@ -81,33 +72,21 @@ const cairoSurfaceGetFallbackResolution = bindCairo(
 
 const cairoSurfaceGetType = bindCairo("cairo_surface_get_type", [SURFACE_T], t.int32);
 const cairoSurfaceGetReferenceCount = bindCairo("cairo_surface_get_reference_count", [SURFACE_T], t.int32);
-const cairoSurfaceCopyPage = bindCairo("cairo_surface_copy_page", [SURFACE_ACCESS_T], t.void);
-const cairoSurfaceShowPage = bindCairo("cairo_surface_show_page", [SURFACE_ACCESS_T], t.void);
+const cairoSurfaceCopyPage = bindCairo("cairo_surface_copy_page", [SURFACE_T], t.void);
+const cairoSurfaceShowPage = bindCairo("cairo_surface_show_page", [SURFACE_T], t.void);
 const cairoSurfaceHasShowTextGlyphs = bindCairo("cairo_surface_has_show_text_glyphs", [SURFACE_T], t.boolean);
 
 const cairoSurfaceSupportsMimeType = bindCairo(
     "cairo_surface_supports_mime_type",
-    [SURFACE_T, t.string("full")],
+    [SURFACE_T, t.string("borrowed")],
     t.boolean,
-);
-
-const cairoSurfaceMapToImage = bindCairo(
-    "cairo_surface_map_to_image",
-    [SURFACE_MAPPING_LEASE.guard(SURFACE_T), RECTANGLE_INT_T],
-    SURFACE_MAPPING_LEASE.result(SURFACE_T, 0),
-);
-
-const cairoSurfaceUnmapImage = bindCairo(
-    "cairo_surface_unmap_image",
-    [SURFACE_T, SURFACE_MAPPING_LEASE.end(SURFACE_T, 0)],
-    t.void,
 );
 
 const cairoImageSurfaceCreate = bindCairo("cairo_image_surface_create", [t.int32, t.int32, t.int32], SURFACE_FULL_T);
 
 const cairoImageSurfaceCreateFromPng = bindCairo(
     "cairo_image_surface_create_from_png",
-    [t.string("full")],
+    [t.string("borrowed")],
     SURFACE_FULL_T,
 );
 
@@ -116,12 +95,6 @@ const cairoImageSurfaceGetHeight = bindCairo("cairo_image_surface_get_height", [
 const cairoImageSurfaceGetFormat = bindCairo("cairo_image_surface_get_format", [SURFACE_T], t.int32);
 const cairoImageSurfaceGetStride = bindCairo("cairo_image_surface_get_stride", [SURFACE_T], t.int32);
 const cairoRecordingSurfaceCreate = bindCairo("cairo_recording_surface_create", [t.int32, RECTANGLE_T], SURFACE_FULL_T);
-
-const cairoRecordingSurfaceCreateUnbounded = bindCairo(
-    "cairo_recording_surface_create",
-    [t.int32, t.uint64],
-    SURFACE_FULL_T,
-);
 
 const cairoRecordingSurfaceInkExtents = bindCairo(
     "cairo_recording_surface_ink_extents",
@@ -135,17 +108,18 @@ const cairoRecordingSurfaceGetExtents = bindCairo(
     t.boolean,
 );
 
-const didUnmapImage = (surfaceHandle: ExternalObject<Handle>, imageHandle: ExternalObject<Handle>): boolean => {
-    try {
-        cairoSurfaceUnmapImage(surfaceHandle, imageHandle);
-
-        return true;
-    } catch {
-        return false;
-    }
-};
-
 const wrapSurface = (handle: unknown): Surface => wrapHandle(handle as ExternalObject<Handle>, Surface);
+
+const ownSurface = (handle: ExternalObject<Handle>): ExternalObject<Handle> => {
+    const surface = checkSurface(handle);
+
+    if (cairoSurfaceGetType(surface) === SurfaceType.IMAGE) {
+        const bytes = (cairoImageSurfaceGetStride(surface) as number) * (cairoImageSurfaceGetHeight(surface) as number);
+        reportExternalMemory(surface, bytes);
+    }
+
+    return surface;
+};
 
 const readPair = <T>(boundFn: BoundFunction, self: object, build: (first: number, second: number) => T): T => {
     const first = { value: 0 };
@@ -172,10 +146,11 @@ const readRectangle = (buffer: ExternalObject<Handle>): RectangleData => ({
     height: DOUBLE.read(buffer, 24) as number,
 });
 
-const createRecordingSurface = (content: Content, extents?: RectangleData): ExternalObject<Handle> =>
-    (extents === undefined
-        ? cairoRecordingSurfaceCreateUnbounded(content, 0)
-        : cairoRecordingSurfaceCreate(content, allocRectangle(extents))) as ExternalObject<Handle>;
+const createRecordingSurface = (content: Content, extents?: RectangleData): ExternalObject<Handle> => {
+    const rectangle = extents === undefined ? null : allocRectangle(extents);
+
+    return cairoRecordingSurfaceCreate(content, rectangle) as ExternalObject<Handle>;
+};
 
 const surfaceClassFor: WrapperClassResolver = (handle) => {
     const type = cairoSurfaceGetType(handle) as SurfaceType;
@@ -206,21 +181,24 @@ abstract class Surface {
     static createSimilar(other: Surface, content: Content, width: number, height: number): Surface {
         const handle = cairoSurfaceCreateSimilar(getHandle(other), content, width, height) as ExternalObject<Handle>;
 
-        return wrapSurface(checkSurface(handle));
+        return wrapSurface(ownSurface(handle));
     }
 
     /** Creates an image surface of the given `format` and size as compatible as possible with `other`. */
     static createSimilarImage(other: Surface, format: Format, width: number, height: number): ImageSurface {
-        const handle =
-            cairoSurfaceCreateSimilarImage(getHandle(other), format, width, height) as ExternalObject<Handle>;
+        const handle = cairoSurfaceCreateSimilarImage(
+            getHandle(other),
+            format,
+            width,
+            height,
+        ) as ExternalObject<Handle>;
 
-        return wrapHandle(checkSurface(handle), ImageSurface);
+        return wrapHandle(ownSurface(handle), ImageSurface);
     }
 
     /** Creates a surface that draws onto the given rectangle of `target`. */
     static createForRectangle(target: Surface, x: number, y: number, width: number, height: number): Surface {
-        const handle =
-            cairoSurfaceCreateForRectangle(getHandle(target), x, y, width, height) as ExternalObject<Handle>;
+        const handle = cairoSurfaceCreateForRectangle(getHandle(target), x, y, width, height) as ExternalObject<Handle>;
 
         return wrapSurface(checkSurface(handle));
     }
@@ -248,9 +226,11 @@ abstract class Surface {
         cairoSurfaceFlush(getHandle(this));
     }
 
-    /** Returns the raw handle of the device behind the surface, or null when it has none. */
-    getDevice(): ExternalObject<Handle> | null {
-        return cairoSurfaceGetDevice(getHandle(this)) as ExternalObject<Handle> | null;
+    /** Returns the managed device behind the surface, or null when it has none. */
+    getDevice(): Device | null {
+        const handle = cairoSurfaceGetDevice(getHandle(this)) as ExternalObject<Handle> | null;
+
+        return handle === null ? null : wrapHandle(handle, Device);
     }
 
     /** Returns the font options the surface's backend prefers for rendering text. */
@@ -338,45 +318,24 @@ abstract class Surface {
     supportsMimeType(mimeType: string): boolean {
         return cairoSurfaceSupportsMimeType(getHandle(this), mimeType) as boolean;
     }
-
-    /** Returns an image surface for the pixels of `extents`; release it with `unmapImage`, or on collection. */
-    mapToImage(extents: RectangleInt): Surface {
-        const surfaceHandle = getHandle(this);
-        const imageHandle = cairoSurfaceMapToImage(surfaceHandle, getHandle(extents)) as ExternalObject<Handle>;
-
-        try {
-            return wrapSurface(checkSurface(imageHandle));
-        } catch (error) {
-            didUnmapImage(surfaceHandle, imageHandle);
-            throw error;
-        }
-    }
-
-    /** Uploads and releases an `image` from `mapToImage`; the mapped image becomes unusable. */
-    unmapImage(image: Surface): void {
-        cairoSurfaceUnmapImage(getHandle(this), getHandle(image));
-    }
 }
 
 /** A surface backed by an in-memory pixel buffer, the usual target for offscreen drawing. */
 class ImageSurface extends Surface {
     /** Creates an image surface of the given pixel `format` and size, the same as `new ImageSurface(...)`. */
     static create(format: Format, width: number, height: number): ImageSurface {
-        return wrapHandle(
-            checkSurface(cairoImageSurfaceCreate(format, width, height) as ExternalObject<Handle>),
-            this,
-        );
+        return wrapHandle(ownSurface(cairoImageSurfaceCreate(format, width, height) as ExternalObject<Handle>), this);
     }
 
     /** Loads a PNG file into a new image surface; throws when the file is missing or invalid. */
     static createFromPng(filename: string): ImageSurface {
-        return wrapHandle(checkSurface(cairoImageSurfaceCreateFromPng(filename) as ExternalObject<Handle>), this);
+        return wrapHandle(ownSurface(cairoImageSurfaceCreateFromPng(filename) as ExternalObject<Handle>), this);
     }
 
     /** Creates an image surface of the given pixel `format` and size. */
     constructor(format: Format, width: number, height: number) {
         super();
-        setHandle(this, checkSurface(cairoImageSurfaceCreate(format, width, height) as ExternalObject<Handle>));
+        setHandle(this, ownSurface(cairoImageSurfaceCreate(format, width, height) as ExternalObject<Handle>));
     }
 
     /** Returns the width of the surface in pixels. */
@@ -400,7 +359,7 @@ class ImageSurface extends Surface {
     }
 
     /** Returns a copy of the pixel data, `getStride() * getHeight()` bytes in the surface's format. */
-    getData(): Uint8Array {
+    getData(): Uint8Array<ArrayBuffer> {
         this.flush();
         const totalBytes = this.getStride() * this.getHeight();
 
@@ -410,17 +369,11 @@ class ImageSurface extends Surface {
 
         const getImageData = bindCairo(
             "cairo_image_surface_get_data",
-            [SURFACE_ACCESS_T],
-            t.struct("borrowed", { size: totalBytes }),
+            [SURFACE_T],
+            t.fixedArray(t.uint8, totalBytes, "borrowed", { isBytes: true }),
         );
 
-        const data = getImageData(getHandle(this)) as ExternalObject<Handle> | null;
-
-        if (data === null) {
-            return new Uint8Array(0);
-        }
-
-        return Uint8Array.from({ length: totalBytes }, (_, index) => UINT8.read(data, index) as number);
+        return getImageData(getHandle(this)) as Uint8Array<ArrayBuffer>;
     }
 }
 

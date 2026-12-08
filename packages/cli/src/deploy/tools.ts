@@ -1,14 +1,13 @@
-import { tryResolveExecutable, warn } from "@gtkx/utils";
+import { missingToolLines, tryResolveExecutable, warn } from "@gtkx/utils";
 import { spawnSync } from "node:child_process";
 import type { DeployTool } from "./types.js";
-import { detectPackageFamily, installHints } from "./install-hints.js";
+import { configuredNfpm } from "./vendored/nfpm.js";
 
 type ToolReport = {
     missingRequired: DeployTool[];
     missingOptional: DeployTool[];
 };
 
-const DETAIL_COLUMN = 26;
 const FLATPAK_BUILDER_REF = "org.flatpak.Builder";
 const FLATPAK_NODE_GENERATOR_COMMAND = "flatpak-node-generator";
 const GENERATOR_PNPM_OPTION = "--pnpm-store-version";
@@ -53,7 +52,43 @@ const FLATPAK_NODE_GENERATOR: DeployTool = {
 
 const FLATPAK_NODE_GENERATOR_PNPM: DeployTool = {
     ...FLATPAK_NODE_GENERATOR,
-    isPresent: () => hasGeneratorPnpmSupport(),
+    isPresent: hasGeneratorPnpmSupport,
+};
+
+const MSGCAT: DeployTool = {
+    command: "msgcat",
+    purpose: "formats the catalog template",
+    isOptional: false,
+};
+
+const MSGFMT: DeployTool = {
+    command: "msgfmt",
+    purpose: "compiles the gettext catalogs and localized metadata",
+    isOptional: false,
+};
+
+const MSGGREP: DeployTool = {
+    command: "msggrep",
+    purpose: "retains generated metadata while refreshing the catalog template",
+    isOptional: false,
+};
+
+const MSGINIT: DeployTool = {
+    command: "msginit",
+    purpose: "initializes newly listed gettext catalogs",
+    isOptional: false,
+};
+
+const MSGMERGE: DeployTool = {
+    command: "msgmerge",
+    purpose: "synchronizes translations with the catalog template",
+    isOptional: false,
+};
+
+const XGETTEXT: DeployTool = {
+    command: "xgettext",
+    purpose: "extracts the gettext catalog template",
+    isOptional: false,
 };
 
 const STRIP: DeployTool = {
@@ -68,6 +103,13 @@ const TAR: DeployTool = {
     isOptional: false,
 };
 
+const configuredNfpmTool = (root: string, override: string): DeployTool => ({
+    command: override,
+    purpose: "packages Debian and RPM targets, as set by deploy.tools.nfpm",
+    isOptional: false,
+    isPresent: () => tryResolveExecutable(configuredNfpm(root, override)) !== undefined,
+});
+
 const isFlatpakRefInstalled = (ref: string): boolean => {
     const flatpak = tryResolveExecutable(FLATPAK.command);
 
@@ -78,7 +120,7 @@ const isFlatpakRefInstalled = (ref: string): boolean => {
     return spawnSync(flatpak, ["info", ref], { stdio: "ignore" }).status === 0;
 };
 
-const hasGeneratorPnpmSupport = (): boolean => {
+function hasGeneratorPnpmSupport(): boolean {
     const generator = tryResolveExecutable(FLATPAK_NODE_GENERATOR_COMMAND);
 
     if (generator === undefined) {
@@ -88,7 +130,7 @@ const hasGeneratorPnpmSupport = (): boolean => {
     const help = spawnSync(generator, ["--help"], { encoding: "utf8" });
 
     return help.error === undefined && help.output.join("").includes(GENERATOR_PNPM_OPTION);
-};
+}
 
 const isToolPresent = (tool: DeployTool): boolean =>
     tool.isPresent === undefined ? tryResolveExecutable(tool.command) !== undefined : tool.isPresent();
@@ -105,27 +147,14 @@ const probeTools = (tools: DeployTool[]): ToolReport => {
     };
 };
 
-const pad = (text: string): string => text.padEnd(DETAIL_COLUMN);
-
-const toolLines = (tool: DeployTool, hints: string[]): string[] => [
-    `  ${pad(tool.command)}${tool.purpose}`,
-    ...hints.map((hint) => `  ${pad("")}${hint}`),
-];
-
-const missingToolsMessage = (report: ToolReport): string => {
-    const family = detectPackageFamily();
-    const required = report.missingRequired.flatMap((tool) => toolLines(tool, installHints(tool.command, family)));
-    const count = report.missingRequired.length;
-    const plural = count === 1 ? "tool is" : "tools are";
-
-    return [
-        `Cannot deploy: ${String(count)} required ${plural} missing.`,
+const missingToolsMessage = (report: ToolReport): string =>
+    [
+        "Cannot deploy without these tools:",
         "",
-        ...required,
+        ...missingToolLines(report.missingRequired),
         "",
         "Narrow the run with --target if you do not need every package format.",
     ].join("\n");
-};
 
 const assertTools = (report: ToolReport): void => {
     if (report.missingRequired.length > 0) {
@@ -145,12 +174,19 @@ export {
     FLATPAK_NODE_GENERATOR_PNPM,
     GENERATOR_PNPM_OPTION,
     assertTools,
+    configuredNfpmTool,
     DESKTOP_FILE_VALIDATE,
     FILE_TOOL,
     FLATPAK,
     FLATPAK_BUILDER,
+    MSGCAT,
+    MSGFMT,
+    MSGGREP,
+    MSGINIT,
+    MSGMERGE,
     probeTools,
     STRIP,
     TAR,
     warnMissingOptional,
+    XGETTEXT,
 };

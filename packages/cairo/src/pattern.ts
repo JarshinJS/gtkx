@@ -4,6 +4,7 @@ import {
     type Handle,
     registerWrapperClass,
     registerWrapperClassResolver,
+    setHandle,
     t,
     wrapHandle,
     type WrapperClassResolver,
@@ -15,10 +16,9 @@ import {
     type BoundFunction,
     cairoGType,
     MATRIX_T,
-    PATH_T,
+    PATH_FULL_T,
     PATTERN_FULL_T,
     PATTERN_T,
-    SURFACE_ACCESS_T,
     SURFACE_T,
 } from "./lib.js";
 import { allocMatrix, Matrix } from "./matrix.js";
@@ -26,12 +26,7 @@ import { parsePath } from "./path.js";
 import { checkStatus } from "./status.js";
 import { Surface } from "./surface.js";
 
-type RgbaRefs = [
-    red: { value: number },
-    green: { value: number },
-    blue: { value: number },
-    alpha: { value: number },
-];
+type RgbaRefs = [red: { value: number }, green: { value: number }, blue: { value: number }, alpha: { value: number }];
 
 const PATTERN_TYPE = cairoGType("cairo_gobject_pattern_get_type");
 const FOUR_DOUBLES_OUT = [t.ref(t.float64), t.ref(t.float64), t.ref(t.float64), t.ref(t.float64)];
@@ -57,12 +52,7 @@ const cairoPatternCreateRadial = bindCairo(
 );
 
 const cairoPatternCreateMesh = bindCairo("cairo_pattern_create_mesh", [], PATTERN_FULL_T);
-
-const cairoPatternCreateForSurface = bindCairo(
-    "cairo_pattern_create_for_surface",
-    [SURFACE_ACCESS_T],
-    PATTERN_FULL_T,
-);
+const cairoPatternCreateForSurface = bindCairo("cairo_pattern_create_for_surface", [SURFACE_T], PATTERN_FULL_T);
 
 const cairoPatternAddColorStopRgb = bindCairo(
     "cairo_pattern_add_color_stop_rgb",
@@ -147,7 +137,7 @@ const cairoMeshPatternGetPatchCount = bindCairo(
     t.int32,
 );
 
-const cairoMeshPatternGetPath = bindCairo("cairo_mesh_pattern_get_path", [PATTERN_T, t.int32], PATH_T);
+const cairoMeshPatternGetPath = bindCairo("cairo_mesh_pattern_get_path", [PATTERN_T, t.int32], PATH_FULL_T);
 
 const cairoMeshPatternGetControlPoint = bindCairo(
     "cairo_mesh_pattern_get_control_point",
@@ -169,19 +159,19 @@ const checkPattern = <T extends Pattern>(pattern: T): T => {
     return pattern;
 };
 
-const readRgba = (fill: (...refs: RgbaRefs) => void): RgbaColor => {
+const readRgba = (fill: (...refs: RgbaRefs) => unknown): RgbaColor => {
     const red = { value: 0 };
     const green = { value: 0 };
     const blue = { value: 0 };
     const alpha = { value: 0 };
-    fill(red, green, blue, alpha);
+    checkStatus(fill(red, green, blue, alpha) as Status, "pattern");
 
     return { red: red.value, green: green.value, blue: blue.value, alpha: alpha.value };
 };
 
 const readCount = (boundFn: BoundFunction, self: object): number => {
     const count = { value: 0 };
-    boundFn(getHandle(self), count);
+    checkStatus(boundFn(getHandle(self), count) as Status, "pattern");
 
     return count.value;
 };
@@ -225,14 +215,12 @@ abstract class Pattern {
         return checkPattern(wrapPattern(cairoPatternCreateRgba(red, green, blue, alpha)));
     }
 
-    /** Creates a linear gradient between `(x0, y0)` and `(x1, y1)`; add stops with `addColorStopRgba`. */
+    /** Creates a linear gradient, the same as `new LinearPattern(...)`. */
     static createLinear(x0: number, y0: number, x1: number, y1: number): LinearPattern {
-        const handle = cairoPatternCreateLinear(x0, y0, x1, y1) as ExternalObject<Handle>;
-
-        return checkPattern(wrapHandle(handle, LinearPattern));
+        return new LinearPattern(x0, y0, x1, y1);
     }
 
-    /** Creates a radial gradient between two circles; add stops with `addColorStopRgba`. */
+    /** Creates a radial gradient, the same as `new RadialPattern(...)`. */
     static createRadial(
         cx0: number,
         cy0: number,
@@ -241,14 +229,12 @@ abstract class Pattern {
         cy1: number,
         radius1: number,
     ): RadialPattern {
-        const handle = cairoPatternCreateRadial(cx0, cy0, radius0, cx1, cy1, radius1) as ExternalObject<Handle>;
-
-        return checkPattern(wrapHandle(handle, RadialPattern));
+        return new RadialPattern(cx0, cy0, radius0, cx1, cy1, radius1);
     }
 
-    /** Creates an empty mesh gradient; describe its patches with the `MeshPattern` methods. */
+    /** Creates an empty mesh gradient, the same as `new MeshPattern()`. */
     static createMesh(): MeshPattern {
-        return checkPattern(wrapHandle(cairoPatternCreateMesh() as ExternalObject<Handle>, MeshPattern));
+        return new MeshPattern();
     }
 
     /** Creates a pattern that paints with the content of `surface`. */
@@ -350,22 +336,36 @@ abstract class Pattern {
     }
 }
 
-/** A linear gradient pattern, created with `Pattern.createLinear`. */
+/** A linear gradient pattern, created with `new LinearPattern(...)` or `Pattern.createLinear`. */
 class LinearPattern extends Pattern {
+    /** Creates a linear gradient between `(x0, y0)` and `(x1, y1)`; add stops with `addColorStopRgba`. */
+    constructor(x0: number, y0: number, x1: number, y1: number) {
+        super();
+        setHandle(this, cairoPatternCreateLinear(x0, y0, x1, y1) as ExternalObject<Handle>);
+        checkPattern(this);
+    }
+
     /** Returns the two end points of the gradient. */
     getLinearPoints(): LinearPoints {
         const x0 = { value: 0 };
         const y0 = { value: 0 };
         const x1 = { value: 0 };
         const y1 = { value: 0 };
-        cairoPatternGetLinearPoints(getHandle(this), x0, y0, x1, y1);
+        checkStatus(cairoPatternGetLinearPoints(getHandle(this), x0, y0, x1, y1) as Status, "pattern");
 
         return { x0: x0.value, y0: y0.value, x1: x1.value, y1: y1.value };
     }
 }
 
-/** A radial gradient pattern, created with `Pattern.createRadial`. */
+/** A radial gradient pattern, created with `new RadialPattern(...)` or `Pattern.createRadial`. */
 class RadialPattern extends Pattern {
+    /** Creates a radial gradient between two circles; add stops with `addColorStopRgba`. */
+    constructor(cx0: number, cy0: number, radius0: number, cx1: number, cy1: number, radius1: number) {
+        super();
+        setHandle(this, cairoPatternCreateRadial(cx0, cy0, radius0, cx1, cy1, radius1) as ExternalObject<Handle>);
+        checkPattern(this);
+    }
+
     /** Returns the two circles of the gradient. */
     getRadialCircles(): RadialCircles {
         const x0 = { value: 0 };
@@ -374,17 +374,24 @@ class RadialPattern extends Pattern {
         const x1 = { value: 0 };
         const y1 = { value: 0 };
         const r1 = { value: 0 };
-        cairoPatternGetRadialCircles(getHandle(this), x0, y0, r0, x1, y1, r1);
+        checkStatus(cairoPatternGetRadialCircles(getHandle(this), x0, y0, r0, x1, y1, r1) as Status, "pattern");
 
         return { x0: x0.value, y0: y0.value, r0: r0.value, x1: x1.value, y1: y1.value, r1: r1.value };
     }
 }
 
 /**
- * A mesh gradient pattern, created with `Pattern.createMesh`: a set of Coons patches, each described between
- * `beginPatch` and `endPatch` by a path of up to four sides and the colors of its corners.
+ * A mesh gradient pattern, created with `new MeshPattern()` or `Pattern.createMesh`: a set of Coons patches, each
+ * described between `beginPatch` and `endPatch` by a path of up to four sides and the colors of its corners.
  */
 class MeshPattern extends Pattern {
+    /** Creates an empty mesh gradient; describe its patches with the methods below. */
+    constructor() {
+        super();
+        setHandle(this, cairoPatternCreateMesh() as ExternalObject<Handle>);
+        checkPattern(this);
+    }
+
     /** Starts describing a new patch. */
     beginPatch(): void {
         cairoMeshPatternBeginPatch(getHandle(this));
@@ -439,7 +446,7 @@ class MeshPattern extends Pattern {
     getControlPoint(patchNum: number, pointNum: number): Point {
         const x = { value: 0 };
         const y = { value: 0 };
-        cairoMeshPatternGetControlPoint(getHandle(this), patchNum, pointNum, x, y);
+        checkStatus(cairoMeshPatternGetControlPoint(getHandle(this), patchNum, pointNum, x, y) as Status, "pattern");
 
         return { x: x.value, y: y.value };
     }

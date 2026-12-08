@@ -1,14 +1,20 @@
-import { sortStringsBy } from "@gtkx/utils";
+import { sortStringsBy, warn } from "@gtkx/utils";
 import { existsSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import type { DeploySettings, DeployTargetName, NodeRuntime, NoticeSection, StagedFile } from "../types.js";
+import { LOCALE_DIRNAME } from "../../i18n/catalogs.js";
+import { I18N_RUNTIME_CONFIG_FILENAME, renderI18nRuntimeConfig } from "../../i18n/runtime-config.js";
+import { BUILD_METADATA_FILENAMES } from "../../internal/build-manifest.js";
 import { listFilesRecursive } from "../../internal/list-files.js";
-import { BUNDLED_PACKAGES_FILENAME } from "../../vite-plugins/bundled-packages.js";
+import { COMPILED_SCHEMAS_FILENAME } from "../../settings/compile.js";
+import { SCHEMA_SUFFIX } from "../../settings/schema.js";
 import { BUNDLE_FILENAME } from "../../vite-plugins/esm-extension.js";
 import { renderCopyright } from "../freedesktop/copyright.js";
 import { renderDbusService } from "../freedesktop/dbus-service.js";
-import { renderDesktopEntry } from "../freedesktop/desktop-entry.js";
+import { BINDING_FILENAME } from "../native-addon.js";
+import { readOptionalElfInfo } from "../node-runtime/elf.js";
 import { renderNotices } from "../notices/render.js";
+import { elfMachineFor } from "../settings/arch.js";
 import { copyInto, EXECUTABLE_MODE, executableModeFor, writeInto } from "./copy-tree.js";
 import { stageIcons } from "./icons.js";
 import { NODE_FILENAME, renderLauncher } from "./launcher.js";
@@ -17,6 +23,7 @@ import { stageSchemas } from "./schemas.js";
 type StageRequest = {
     settings: DeploySettings;
     node: NodeRuntime | null;
+    addon: string | null;
     metadata: StagedMetadata;
 };
 
@@ -35,6 +42,7 @@ const SHARE_MIME_PACKAGES = "share/mime/packages";
 const SHARE_DOC = "share/doc";
 const SHARE_LICENSES = "share/licenses";
 const SHARE_DBUS_SERVICES = "share/dbus-1/services";
+const SHARE_LOCALE = `share/${LOCALE_DIRNAME}`;
 
 const PREFIX_FOR: Record<DeployTargetName, string> = {
     appimage: "/usr",
@@ -48,7 +56,9 @@ const licenseDirFor = (settings: DeploySettings): string => `${SHARE_LICENSES}/$
 const licenseDestination = (settings: DeploySettings): string => `${licenseDirFor(settings)}/LICENSE`;
 const noticesDestination = (settings: DeploySettings): string => `${licenseDirFor(settings)}/${NOTICES_FILENAME}`;
 const isIconAsset = (rel: string): boolean => rel === DIST_ICONS_DIR || rel.startsWith(`${DIST_ICONS_DIR}/`);
-const isBuildMetadata = (rel: string): boolean => rel === BUNDLED_PACKAGES_FILENAME;
+const isLocaleAsset = (rel: string): boolean => rel === LOCALE_DIRNAME || rel.startsWith(`${LOCALE_DIRNAME}/`);
+const isSchemaAsset = (rel: string): boolean =>
+    rel === COMPILED_SCHEMAS_FILENAME || (!rel.includes("/") && rel.endsWith(SCHEMA_SUFFIX));
 
 const nodeLicenseDestination = (settings: DeploySettings): string =>
     `${licenseDirFor(settings)}/${NODE_FILENAME}/${NODE_LICENSE_FILENAME}`;
@@ -61,8 +71,60 @@ const stageRuntimeFiles = (settings: DeploySettings, root: string): StagedFile[]
     }
 
     return listFilesRecursive(dist)
-        .filter((file) => !isIconAsset(file.rel) && !isBuildMetadata(file.rel))
+        .filter(
+            (file) =>
+                !isIconAsset(file.rel) &&
+                !BUILD_METADATA_FILENAMES.has(file.rel) &&
+                !isLocaleAsset(file.rel) &&
+                !isSchemaAsset(file.rel),
+        )
         .map((file) => copyInto(root, join(libDirFor(settings), file.rel), file.absPath));
+};
+
+const stageBuiltSchemas = (settings: DeploySettings, root: string): StagedFile[] =>
+    listFilesRecursive(settings.paths.dist)
+        .filter((file) => isSchemaAsset(file.rel))
+        .map((file) => copyInto(root, join(libDirFor(settings), file.rel), file.absPath));
+
+const stageAddon = (settings: DeploySettings, root: string, addon: string | null): StagedFile[] =>
+    addon === null ? [] : [copyInto(root, join(libDirFor(settings), BINDING_FILENAME), addon)];
+
+const architectureMismatch = (settings: DeploySettings, file: StagedFile): Error =>
+    new Error(
+        `Cannot deploy ${file.rel} for ${settings.arch.node}: it was built for another architecture. ` +
+            "Run `gtkx build` again, or drop --skip-build.",
+    );
+
+const assertStagedArchitecture = (settings: DeploySettings, staged: StagedFile[]): void => {
+    const expected = elfMachineFor(settings.arch.node);
+    const lib = libDirFor(settings);
+    const checked = new Set([join(lib, BINDING_FILENAME), join(lib, NODE_FILENAME)]);
+
+    const binaries = staged.filter((entry) => checked.has(entry.rel));
+
+    for (const file of binaries) {
+        if (readOptionalElfInfo(file.abs)?.machine !== expected) {
+            throw architectureMismatch(settings, file);
+        }
+    }
+};
+
+const i18nConfigDestination = (settings: DeploySettings): string =>
+    posix.join(libDirFor(settings), I18N_RUNTIME_CONFIG_FILENAME);
+
+const renderInstalledI18nConfig = (settings: DeploySettings): string =>
+    renderI18nRuntimeConfig(posix.relative(libDirFor(settings), SHARE_LOCALE));
+
+const stageCatalogs = (settings: DeploySettings, root: string): StagedFile[] => {
+    const files = listFilesRecursive(join(settings.paths.dist, LOCALE_DIRNAME)).map((file) =>
+        copyInto(root, join(SHARE_LOCALE, file.rel), file.absPath),
+    );
+
+    if (existsSync(join(settings.paths.dist, I18N_RUNTIME_CONFIG_FILENAME))) {
+        files.push(writeInto(root, i18nConfigDestination(settings), renderInstalledI18nConfig(settings)));
+    }
+
+    return files;
 };
 
 const stageNodeBinary = (settings: DeploySettings, root: string, node: NodeRuntime | null): StagedFile[] =>
@@ -76,9 +138,45 @@ const stageMetadata = (settings: DeploySettings, root: string, metadata: StagedM
         : [writeInto(root, join(SHARE_MIME_PACKAGES, `${settings.applicationId}.xml`), metadata.mimePackage)]),
 ];
 
-const stageExtraFiles = (settings: DeploySettings, root: string): StagedFile[] =>
+const generatedMetadataKind = (
+    settings: DeploySettings,
+    metadata: StagedMetadata,
+    destination: string,
+): string | null => {
+    if (destination === join(SHARE_APPLICATIONS, `${settings.applicationId}.desktop`)) {
+        return "desktop entry";
+    }
+
+    if (destination === join(SHARE_METAINFO, `${settings.applicationId}.metainfo.xml`)) {
+        return "metainfo";
+    }
+
+    if (metadata.mimePackage !== null && destination === join(SHARE_MIME_PACKAGES, `${settings.applicationId}.xml`)) {
+        return "MIME package";
+    }
+
+    return null;
+};
+
+const warnMetadataCollision = (
+    settings: DeploySettings,
+    metadata: StagedMetadata,
+    file: DeploySettings["extraFiles"][number],
+): void => {
+    const kind = generatedMetadataKind(settings, metadata, file.destination);
+
+    if (kind !== null) {
+        warn(
+            `extraFiles source "${file.source}" targeting "${file.destination}" is overridden by the ` +
+                `GTKX-generated ${kind}`,
+        );
+    }
+};
+
+const stageExtraFiles = (settings: DeploySettings, root: string, metadata: StagedMetadata): StagedFile[] =>
     settings.extraFiles.map((file) => {
         const source = resolve(settings.paths.root, file.source);
+        warnMetadataCollision(settings, metadata, file);
 
         return copyInto(root, file.destination, source, file.mode ?? executableModeFor(source));
     });
@@ -93,46 +191,72 @@ const byRelativePath = (files: StagedFile[]): StagedFile[] => {
     return sortStringsBy(latest.values(), (file) => file.rel);
 };
 
-const stagePayload = ({ settings, node, metadata }: StageRequest): StagedFile[] => {
+const stagePayload = ({ settings, node, addon, metadata }: StageRequest): StagedFile[] => {
     const root = settings.paths.stage;
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 
-    return byRelativePath([
+    const staged = byRelativePath([
         writeInto(root, join("bin", settings.binaryName), renderLauncher(settings), EXECUTABLE_MODE),
         ...stageNodeBinary(settings, root, node),
         ...stageRuntimeFiles(settings, root),
+        ...stageAddon(settings, root, addon),
+        ...stageCatalogs(settings, root),
+        ...stageExtraFiles(settings, root, metadata),
         ...stageMetadata(settings, root, metadata),
         ...stageIcons(settings, root),
         ...stageSchemas(settings, root),
-        ...stageExtraFiles(settings, root),
     ]);
+
+    assertStagedArchitecture(settings, staged);
+
+    return staged;
 };
 
-const stageActivation = (settings: DeploySettings, root: string, target: DeployTargetName): StagedFile[] => {
+const withoutDbusActivation = (desktopEntry: string): string =>
+    desktopEntry
+        .split("\n")
+        .filter((line) => line !== "DBusActivatable=true")
+        .join("\n");
+
+const stageActivation = (
+    settings: DeploySettings,
+    root: string,
+    target: DeployTargetName,
+    metadata: StagedMetadata,
+): StagedFile[] => {
     if (!settings.isDbusActivatable) {
         return [];
     }
 
     if (target === "appimage") {
-        return [writeInto(
-            root,
-            join(SHARE_APPLICATIONS, `${settings.applicationId}.desktop`),
-            renderDesktopEntry({ ...settings, isDbusActivatable: false }),
-        )];
+        return [
+            writeInto(
+                root,
+                join(SHARE_APPLICATIONS, `${settings.applicationId}.desktop`),
+                withoutDbusActivation(metadata.desktopEntry),
+            ),
+        ];
     }
 
-    return [writeInto(
-        root,
-        join(SHARE_DBUS_SERVICES, `${settings.applicationId}.service`),
-        renderDbusService(settings, PREFIX_FOR[target]),
-    )];
+    return [
+        writeInto(
+            root,
+            join(SHARE_DBUS_SERVICES, `${settings.applicationId}.service`),
+            renderDbusService(settings, PREFIX_FOR[target]),
+        ),
+    ];
 };
 
-const stageOverlay = (settings: DeploySettings, target: DeployTargetName, notices: NoticeSection[]): StagedFile[] => {
+const stageOverlay = (
+    settings: DeploySettings,
+    target: DeployTargetName,
+    notices: NoticeSection[],
+    metadata: StagedMetadata,
+): StagedFile[] => {
     const root = join(settings.paths.overlay, target);
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
     const licenseFile = settings.paths.licenseFile;
-    const activation = stageActivation(settings, root, target);
+    const activation = stageActivation(settings, root, target, metadata);
 
     if (target === "deb") {
         return [
@@ -143,6 +267,7 @@ const stageOverlay = (settings: DeploySettings, target: DeployTargetName, notice
 
     return [
         ...activation,
+        ...(target === "appimage" ? stageBuiltSchemas(settings, root) : []),
         ...(licenseFile === null ? [] : [copyInto(root, licenseDestination(settings), licenseFile)]),
         writeInto(root, noticesDestination(settings), renderNotices(settings, notices)),
     ];
@@ -150,19 +275,22 @@ const stageOverlay = (settings: DeploySettings, target: DeployTargetName, notice
 
 const stageOverlays = (
     settings: DeploySettings,
-    notices: NoticeSection[],
+    notices: Record<DeployTargetName, NoticeSection[]>,
+    metadata: StagedMetadata,
 ): Record<DeployTargetName, StagedFile[]> => ({
-    appimage: stageOverlay(settings, "appimage", notices),
-    deb: stageOverlay(settings, "deb", notices),
-    flatpak: stageOverlay(settings, "flatpak", notices),
-    rpm: stageOverlay(settings, "rpm", notices),
+    appimage: stageOverlay(settings, "appimage", notices.appimage, metadata),
+    deb: stageOverlay(settings, "deb", notices.deb, metadata),
+    flatpak: stageOverlay(settings, "flatpak", notices.flatpak, metadata),
+    rpm: stageOverlay(settings, "rpm", notices.rpm, metadata),
 });
 
 export {
+    i18nConfigDestination,
     licenseDestination,
     nodeLicenseDestination,
     NOTICES_FILENAME,
     noticesDestination,
+    renderInstalledI18nConfig,
     type StagedMetadata,
     stageOverlays,
     stagePayload,

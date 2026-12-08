@@ -2,6 +2,7 @@ import type { PrimitiveCategory } from "../../gir/primitives.js";
 import type { TypeId } from "../../gir/type-id.js";
 import type { ModuleContext } from "../../writer/context.js";
 import { renderDescriptor } from "../../analysis/descriptor-render.js";
+import { isOpaquePointerAlias } from "../../analysis/scalar-pointer.js";
 import { renderTsType } from "../../analysis/ts-type.js";
 
 type WrapReturnOptions = {
@@ -39,7 +40,9 @@ const wrapReturnValue = (context: ModuleContext, options: WrapReturnOptions): st
             return `(${valueExpression} as number)`;
         }
         case "alias": {
-            return wrapAlias(context, type.value.target, isNullable, valueExpression);
+            return isOpaquePointerAlias(context.library, ref)
+                ? `(${valueExpression} as ${renderTsType(context, ref, isNullable)})`
+                : wrapAlias(context, type.value.target, isNullable, valueExpression);
         }
         case "carray":
         case "class":
@@ -63,13 +66,11 @@ const wrapAlias = (
     isNullable: boolean,
     valueExpression: string,
 ): string =>
-    target === undefined
-        ? valueExpression
-        : wrapReturnValue(context, { ref: target, isNullable, valueExpression });
+    target === undefined ? valueExpression : wrapReturnValue(context, { ref: target, isNullable, valueExpression });
 
 const wrapValue = (context: ModuleContext, ref: TypeId, valueExpression: string): string => {
     context.addRuntimeImport("fromNative");
-    const descriptor = context.hoistDescriptor(renderDescriptor(context, ref, "none"));
+    const descriptor = context.hoistDescriptor(renderDescriptor(context, ref, "none", { isReceived: true }));
 
     return `(fromNative(${descriptor}, ${valueExpression}) as ${renderTsType(context, ref, false)})`;
 };

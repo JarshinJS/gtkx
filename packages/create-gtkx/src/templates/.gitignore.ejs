@@ -1,4 +1,9 @@
 node_modules/
 dist/
 build/
+.gtkx/
+*.d.xml.ts
 *.log
+<% if (packageManager === "yarn") { -%>
+.yarn/install-state.gz
+<% } -%>

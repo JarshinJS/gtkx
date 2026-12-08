@@ -3,12 +3,12 @@ use std::ffi::c_void;
 use napi::bindgen_prelude::*;
 use napi::{Env, ValueType};
 
-use crate::handle::{Handle, INVALIDATED_HANDLE};
+use crate::handle::{Handle, HandleClass};
 
 mod closure;
+pub(crate) mod roots;
 mod view;
 
-pub mod fundamental_wrapper;
 pub mod pending_wrapper;
 pub mod wrapper;
 
@@ -21,14 +21,68 @@ pub fn read_napi<T: FromNapiValue>(value: Unknown<'_>) -> Result<T> {
     T::from_unknown(value)
 }
 
+/// Borrows the payload of an `External<T>` without registering it with napi's borrow tracking,
+/// which rejects reference conversions outside generated argument conversion. Payloads are only
+/// ever shared, so no exclusive reference can alias the result.
+pub fn read_external<T: 'static>(value: Unknown<'_>) -> Result<&T> {
+    let mut payload = std::ptr::null_mut();
+    check_status!(
+        unsafe { sys::napi_get_value_external(value.value().env, value.raw(), &raw mut payload) },
+        "Failed to get external value"
+    )?;
+    // SAFETY: napi validates that the payload is a live `External<T>`, and this crate never
+    // creates a mutable reference to one.
+    unsafe { External::<T>::inner_from_raw(payload) }.ok_or_else(|| {
+        Error::new(
+            Status::InvalidArg,
+            format!("Expected an External<{}>", std::any::type_name::<T>()),
+        )
+    })
+}
+
+pub fn read_handle(value: Unknown<'_>) -> Result<&Handle> {
+    read_external(value)
+}
+
 pub fn handle_ptr(value: Unknown<'_>, type_name: &str) -> anyhow::Result<*mut c_void> {
+    handle_ptr_checked(value, type_name, |_| Ok(()))
+}
+
+/// Same as [`handle_ptr`], but runs `check` against the handle before yielding its pointer, so a
+/// codec can reject an instance of the wrong type instead of handing it to C.
+pub fn handle_ptr_checked(
+    value: Unknown<'_>,
+    type_name: &str,
+    check: impl FnOnce(&Handle) -> anyhow::Result<()>,
+) -> anyhow::Result<*mut c_void> {
+    extract_handle_ptr(value, type_name, |handle| {
+        anyhow::ensure!(
+            handle.class() != HandleClass::Function,
+            "The {type_name} handle references a function instead of data memory"
+        );
+        check(handle)
+    })
+}
+
+pub fn opaque_ptr(value: Unknown<'_>, type_name: &str) -> anyhow::Result<*mut c_void> {
+    extract_handle_ptr(value, type_name, |_| Ok(()))
+}
+
+fn extract_handle_ptr(
+    value: Unknown<'_>,
+    type_name: &str,
+    check: impl FnOnce(&Handle) -> anyhow::Result<()>,
+) -> anyhow::Result<*mut c_void> {
     match value.get_type()? {
         ValueType::External => {
-            let external: &External<Handle> = read_napi(value)?;
+            let external = read_handle(value)?;
+            external.retain_lease()?;
             anyhow::ensure!(
                 !external.is_invalidated(),
-                "The {type_name} handle refers to nothing: {INVALIDATED_HANDLE}"
+                "The {type_name} handle refers to nothing: {}",
+                external.ended_reason()
             );
+            check(external)?;
             Ok(external.as_ptr())
         }
         ValueType::Null | ValueType::Undefined => Ok(std::ptr::null_mut()),
@@ -74,12 +128,11 @@ pub unsafe fn js_byte_array(env: &Env, data: *const u8, len: usize) -> Result<Un
     checked_array_length(len)?;
 
     let bytes = if len == 0 || data.is_null() {
-        Vec::new()
+        &[]
     } else {
-        unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
+        unsafe { std::slice::from_raw_parts(data, len) }
     };
-
-    Uint8Array::new(bytes).into_unknown(env)
+    Uint8ArraySlice::copy_from(env, bytes)?.into_unknown(env)
 }
 
 pub fn js_array<'e>(env: &'e Env, items: Vec<Unknown<'e>>) -> Result<Unknown<'e>> {

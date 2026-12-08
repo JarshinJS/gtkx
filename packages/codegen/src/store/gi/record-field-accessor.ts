@@ -7,10 +7,19 @@ import type { FieldSlot } from "../../gir/size.js";
 import type { TypeId } from "../../gir/type-id.js";
 import type { GirType } from "../../gir/type.js";
 import type { ModuleContext } from "../../writer/context.js";
-import { isInlineCallbackRef, renderDescriptor } from "../../analysis/descriptor-render.js";
-import { tStruct } from "../../analysis/descriptor.js";
-import { renderTsType } from "../../analysis/ts-type.js";
-import { isByteSequence, isUnboundedArray } from "../../analysis/type-shape.js";
+import { hasCallbackType } from "../../analysis/callback-shape.js";
+import { renderDescriptor } from "../../analysis/descriptor-render.js";
+import { hasUnsupportedHashTableSlot } from "../../analysis/hash-table-admission.js";
+import { renderParameterTsType, renderTsType } from "../../analysis/ts-type.js";
+import {
+    hasPrimitivePointer,
+    hasScalarPointer,
+    hasUnknownLengthArray,
+    isByteSequence,
+    isScalarRef,
+    isUnboundedArray,
+    primitiveCategoryThroughAliases,
+} from "../../analysis/type-shape.js";
 import { indent, renderBlock } from "../../writer/emit.js";
 import { getDoc } from "./doc-spec.js";
 import {
@@ -25,6 +34,7 @@ import { isValueMarshalable } from "./value-marshalable.js";
 
 type FieldWriteSpec = {
     descriptor: string;
+    isValue: boolean;
     slot: FieldSlot;
     targetExpr: string;
     valueExpr: string;
@@ -77,10 +87,10 @@ type StructArrayTarget = {
 type StructArrayAccessorOptions = {
     context: ModuleContext;
     jsName: string;
-    tsType: string;
-    elementDescriptor: string;
+    readType: string;
+    writeType: string;
     offset: number;
-    lengthExpr: string;
+    lengthOffset: number;
     elementSize: number;
     elementFields: GirField[];
 };
@@ -88,7 +98,7 @@ type StructArrayAccessorOptions = {
 type StructArrayResolution = {
     fieldType: TypeId;
     elementFields: GirField[];
-    lengthExpr: string;
+    lengthOffset: number;
     elementSize: number;
 };
 
@@ -100,8 +110,10 @@ type StructArrayElements = {
 type AccessorOptions = {
     context: ModuleContext;
     jsName: string;
-    tsType: string;
+    readType: string;
+    writeType: string;
     descriptor: string;
+    isValue: boolean;
     slot: FieldSlot;
     fieldType: TypeId;
 };
@@ -116,41 +128,105 @@ type InlineArrayResolution = {
 type InlineArrayAccessorOptions = {
     context: ModuleContext;
     jsName: string;
-    tsType: string;
+    readType: string;
+    writeType: string;
     descriptor: string;
     offset: number;
     resolution: InlineArrayResolution;
 };
 
-const isMarshalableField = (context: ModuleContext, field: GirField): boolean => {
-    if (field.cType?.endsWith("*") === true) {
-        return true;
+const embeddedRecordType = (
+    context: ModuleContext,
+    field: GirField,
+): Extract<GirType, { kind: "record" }> | undefined => {
+    if (field.cType?.endsWith("*") === true || field.type === undefined) {
+        return undefined;
     }
 
-    const type = field.type === undefined ? undefined : context.library.typeFor(field.type);
+    const type = context.library.typeFor(field.type);
 
-    if (type?.kind !== "record") {
-        return true;
-    }
-
-    return isValueMarshalable(context, type.namespace.name, type.value);
+    return type?.kind === "record" ? type : undefined;
 };
 
+const isViewableRecord = (record: GirRecord): boolean =>
+    !record.isVtable && !record.opaque && !record.disguised && record.fields.length > 0;
+
+/**
+ * Whether a field embeds by value a record or union that holds pointers. Like GJS (`gi/boxed.cpp`), GTKX reads
+ * such a field as a view into the parent's memory that keeps the parent alive. The field itself cannot be
+ * assigned: copying the bytes would alias pointers the parent already owns.
+ */
+const isEmbeddedPointerRecordField = (context: ModuleContext, field: GirField): boolean => {
+    const type = embeddedRecordType(context, field);
+
+    return type !== undefined && !isValueMarshalable(context, type.namespace.name, type.value);
+};
+
+const isMarshalableField = (context: ModuleContext, field: GirField): boolean => {
+    const type = embeddedRecordType(context, field);
+
+    return (
+        type === undefined ||
+        isValueMarshalable(context, type.namespace.name, type.value) ||
+        isViewableRecord(type.value)
+    );
+};
+
+const isVisibleField = (field: GirField): field is GirField & { type: TypeId } =>
+    field.introspectable && !field.private && field.type !== undefined;
+
+const isPublicField = (context: ModuleContext, field: GirField): field is GirField & { type: TypeId } =>
+    isVisibleField(field) &&
+    !hasUnsupportedHashTableSlot(context.library, field.type) &&
+    !hasCallbackType(context.library, field.type) &&
+    !hasPrimitivePointer(context.library, field.type) &&
+    !hasUnknownLengthArray(context.library, field.type) &&
+    !hasScalarPointer(context.library, field.type, field.cType);
+
 const isEmittableField = (context: ModuleContext, field: GirField): field is GirField & { type: TypeId } =>
-    !field.private &&
-    field.type !== undefined &&
-    !isInlineCallbackRef(context.library, field.type) &&
-    isMarshalableField(context, field);
+    isPublicField(context, field) && isMarshalableField(context, field);
+
+/**
+ * Whether the field holds a value the runtime's public `read` and `write` accept: a number, boolean or enum, or a
+ * record embedded by value that holds no pointers. Other fields go through the internal pointer field accessors.
+ */
+const isValueField = (context: ModuleContext, field: GirField & { type: TypeId }): boolean =>
+    isScalarRef(context.library, field.type) ||
+    (isInlineField(context, field) && !isEmbeddedPointerRecordField(context, field));
+
+const fieldReader = (context: ModuleContext, isValue: boolean): string => {
+    if (isValue) {
+        context.addRuntimeImport("read");
+
+        return "read";
+    }
+
+    context.addRuntimeInternalImport("readPointerField");
+
+    return "readPointerField";
+};
+
+const fieldWriter = (context: ModuleContext, isValue: boolean): string => {
+    if (isValue) {
+        context.addRuntimeImport("write");
+
+        return "write";
+    }
+
+    context.addRuntimeInternalImport("writePointerField");
+
+    return "writePointerField";
+};
 
 const emitFieldWrite = (context: ModuleContext, spec: FieldWriteSpec): string => {
     const { descriptor, slot, targetExpr, valueExpr } = spec;
-    context.addRuntimeImport("write");
+    const write = fieldWriter(context, spec.isValue);
 
     if (slot.bitWidth === undefined) {
         context.addRuntimeImport("toNative");
 
         return (
-            `write(${targetExpr}, ${descriptor}, ${String(slot.byteOffset)}, ` +
+            `${write}(${targetExpr}, ${descriptor}, ${String(slot.byteOffset)}, ` +
             `toNative(${descriptor}, ${valueExpr}));`
         );
     }
@@ -229,7 +305,11 @@ const admitAccessibleField = (
     const target: StructArrayTarget = { field, jsName, slot: slot.slot, siblingFields };
     const hasArray = hasArrayAccessor(context, target);
     const hasAccessor = hasArray || isAccessibleFieldType(context, field.type);
-    const isSettable = field.writable && (hasArray || isStorableFieldType(context, field.type));
+    const isSettable =
+        field.writable &&
+        !isEmbeddedPointerRecordField(context, field) &&
+        !sizesPointerArray(context, field, siblingFields) &&
+        (hasArray || isStorableFieldType(context, field.type));
 
     return hasAccessor ? { ...admitted, isSettable } : undefined;
 };
@@ -248,19 +328,11 @@ const resolveRecordFieldEntry = (
 
     return {
         jsName: admitted.jsName,
-        tsType: fieldTsType(context, admitted.field.type),
+        tsType: renderTsType(context, admitted.field.type),
         isWritable: admitted.isSettable,
         doc: admitted.field.doc,
         annotations: admitted.field.annotations,
     };
-};
-
-const fieldTsType = (context: ModuleContext, ref: TypeId | undefined, isNullable = false): string => {
-    if (ref !== undefined && context.library.typeFor(ref)?.kind === "callback") {
-        return isNullable ? "bigint | null" : "bigint";
-    }
-
-    return renderTsType(context, ref, isNullable);
 };
 
 const renderRecordFieldAccessor = (
@@ -285,16 +357,23 @@ const renderRecordFieldAccessor = (
     }
 
     const descriptor = context.hoistDescriptor(
-        renderDescriptor(context, field.type, "none", { isInline: isInlineField(context, field) }),
+        renderDescriptor(context, field.type, "none", {
+            isInline: isInlineField(context, field),
+            isReceived: true,
+            hasOwnedStorage: hasOwnedFieldStorage(field),
+        }),
     );
 
-    const tsType = fieldTsType(context, field.type);
+    const readType = renderTsType(context, field.type);
+    const writeType = renderParameterTsType(context, field.type, { isValueWidened: false });
 
     const accessorOptions: AccessorOptions = {
         context,
         jsName,
-        tsType,
+        readType,
+        writeType,
         descriptor,
+        isValue: isValueField(context, field),
         slot: slot.slot,
         fieldType: field.type,
     };
@@ -326,12 +405,10 @@ const isAccessorEligibleType = (context: ModuleContext, ref: TypeId): boolean =>
         case "alias": {
             return true;
         }
-        case "callback": {
-            return context.library.nameFor(ref) !== undefined;
-        }
         case "carray": {
             return type.fixedSize !== undefined && type.arrayCType?.endsWith("*") === true;
         }
+        case "callback":
         case "list":
         case "hashtable":
         case "varargs": {
@@ -342,6 +419,9 @@ const isAccessorEligibleType = (context: ModuleContext, ref: TypeId): boolean =>
 
 const isInlineField = (context: ModuleContext, field: GirField): boolean =>
     field.type !== undefined && resolveInlineStructFields(context, field.type, field.cType) !== undefined;
+
+const hasOwnedFieldStorage = (field: GirField): boolean =>
+    field.cType !== undefined && field.cType.includes("*") && !field.cType.trimStart().startsWith("const ");
 
 const resolveInlineStructFields = (
     context: ModuleContext,
@@ -454,25 +534,31 @@ const resolveInlineArray = (context: ModuleContext, target: StructArrayTarget): 
         element: type.element,
         count: type.fixedSize,
         stride,
-        isTypedByteArray: context.library.isByteArrayTyped && isByteSequence(context.library, type),
+        isTypedByteArray: isByteSequence(context.library, type),
     };
 };
 
-const arrayLengthExpression = (
+const arrayLengthField = (
     arrayRef: Extract<GirType, { kind: "carray" }>,
     siblingFields: GirField[],
-): string | undefined => {
-    if (arrayRef.fixedSize !== undefined || arrayRef.lengthParameterIndex === undefined) {
-        return undefined;
-    }
+): GirField | undefined =>
+    arrayRef.fixedSize === undefined && arrayRef.lengthParameterIndex !== undefined
+        ? siblingFields.filter((field) => !field.private)[arrayRef.lengthParameterIndex]
+        : undefined;
 
-    const lengthField = siblingFields.filter((field) => !field.private)[arrayRef.lengthParameterIndex];
+const COUNT_FIELD_NAME = /^(?:n|num)_(?<counted>.+)$/u;
 
-    if (lengthField === undefined) {
-        return undefined;
-    }
+const sizesPointerArray = (context: ModuleContext, field: GirField, siblingFields: GirField[]): boolean => {
+    const counted = COUNT_FIELD_NAME.exec(field.name)?.groups?.counted;
 
-    return `this.${toCamelIdentifier(lengthField.name)}`;
+    return siblingFields.some((sibling) => {
+        const type = sibling.type === undefined ? undefined : context.library.typeFor(sibling.type);
+
+        return (
+            (type?.kind === "carray" && arrayLengthField(type, siblingFields) === field) ||
+            (sibling.name === counted && sibling.cType?.trim().endsWith("*") === true)
+        );
+    });
 };
 
 const visitInlineStructSlot = (
@@ -483,7 +569,7 @@ const visitInlineStructSlot = (
 ): void => {
     const { field, slot } = entry;
 
-    if (field.private || field.type === undefined || isInlineCallbackRef(context.library, field.type)) {
+    if (!isPublicField(context, field)) {
         return;
     }
 
@@ -501,7 +587,12 @@ const visitInlineStructSlot = (
         return;
     }
 
-    const descriptor = context.hoistDescriptor(renderDescriptor(context, field.type, "none"));
+    const descriptor = context.hoistDescriptor(
+        renderDescriptor(context, field.type, "none", {
+            isReceived: true,
+            hasOwnedStorage: hasOwnedFieldStorage(field),
+        }),
+    );
     visitors.leaf({ jsName, descriptor, offset, slot, type: field.type });
 };
 
@@ -533,12 +624,12 @@ const inlineLeafCount = (context: ModuleContext, fields: GirField[]): number => 
     return count;
 };
 
-const elementAccessExpr = (descriptor: string, offset: number): string =>
-    `read(__array, ${descriptor}, __base + ${String(offset)})`;
+const elementAccessExpr = (reader: string, descriptor: string, offset: number): string =>
+    `${reader}(__array, ${descriptor}, __base + ${String(offset)})`;
 
 const renderElementReadEntry = (context: ModuleContext, visit: InlineFieldVisit): string => {
     const { jsName, descriptor, offset, slot, type } = visit;
-    const access = elementAccessExpr(descriptor, offset);
+    const access = elementAccessExpr(fieldReader(context, isScalarRef(context.library, type)), descriptor, offset);
 
     if (slot.bitWidth === undefined) {
         return `${jsName}: ${access} as ${renderTsType(context, type, false)}`;
@@ -564,16 +655,18 @@ const renderElementReadObject = (context: ModuleContext, fields: GirField[], bas
     return `{ ${entries.join(", ")} }`;
 };
 
-const renderElementWriteStatement = (visit: InlineFieldVisit, valuePath: string): string => {
-    const { jsName, descriptor, offset, slot } = visit;
+const renderElementWriteStatement = (context: ModuleContext, visit: InlineFieldVisit, valuePath: string): string => {
+    const { jsName, descriptor, offset, slot, type } = visit;
     const valueExpr = `${valuePath}.${jsName}`;
 
     if (slot.bitWidth === undefined) {
-        return `write(__array, ${descriptor}, __base + ${String(offset)}, ${valueExpr});`;
+        const write = fieldWriter(context, isScalarRef(context.library, type));
+
+        return `${write}(__array, ${descriptor}, __base + ${String(offset)}, ${valueExpr});`;
     }
 
     const merged = mergeBitfield(
-        `(${elementAccessExpr(descriptor, offset)} as number)`,
+        `(${elementAccessExpr(fieldReader(context, true), descriptor, offset)} as number)`,
         valueExpr,
         bitMask(slot.bitWidth),
         slot.bitOffset ?? 0,
@@ -587,7 +680,7 @@ const appendElementWriteStatements = (context: ModuleContext, options: ElementWr
 
     visitInlineStructFields(context, fields, baseOffset, {
         leaf: (visit) => {
-            out.push(renderElementWriteStatement(visit, valuePath));
+            out.push(renderElementWriteStatement(context, visit, valuePath));
         },
         nested: (jsName, nested, offset) => {
             appendElementWriteStatements(context, {
@@ -600,26 +693,33 @@ const appendElementWriteStatements = (context: ModuleContext, options: ElementWr
     });
 };
 
+const countedArrayStatement = (context: ModuleContext, options: StructArrayAccessorOptions): string => {
+    context.addRuntimeInternalImport("readCountedArray");
+
+    const args = [options.offset, options.lengthOffset, options.elementSize].map(String).join(", ");
+
+    return `const { length: __length, data: __array } = readCountedArray(getHandle(this), ${args});`;
+};
+
 const structArrayGetterBlock = (options: StructArrayAccessorOptions): string => {
-    const { context, jsName, tsType, elementDescriptor, offset, lengthExpr, elementSize, elementFields } = options;
+    const { context, jsName, readType, elementSize, elementFields } = options;
     const element = renderElementReadObject(context, elementFields, 0);
     const loop = [`const __base = __index * ${String(elementSize)};`, `__result.push(${element});`].join("\n");
-    const handleType = "ReturnType<typeof getHandle>";
 
     const body = [
-        `const __array = read(getHandle(this), ${elementDescriptor}, ${String(offset)}) as ${handleType};`,
-        `const __result: ${tsType} = [];`,
-        `for (let __index = 0; __index < ${lengthExpr}; __index++) {`,
+        countedArrayStatement(context, options),
+        `const __result: ${readType} = [];`,
+        "for (let __index = 0; __index < __length; __index++) {",
         indent(loop, 1),
         "}",
         "return __result;",
     ].join("\n");
 
-    return renderBlock(`get ${jsName}(): ${tsType}`, body);
+    return renderBlock(`get ${jsName}(): ${readType}`, body);
 };
 
 const structArraySetterStatements = (context: ModuleContext, options: StructArrayAccessorOptions): string => {
-    const { elementDescriptor, offset, elementSize, elementFields, lengthExpr } = options;
+    const { elementSize, elementFields } = options;
     const writes: string[] = [];
 
     appendElementWriteStatements(context, {
@@ -632,18 +732,16 @@ const structArraySetterStatements = (context: ModuleContext, options: StructArra
     const loop = [`const __base = __index * ${String(elementSize)};`, ...writes].join("\n");
 
     return [
-        `const __descriptor = ${elementDescriptor};`,
-        `const __array = read(getHandle(this), __descriptor, ${String(offset)}) as ReturnType<typeof getHandle>;`,
-        "for (const [__index, __element] of __value.entries()) {",
-        indent(`if (__index >= ${lengthExpr}) {\n    break;\n}\n\n${loop}`, 1),
+        countedArrayStatement(context, options),
+        "for (const [__index, __element] of fixedArrayEntries(__value, __length)) {",
+        indent(loop, 1),
         "}",
-        `write(getHandle(this), __descriptor, ${String(offset)}, __array);`,
     ].join("\n");
 };
 
 const structArraySetterBlock = (options: StructArrayAccessorOptions): string =>
     renderBlock(
-        `set ${options.jsName}(__value: ${options.tsType})`,
+        `set ${options.jsName}(__value: ${options.writeType})`,
         structArraySetterStatements(options.context, options),
     );
 
@@ -675,14 +773,39 @@ const resolveStructArrayElements = (context: ModuleContext, fieldType: TypeId): 
     return { arrayType, elementFields };
 };
 
+const COUNT_CATEGORIES: Set<PrimitiveCategory | undefined> = new Set<PrimitiveCategory | undefined>([
+    "int32",
+    "uint32",
+]);
+
+/** The byte offset of the 32-bit field a record stores an array's element count in. */
+const arrayLengthOffset = (
+    context: ModuleContext,
+    arrayRef: Extract<GirType, { kind: "carray" }>,
+    siblingFields: GirField[],
+): number | undefined => {
+    const lengthField = arrayLengthField(arrayRef, siblingFields);
+
+    if (
+        lengthField?.type === undefined ||
+        !COUNT_CATEGORIES.has(primitiveCategoryThroughAliases(context.library, lengthField.type))
+    ) {
+        return undefined;
+    }
+
+    const entry = computeRecordFieldSlots(context, siblingFields).slots.find(({ field }) => field === lengthField);
+
+    return entry?.slot.bitWidth === undefined ? entry?.slot.byteOffset : undefined;
+};
+
 const resolveStructArrayShape = (
     context: ModuleContext,
     elements: StructArrayElements,
     siblingFields: GirField[],
-): { lengthExpr: string; elementSize: number } | undefined => {
-    const lengthExpr = arrayLengthExpression(elements.arrayType, siblingFields);
+): { lengthOffset: number; elementSize: number } | undefined => {
+    const lengthOffset = arrayLengthOffset(context, elements.arrayType, siblingFields);
 
-    if (lengthExpr === undefined) {
+    if (lengthOffset === undefined) {
         return undefined;
     }
 
@@ -692,7 +815,7 @@ const resolveStructArrayShape = (
         return undefined;
     }
 
-    return { lengthExpr, elementSize };
+    return { lengthOffset, elementSize };
 };
 
 const resolveStructArray = (context: ModuleContext, target: StructArrayTarget): StructArrayResolution | undefined => {
@@ -717,7 +840,7 @@ const resolveStructArray = (context: ModuleContext, target: StructArrayTarget): 
     return {
         fieldType: field.type,
         elementFields: elements.elementFields,
-        lengthExpr: shape.lengthExpr,
+        lengthOffset: shape.lengthOffset,
         elementSize: shape.elementSize,
     };
 };
@@ -726,8 +849,8 @@ const inlineArrayElementOffset = (options: InlineArrayAccessorOptions): string =
     `${String(options.offset)} + __index * ${String(options.resolution.stride)}`;
 
 const inlineArrayGetterBlock = (options: InlineArrayAccessorOptions): string => {
-    const { context, jsName, tsType, descriptor, resolution } = options;
-    const container = resolution.isTypedByteArray ? `new ${tsType}(${String(resolution.count)})` : "[]";
+    const { context, jsName, readType, descriptor, resolution } = options;
+    const container = resolution.isTypedByteArray ? `new Uint8Array(${String(resolution.count)})` : "[]";
 
     const element = wrapReturnValue(context, {
         ref: resolution.element,
@@ -736,31 +859,37 @@ const inlineArrayGetterBlock = (options: InlineArrayAccessorOptions): string => 
     });
 
     const body = [
-        `const __result: ${tsType} = ${container};`,
+        `const __result: ${readType} = ${container};`,
         `for (let __index = 0; __index < ${String(resolution.count)}; __index++) {`,
         indent(`__result[__index] = ${element};`, 1),
         "}",
         "return __result;",
     ].join("\n");
 
-    return renderBlock(`get ${jsName}(): ${tsType}`, body);
+    return renderBlock(`get ${jsName}(): ${readType}`, body);
 };
 
 const inlineArraySetterBlock = (options: InlineArrayAccessorOptions): string => {
-    const { jsName, tsType, descriptor, resolution } = options;
+    const { jsName, writeType, descriptor, resolution } = options;
+    const count = String(resolution.count);
 
     const write =
         `write(getHandle(this), ${descriptor}, ${inlineArrayElementOffset(options)}, ` +
         `toNative(${descriptor}, __element));`;
 
     const body = [
-        "for (const [__index, __element] of __value.entries()) {",
-        indent(`if (__index >= ${String(resolution.count)}) {\n    break;\n}\n\n${write}`, 1),
+        `for (const [__index, __element] of fixedArrayEntries(__value, ${count})) {`,
+        indent(write, 1),
         "}",
     ].join("\n");
 
-    return renderBlock(`set ${jsName}(__value: ${tsType})`, body);
+    return renderBlock(`set ${jsName}(__value: ${writeType})`, body);
 };
+
+const BIGINT_VIEW_NUMBER_CATEGORIES: Set<PrimitiveCategory | undefined> = new Set(["int64", "uint64"]);
+
+const canWriteTypedArrayView = (context: ModuleContext, element: TypeId): boolean =>
+    !BIGINT_VIEW_NUMBER_CATEGORIES.has(primitiveCategoryThroughAliases(context.library, element));
 
 const renderInlineArrayAccessor = (context: ModuleContext, target: StructArrayTarget): string | undefined => {
     const resolution = resolveInlineArray(context, target);
@@ -777,8 +906,14 @@ const renderInlineArrayAccessor = (context: ModuleContext, target: StructArrayTa
     const options: InlineArrayAccessorOptions = {
         context,
         jsName,
-        tsType: renderTsType(context, field.type, false),
-        descriptor: context.hoistDescriptor(renderDescriptor(context, resolution.element, "none", { isInline: true })),
+        readType: renderTsType(context, field.type, false),
+        writeType: renderParameterTsType(context, field.type, {
+            isValueWidened: false,
+            canAcceptTypedArrayViews: canWriteTypedArrayView(context, resolution.element),
+        }),
+        descriptor: context.hoistDescriptor(
+            renderDescriptor(context, resolution.element, "none", { isInline: true, isReceived: true }),
+        ),
         offset: slot.byteOffset,
         resolution,
     };
@@ -790,6 +925,7 @@ const renderInlineArrayAccessor = (context: ModuleContext, target: StructArrayTa
     }
 
     if (field.writable) {
+        context.addRuntimeInternalImport("fixedArrayEntries");
         context.addRuntimeImport("write");
         context.addRuntimeImport("toNative");
         blocks.push(inlineArraySetterBlock(options));
@@ -806,22 +942,16 @@ const renderStructArrayAccessor = (context: ModuleContext, target: StructArrayTa
     }
 
     const { field, jsName, slot } = target;
-    const { fieldType, elementFields, lengthExpr, elementSize } = resolution;
-    context.addRuntimeImport("read");
+    const { fieldType, elementFields, lengthOffset, elementSize } = resolution;
     context.addRuntimeImport("getHandle");
-    context.addRuntimeImport("t");
 
     const options: StructArrayAccessorOptions = {
         context,
         jsName,
-        tsType: renderTsType(context, fieldType, false),
-        elementDescriptor: tStruct("borrowed", {
-            size: `${lengthExpr} * ${String(elementSize)}`,
-            wrapperClass: undefined,
-            isCallerAllocated: false,
-        }),
+        readType: renderTsType(context, fieldType, false),
+        writeType: renderParameterTsType(context, fieldType, { isValueWidened: false }),
         offset: slot.byteOffset,
-        lengthExpr,
+        lengthOffset,
         elementSize,
         elementFields,
     };
@@ -833,7 +963,7 @@ const renderStructArrayAccessor = (context: ModuleContext, target: StructArrayTa
     }
 
     if (field.writable) {
-        context.addRuntimeImport("write");
+        context.addRuntimeInternalImport("fixedArrayEntries");
         blocks.push(structArraySetterBlock(options));
     }
 
@@ -841,12 +971,12 @@ const renderStructArrayAccessor = (context: ModuleContext, target: StructArrayTa
 };
 
 const getterBlock = (options: AccessorOptions): string => {
-    const { context, jsName, tsType, descriptor, slot, fieldType } = options;
-    context.addRuntimeImport("read");
+    const { context, jsName, readType, descriptor, slot, fieldType } = options;
+    const read = fieldReader(context, options.isValue);
     context.addRuntimeImport("getHandle");
 
     if (slot.bitWidth === undefined) {
-        const valueExpression = `read(getHandle(this), ${descriptor}, ${String(slot.byteOffset)})`;
+        const valueExpression = `${read}(getHandle(this), ${descriptor}, ${String(slot.byteOffset)})`;
 
         const wrapped = wrapReturnValue(context, {
             ref: fieldType,
@@ -856,34 +986,36 @@ const getterBlock = (options: AccessorOptions): string => {
 
         const body = `return ${wrapped};`;
 
-        return renderBlock(`get ${jsName}(): ${tsType}`, body);
+        return renderBlock(`get ${jsName}(): ${readType}`, body);
     }
 
     const mask = bitMask(slot.bitWidth);
     const shift = slot.bitOffset ?? 0;
-    const readUnit = `const __unit = read(getHandle(this), ${descriptor}, ${String(slot.byteOffset)}) as number;`;
-    const body = `${readUnit}\nreturn (((__unit >>> ${String(shift)}) & ${String(mask)}) >>> 0) as ${tsType};`;
+    const readUnit = `const __unit = ${read}(getHandle(this), ${descriptor}, ${String(slot.byteOffset)}) as number;`;
+    const body = `${readUnit}\nreturn (((__unit >>> ${String(shift)}) & ${String(mask)}) >>> 0) as ${readType};`;
 
-    return renderBlock(`get ${jsName}(): ${tsType}`, body);
+    return renderBlock(`get ${jsName}(): ${readType}`, body);
 };
 
-const setterBody = (context: ModuleContext, descriptor: string, slot: FieldSlot): string => {
+const setterBlock = (options: AccessorOptions): string => {
+    const { context, descriptor, isValue, slot } = options;
     context.addRuntimeImport("getHandle");
 
-    return emitFieldWrite(context, { descriptor, slot, targetExpr: "getHandle(this)", valueExpr: "value" });
+    return renderBlock(
+        `set ${options.jsName}(value: ${options.writeType})`,
+        emitFieldWrite(context, { descriptor, isValue, slot, targetExpr: "getHandle(this)", valueExpr: "value" }),
+    );
 };
 
-const setterBlock = (options: AccessorOptions): string =>
-    renderBlock(
-        `set ${options.jsName}(value: ${options.tsType})`,
-        setterBody(options.context, options.descriptor, options.slot),
-    );
-
 export {
-    fieldTsType,
+    hasOwnedFieldStorage,
+    isEmbeddedPointerRecordField,
     isEmittableField,
     isInlineField,
+    isPublicField,
     isStorableFieldType,
+    isValueField,
+    isVisibleField,
     emitFieldWrite,
     resolveRecordFieldEntry,
     renderRecordFieldAccessor,

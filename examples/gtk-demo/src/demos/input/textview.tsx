@@ -8,6 +8,7 @@ import {
     GtkAdjustment,
     GtkButton,
     GtkEntry,
+    GtkFrame,
     GtkPaned,
     GtkScale,
     GtkScrolledWindow,
@@ -15,9 +16,9 @@ import {
     GtkTextChildAnchor,
     GtkTextTag,
     GtkTextView,
+    GtkWindow,
 } from "@gtkx/jsx/gtk";
-import { useParentWindow } from "@gtkx/react";
-import { type RefObject, useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, useRef, useState } from "react";
 import type { Demo } from "../types.js";
 import { lookupIconPaintable } from "../icon-paintable.js";
 import sourceCode from "./textview.tsx?raw";
@@ -28,21 +29,38 @@ type ImagesSectionProps = {
 };
 
 type PrimaryTextViewProps = {
-    textView1Ref: RefObject<Gtk.TextView | null>;
     setSharedBuffer: (buffer: Gtk.TextBuffer | null) => void;
+    anchorSetters: TextViewAnchorSetters;
     iconPaintable: Gtk.IconPaintable | null;
     nuclearPaintable: Gdk.Texture;
     onClickMe: () => void;
 };
 
 type SecondaryTextViewProps = {
-    textView2Ref: RefObject<Gtk.TextView | null>;
     sharedBuffer: Gtk.TextBuffer | null;
+    anchors: TextViewAnchors;
+    onClickMe: () => void;
+};
+
+type TextViewAnchors = {
+    button: Gtk.TextChildAnchor | null;
+    dropdown: Gtk.TextChildAnchor | null;
+    scale: Gtk.TextChildAnchor | null;
+    entry: Gtk.TextChildAnchor | null;
+};
+
+type TextViewAnchorSetters = {
+    [Key in keyof TextViewAnchors]: (anchor: TextViewAnchors[Key]) => void;
 };
 
 const SCALE_XX_SMALL = 0.5787037037037;
 const SCALE_X_LARGE = 1.44;
 const headingProps = { weight: Pango.Weight.BOLD, size: 15 * Pango.SCALE } as const;
+const widgetOptions = [
+    { id: "opt1", value: "Option 1" },
+    { id: "opt2", value: "Option 2" },
+    { id: "opt3", value: "Option 3" },
+];
 
 const textviewDemo: Demo = {
     id: "textview",
@@ -91,117 +109,16 @@ function createNuclearTexture(): Gdk.Texture {
     builder.setHeight(size);
     builder.setStride(stride);
     builder.setFormat(Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED);
+    const texture = builder.build();
+    surface.finish();
 
-    return builder.build();
-}
-
-function findChildAnchors(buffer: Gtk.TextBuffer): Gtk.TextChildAnchor[] {
-    const anchors: Gtk.TextChildAnchor[] = [];
-    const iter = buffer.getStartIter();
-
-    do {
-        const anchor = iter.getChildAnchor();
-
-        if (anchor) {
-            anchors.push(anchor);
-        }
-    } while (iter.forwardChar());
-
-    return anchors;
-}
-
-function attachButtonClone(view: Gtk.TextView, anchor: Gtk.TextChildAnchor, onClickMe?: () => void) {
-    const btn = new Gtk.Button();
-    btn.setLabel("Click Me");
-
-    if (onClickMe) {
-        btn.on("clicked", onClickMe);
-    }
-
-    view.addChildAtAnchor(btn, anchor);
-}
-
-function attachWidgetClones(view: Gtk.TextView, anchors: Gtk.TextChildAnchor[], onClickMe?: () => void) {
-    if (anchors[0]) {
-        attachButtonClone(view, anchors[0], onClickMe);
-    }
-
-    if (anchors[1]) {
-        const dd = Gtk.DropDown.newFromStrings(["Option 1", "Option 2", "Option 3"]);
-        view.addChildAtAnchor(dd, anchors[1]);
-    }
-
-    if (anchors[2]) {
-        const adj = Gtk.Adjustment.new(0, 0, 100, 1, 10, 0);
-        const scale = Gtk.Scale.new(Gtk.Orientation.HORIZONTAL, adj);
-        scale.setSizeRequest(100, -1);
-        view.addChildAtAnchor(scale, anchors[2]);
-    }
-
-    if (anchors[3]) {
-        const entry = new Gtk.Entry();
-        entry.setWidthChars(10);
-        view.addChildAtAnchor(entry, anchors[3]);
-    }
-}
-
-function recursiveAttachView(depth: number, view: Gtk.TextView, anchor: Gtk.TextChildAnchor) {
-    if (depth > 4) {
-        return;
-    }
-
-    const childView = new Gtk.TextView();
-    childView.setBuffer(view.getBuffer());
-    childView.setSizeRequest(260 - 20 * depth, -1);
-    const frame = new Gtk.Frame();
-    frame.setChild(childView);
-    view.addChildAtAnchor(frame, anchor);
-    recursiveAttachView(depth + 1, childView, anchor);
-}
-
-function handleEasterEgg(parentWindow: Gtk.Window | null, windowRef: RefObject<Gtk.Window | null>) {
-    if (windowRef.current) {
-        windowRef.current.present();
-
-        return;
-    }
-
-    const buffer = new Gtk.TextBuffer();
-    const iter = buffer.getStartIter();
-    buffer.insert(iter, "This buffer is shared by a set of nested text views.\n Nested view:\n", -1);
-    const anchor = buffer.createChildAnchor(iter);
-    buffer.insert(iter, "\nDon't do this in production applications, please.\n", -1);
-    const view = new Gtk.TextView();
-    view.setBuffer(buffer);
-    view.setWrapMode(Gtk.WrapMode.WORD);
-    recursiveAttachView(0, view, anchor);
-    const win = new Gtk.Window();
-    windowRef.current = win;
-
-    if (parentWindow) {
-        win.setTransientFor(parentWindow);
-        win.setModal(true);
-    }
-
-    win.on("close-request", () => {
-        windowRef.current = null;
-
-        return Gdk.EVENT_PROPAGATE;
-    });
-
-    const sw = new Gtk.ScrolledWindow();
-    sw.setChild(view);
-    win.setChild(sw);
-    win.setDefaultSize(300, 400);
-    win.present();
+    return texture;
 }
 
 const TextViewIntroSection = () => (
     <>
-        {
-            "The text widget can display text with all kinds of nifty attributes. It also supports " +
-            "multiple views of the same buffer; this demo is showing the same buffer in two places.\n\n"
-        }
+        {"The text widget can display text with all kinds of nifty attributes. It also supports " +
+            "multiple views of the same buffer; this demo is showing the same buffer in two places.\n\n"}
     </>
 );
 
@@ -321,9 +238,9 @@ const TextViewSpacingSection = () => (
         {"\n"}
         <GtkTextTag name="wide_margins_3" leftMargin={50} rightMargin={50}>
             <GtkTextTag name="double_spaced" pixelsInsideWrap={10}>
-                You can also adjust the amount of space between wrapped lines; this line has extra space
-                between each wrapped line in the same paragraph. To show off wrapping, some filler text:
-                the quick brown fox jumped over the lazy dog. Blah blah blah blah blah blah blah blah blah.
+                You can also adjust the amount of space between wrapped lines; this line has extra space between each
+                wrapped line in the same paragraph. To show off wrapping, some filler text: the quick brown fox jumped
+                over the lazy dog. Blah blah blah blah blah blah blah blah blah.
             </GtkTextTag>
         </GtkTextTag>
         {"\nAlso note that those lines have extra-wide margins.\n\n"}
@@ -348,16 +265,14 @@ const TextViewWrappingSection = () => (
             {"Wrapping. "}
         </GtkTextTag>
         <GtkTextTag name="word_wrap" wrapMode={Gtk.WrapMode.WORD}>
-            This line (and most of the others in this buffer) is word-wrapped, using the proper Unicode
-            algorithm. Word wrap should work in all scripts and languages that GTK supports. Let's make
-            this a long paragraph to demonstrate: blah blah blah blah blah blah blah blah blah blah blah
-            blah blah blah blah
+            This line (and most of the others in this buffer) is word-wrapped, using the proper Unicode algorithm. Word
+            wrap should work in all scripts and languages that GTK supports. Let's make this a long paragraph to
+            demonstrate: blah blah blah blah blah blah blah blah blah blah blah blah blah blah blah
         </GtkTextTag>
         {"\n\n"}
         <GtkTextTag name="char_wrap" wrapMode={Gtk.WrapMode.CHAR}>
-            This line has character-based wrapping, and can wrap between any two character glyphs. Let's
-            make this a long paragraph to demonstrate: blah blah blah blah blah blah blah blah blah blah
-            blah blah blah blah blah
+            This line has character-based wrapping, and can wrap between any two character glyphs. Let's make this a
+            long paragraph to demonstrate: blah blah blah blah blah blah blah blah blah blah blah blah blah blah blah
         </GtkTextTag>
         {"\n\n"}
         <GtkTextTag name="no_wrap" wrapMode={Gtk.WrapMode.NONE}>
@@ -382,9 +297,8 @@ const TextViewJustificationSection = () => (
         </GtkTextTag>
         {"\n\n"}
         <GtkTextTag name="wide_margins" leftMargin={50} rightMargin={50}>
-            This line has big wide margins. Text text text text text text text text text text text text
-            text text text text text text text text text text text text text text text text text text
-            text text text text text.
+            This line has big wide margins. Text text text text text text text text text text text text text text text
+            text text text text text text text text text text text text text text text text text text text text.
         </GtkTextTag>
         {"\n\n"}
     </>
@@ -395,15 +309,13 @@ const TextViewInternationalSection = () => (
         <GtkTextTag name="heading-intl" {...headingProps}>
             {"Internationalization. "}
         </GtkTextTag>
-        {
-            " You can put all sorts of Unicode text in the buffer.\n\n" +
+        {" You can put all sorts of Unicode text in the buffer.\n\n" +
             "German (Deutsch Süd) Grüß Gott\n" +
             "Greek (Ελληνικά) Γειά σας\n" +
             "Hebrew שלום\n" +
             "Japanese (日本語)\n\n" +
             "The widget properly handles bidirectional text, word wrapping, DOS/UNIX/Unicode paragraph " +
-            "separators, grapheme boundaries, and so on using the Pango internationalization framework.\n"
-        }
+            "separators, grapheme boundaries, and so on using the Pango internationalization framework.\n"}
         {"Here's a word-wrapped quote in a right-to-left language:\n"}
         <GtkTextTag
             name="rtl_quote"
@@ -413,54 +325,58 @@ const TextViewInternationalSection = () => (
             leftMargin={20}
             rightMargin={20}
         >
-            وقد بدأ ثلاث من أكثر المؤسسات تقدما في شبكة اكسيون برامجها كمنظمات لا تسعى للربح، ثم تحولت في
-            السنوات الخمس الماضية إلى مؤسسات مالية منظمة، وباتت جزءا من النظام المالي في بلدانها، ولكنها
-            تتخصص في خدمة قطاع المشروعات الصغيرة. وأحد أكثر هذه المؤسسات نجاحا هو «بانكوسول» في بوليفيا.
+            وقد بدأ ثلاث من أكثر المؤسسات تقدما في شبكة اكسيون برامجها كمنظمات لا تسعى للربح، ثم تحولت في السنوات الخمس
+            الماضية إلى مؤسسات مالية منظمة، وباتت جزءا من النظام المالي في بلدانها، ولكنها تتخصص في خدمة قطاع المشروعات
+            الصغيرة. وأحد أكثر هذه المؤسسات نجاحا هو «بانكوسول» في بوليفيا.
         </GtkTextTag>
     </>
 );
 
-const TextViewWidgetsSection = ({ onClickMe }: { onClickMe: () => void }) => {
+const TextViewWidgetsSection = ({
+    onClickMe,
+    anchorSetters: {
+        button: setButtonAnchor,
+        dropdown: setDropdownAnchor,
+        scale: setScaleAnchor,
+        entry: setEntryAnchor,
+    },
+}: {
+    onClickMe: () => void;
+    anchorSetters: TextViewAnchorSetters;
+}) => {
     return (
         <>
             {"\n\nYou can put widgets in the buffer: Here's a button: "}
-            <GtkTextChildAnchor>
+            <GtkTextChildAnchor ref={setButtonAnchor}>
                 <GtkButton label="Click Me" onClicked={onClickMe} />
             </GtkTextChildAnchor>
             {" and a menu: "}
-            <GtkTextChildAnchor>
-                <DropDown
-                    items={[
-                        { id: "opt1", value: "Option 1" },
-                        { id: "opt2", value: "Option 2" },
-                        { id: "opt3", value: "Option 3" },
-                    ]}
-                />
+            <GtkTextChildAnchor ref={setDropdownAnchor}>
+                <DropDown accessibleLabel="Menu" items={widgetOptions} />
             </GtkTextChildAnchor>
             {" and a scale: "}
-            <GtkTextChildAnchor>
+            <GtkTextChildAnchor ref={setScaleAnchor}>
                 <GtkScale
+                    accessibleLabel="Scale"
                     orientation={Gtk.Orientation.HORIZONTAL}
                     adjustment={<GtkAdjustment lower={0} upper={100} stepIncrement={1} pageIncrement={10} />}
                     widthRequest={100}
                 />
             </GtkTextChildAnchor>
             {" finally a text entry: "}
-            <GtkTextChildAnchor>
-                <GtkEntry widthChars={10} />
+            <GtkTextChildAnchor ref={setEntryAnchor}>
+                <GtkEntry accessibleLabel="Text entry" widthChars={10} />
             </GtkTextChildAnchor>
-            {
-                ".\n\nThis demo doesn't demonstrate all the GtkTextBuffer features; it leaves out, " +
+            {".\n\nThis demo doesn't demonstrate all the GtkTextBuffer features; it leaves out, " +
                 "for example: invisible/hidden text, tab stops, application-drawn areas on the sides " +
-                "of the widget for displaying breakpoints and such..."
-            }
+                "of the widget for displaying breakpoints and such..."}
         </>
     );
 };
 
 function PrimaryTextView({
-    textView1Ref,
     setSharedBuffer,
+    anchorSetters,
     iconPaintable,
     nuclearPaintable,
     onClickMe,
@@ -468,10 +384,10 @@ function PrimaryTextView({
     return (
         <GtkScrolledWindow hscrollbarPolicy={Gtk.PolicyType.AUTOMATIC} vscrollbarPolicy={Gtk.PolicyType.AUTOMATIC}>
             <GtkTextView
-                ref={textView1Ref}
                 name="text-view-1"
+                accessibleLabel="Primary text view"
                 wrapMode={Gtk.WrapMode.WORD}
-                buffer={(
+                buffer={
                     <GtkTextBuffer ref={setSharedBuffer}>
                         <TextViewIntroSection />
                         <TextViewFontStylesSection />
@@ -483,88 +399,170 @@ function PrimaryTextView({
                         <TextViewWrappingSection />
                         <TextViewJustificationSection />
                         <TextViewInternationalSection />
-                        <TextViewWidgetsSection onClickMe={onClickMe} />
+                        <TextViewWidgetsSection onClickMe={onClickMe} anchorSetters={anchorSetters} />
                     </GtkTextBuffer>
-                )}
+                }
             />
         </GtkScrolledWindow>
     );
 }
 
-function SecondaryTextView({ textView2Ref, sharedBuffer }: SecondaryTextViewProps) {
+const SecondaryTextViewWidgets = ({ anchors, onClickMe }: Pick<SecondaryTextViewProps, "anchors" | "onClickMe">) => (
+    <>
+        {anchors.button && (
+            <GtkButton key="button" textChildAnchor={anchors.button} label="Click Me" onClicked={onClickMe} />
+        )}
+        {anchors.dropdown && (
+            <DropDown key="dropdown" textChildAnchor={anchors.dropdown} accessibleLabel="Menu" items={widgetOptions} />
+        )}
+        {anchors.scale && (
+            <GtkScale
+                key="scale"
+                textChildAnchor={anchors.scale}
+                accessibleLabel="Scale"
+                orientation={Gtk.Orientation.HORIZONTAL}
+                adjustment={<GtkAdjustment lower={0} upper={100} stepIncrement={1} pageIncrement={10} />}
+                widthRequest={100}
+            />
+        )}
+        {anchors.entry && (
+            <GtkEntry key="entry" textChildAnchor={anchors.entry} accessibleLabel="Text entry" widthChars={10} />
+        )}
+    </>
+);
+
+const SecondaryTextView = ({ sharedBuffer, anchors, onClickMe }: SecondaryTextViewProps) => (
+    <GtkScrolledWindow hscrollbarPolicy={Gtk.PolicyType.AUTOMATIC} vscrollbarPolicy={Gtk.PolicyType.AUTOMATIC}>
+        {sharedBuffer && (
+            <GtkTextView
+                name="text-view-2"
+                accessibleLabel="Secondary text view"
+                wrapMode={Gtk.WrapMode.WORD}
+                buffer={sharedBuffer}
+            >
+                <SecondaryTextViewWidgets anchors={anchors} onClickMe={onClickMe} />
+            </GtkTextView>
+        )}
+    </GtkScrolledWindow>
+);
+
+function NestedTextView({
+    depth,
+    buffer,
+    anchor,
+}: {
+    depth: number;
+    buffer: Gtk.TextBuffer;
+    anchor: Gtk.TextChildAnchor;
+}) {
+    if (depth > 4) {
+        return null;
+    }
+
     return (
-        <GtkScrolledWindow hscrollbarPolicy={Gtk.PolicyType.AUTOMATIC} vscrollbarPolicy={Gtk.PolicyType.AUTOMATIC}>
-            {sharedBuffer && (
-                <GtkTextView ref={textView2Ref} name="text-view-2" wrapMode={Gtk.WrapMode.WORD} buffer={sharedBuffer} />
-            )}
-        </GtkScrolledWindow>
+        <GtkFrame textChildAnchor={anchor}>
+            <GtkTextView
+                buffer={buffer}
+                widthRequest={260 - 20 * depth}
+                accessibleLabel={`Nested text view ${String(depth + 1)}`}
+            >
+                <NestedTextView depth={depth + 1} buffer={buffer} anchor={anchor} />
+            </GtkTextView>
+        </GtkFrame>
     );
 }
 
-function destroyEasterEggWindow(windowRef: RefObject<Gtk.Window | null>) {
-    if (!windowRef.current) {
-        return;
-    }
+function EasterEggWindow({ windowRef, onClose }: { windowRef: RefObject<Gtk.Window | null>; onClose: () => void }) {
+    const [buffer, setBuffer] = useState<Gtk.TextBuffer | null>(null);
+    const [anchor, setAnchor] = useState<Gtk.TextChildAnchor | null>(null);
 
-    windowRef.current.destroy();
-    windowRef.current = null;
+    return (
+        <GtkWindow
+            ref={windowRef}
+            defaultWidth={300}
+            defaultHeight={400}
+            modal
+            onCloseRequest={() => {
+                onClose();
+
+                return Gdk.EVENT_STOP;
+            }}
+        >
+            <GtkScrolledWindow>
+                <GtkTextView
+                    accessibleLabel="Shared nested text"
+                    wrapMode={Gtk.WrapMode.WORD}
+                    buffer={
+                        <GtkTextBuffer ref={setBuffer}>
+                            {"This buffer is shared by a set of nested text views.\n Nested view:\n"}
+                            <GtkTextChildAnchor ref={setAnchor} />
+                            {"\nDon't do this in production applications, please.\n"}
+                        </GtkTextBuffer>
+                    }
+                >
+                    {buffer && anchor && <NestedTextView depth={0} buffer={buffer} anchor={anchor} />}
+                </GtkTextView>
+            </GtkScrolledWindow>
+        </GtkWindow>
+    );
 }
 
-function attachSecondaryWidgets(
-    textView: Gtk.TextView | null,
-    sharedBuffer: Gtk.TextBuffer | null,
-    parentWindow: Gtk.Window | null,
-    easterEggWindowRef: RefObject<Gtk.Window | null>,
-) {
-    if (!textView || !sharedBuffer) {
-        return;
-    }
+function useTextViewAnchors(): { anchors: TextViewAnchors; anchorSetters: TextViewAnchorSetters } {
+    const [button, setButton] = useState<Gtk.TextChildAnchor | null>(null);
+    const [dropdown, setDropdown] = useState<Gtk.TextChildAnchor | null>(null);
+    const [scale, setScale] = useState<Gtk.TextChildAnchor | null>(null);
+    const [entry, setEntry] = useState<Gtk.TextChildAnchor | null>(null);
 
-    const anchors = findChildAnchors(sharedBuffer);
-
-    attachWidgetClones(textView, anchors, () => {
-        handleEasterEgg(parentWindow, easterEggWindowRef);
-    });
-
-    return () => {
-        destroyEasterEggWindow(easterEggWindowRef);
+    return {
+        anchors: { button, dropdown, scale, entry },
+        anchorSetters: { button: setButton, dropdown: setDropdown, scale: setScale, entry: setEntry },
     };
 }
 
 function TextViewDemo() {
-    const parentWindow = useParentWindow();
-    const textView1Ref = useRef<Gtk.TextView | null>(null);
-    const textView2Ref = useRef<Gtk.TextView | null>(null);
     const easterEggWindowRef = useRef<Gtk.Window | null>(null);
     const [sharedBuffer, setSharedBuffer] = useState<Gtk.TextBuffer | null>(null);
+    const { anchors, anchorSetters } = useTextViewAnchors();
+    const [isEasterEggOpen, setIsEasterEggOpen] = useState(false);
     const [iconPaintable] = useState(() => lookupIconPaintable("drive-harddisk", 32));
     const [nuclearPaintable] = useState(createNuclearTexture);
 
     const handleClickMe = () => {
-        handleEasterEgg(parentWindow, easterEggWindowRef);
+        if (easterEggWindowRef.current) {
+            easterEggWindowRef.current.present();
+
+            return;
+        }
+
+        setIsEasterEggOpen(true);
     };
 
-    useLayoutEffect(
-        () => attachSecondaryWidgets(textView2Ref.current, sharedBuffer, parentWindow, easterEggWindowRef),
-        [sharedBuffer, parentWindow],
-    );
-
     return (
-        <GtkPaned
-            orientation={Gtk.Orientation.VERTICAL}
-            resizeStartChild={false}
-            resizeEndChild
-            startChild={(
-                <PrimaryTextView
-                    textView1Ref={textView1Ref}
-                    setSharedBuffer={setSharedBuffer}
-                    iconPaintable={iconPaintable}
-                    nuclearPaintable={nuclearPaintable}
-                    onClickMe={handleClickMe}
+        <>
+            <GtkPaned
+                orientation={Gtk.Orientation.VERTICAL}
+                resizeStartChild={false}
+                resizeEndChild
+                startChild={
+                    <PrimaryTextView
+                        setSharedBuffer={setSharedBuffer}
+                        anchorSetters={anchorSetters}
+                        iconPaintable={iconPaintable}
+                        nuclearPaintable={nuclearPaintable}
+                        onClickMe={handleClickMe}
+                    />
+                }
+                endChild={<SecondaryTextView sharedBuffer={sharedBuffer} anchors={anchors} onClickMe={handleClickMe} />}
+            />
+            {isEasterEggOpen && (
+                <EasterEggWindow
+                    windowRef={easterEggWindowRef}
+                    onClose={() => {
+                        setIsEasterEggOpen(false);
+                    }}
                 />
             )}
-            endChild={<SecondaryTextView textView2Ref={textView2Ref} sharedBuffer={sharedBuffer} />}
-        />
+        </>
     );
 }
 

@@ -1,4 +1,3 @@
-import type * as GObject from "@gtkx/gi/gobject";
 import {
     type AnyClass,
     getClassType,
@@ -9,33 +8,61 @@ import {
     typeName,
     typeParent,
 } from "@gtkx/runtime";
-import { getOrInsert } from "@gtkx/utils";
-import { properties, type PropertyEntry, signals, userEventSignals } from "virtual:gtkx-config";
-import { deferredProps, type ElementBehavior, ELEMENTS } from "./registry.js";
+import {
+    elementMetadataVersion,
+    type ElementPropertyEntry,
+    registeredElementProperties,
+    registeredElementSignals,
+} from "@gtkx/runtime/internal";
+import { CONTROLLED_PROPS, type ControlledProp, defaultPropName } from "@gtkx/config/elements";
+import { future, userEventSignals } from "virtual:gtkx-config";
+import { type ElementBehavior, ELEMENTS } from "./registry.js";
 
 type TypeInfo = {
     typeName: string;
-    properties: Record<string, PropertyEntry>;
+    properties: Record<string, ElementPropertyEntry>;
     signals: Record<string, string>;
     userEventSignals: Set<string>;
+    controlledProps: Record<string, ControlledProp>;
+    defaultProps: Record<string, string>;
+    childNamingProps: Set<string>;
+    childPositionProps: Map<string, string>;
+    anchoredProps: Set<string>;
     behaviors: ElementBehavior[];
-    deferred: Set<string>;
+    omittedProps: Set<string>;
+    createProps: Set<string>;
     declaredConstructOnly: Set<string>;
     isLazy: boolean;
-    hasFlush: boolean;
     constructOnly: Set<string>;
     construct: Set<string>;
     defaults: Record<string, unknown>;
 };
 
+const READABLE = 1;
 const WRITABLE = 2;
 const CONSTRUCT = 4;
 const CONSTRUCT_ONLY = 8;
 const NAME = 0;
 const FLAGS = 1;
 const DEFAULT_VALUE = 2;
+const controlledPropTable: Record<string, Record<string, ControlledProp>> = future.v3ControlledRestore
+    ? CONTROLLED_PROPS
+    : {};
 const ancestryCache: Map<string, string[]> = new Map();
 const typeInfoCache: Map<string, TypeInfo> = new Map();
+const metadataCacheState = { seenVersion: elementMetadataVersion() };
+
+const dropStaleCaches = (): void => {
+    const current = elementMetadataVersion();
+
+    if (metadataCacheState.seenVersion === current) {
+        return;
+    }
+
+    metadataCacheState.seenVersion = current;
+    ancestryCache.clear();
+    typeInfoCache.clear();
+};
 
 const addAncestor = (names: string[], seen: Set<string>, name: string | null): void => {
     if (name === null || seen.has(name)) {
@@ -64,7 +91,7 @@ const buildAncestry = (name: string): string[] => {
     return names;
 };
 
-const ancestryFor = (name: string): string[] => getOrInsert(ancestryCache, name, buildAncestry);
+const ancestryFor = (name: string): string[] => ancestryCache.getOrInsertComputed(name, buildAncestry);
 
 const addAll = <T>(target: Set<T>, source: Iterable<T> | undefined): void => {
     const items = source ?? [];
@@ -75,12 +102,40 @@ const addAll = <T>(target: Set<T>, source: Iterable<T> | undefined): void => {
 };
 
 const accumulateAncestor = (info: TypeInfo, ancestor: string): void => {
-    Object.assign(info.signals, signals[ancestor] ?? {});
+    const config = ELEMENTS[ancestor];
+    Object.assign(info.signals, registeredElementSignals[ancestor] ?? {});
     addAll(info.userEventSignals, userEventSignals[ancestor]);
-    info.behaviors.push(...(ELEMENTS[ancestor]?.behaviors ?? []));
+
+    for (const [prop, controlled] of Object.entries(controlledPropTable[ancestor] ?? {})) {
+        info.controlledProps[prop] ??= controlled;
+    }
+
+    for (const [prop, { namesChild, positionIn, isAnchored }] of Object.entries(CONTROLLED_PROPS[ancestor] ?? {})) {
+        info.defaultProps[defaultPropName(prop)] ??= prop;
+
+        if (namesChild === true) {
+            info.childNamingProps.add(prop);
+        }
+
+        if (positionIn !== undefined && !info.childPositionProps.has(prop)) {
+            info.childPositionProps.set(prop, positionIn);
+        }
+
+        if (isAnchored === true) {
+            info.anchoredProps.add(prop);
+        }
+    }
+
+    if (config?.props?.composition === "factory" && ancestor !== info.typeName) {
+        return;
+    }
+
+    info.behaviors.push(...(config?.behaviors ?? []));
+    addAll(info.omittedProps, config?.omittedProps);
+    addAll(info.declaredConstructOnly, config?.props?.constructOnly);
 };
 
-const resolveProperty = (info: TypeInfo, name: string, entry: PropertyEntry): void => {
+const resolveProperty = (info: TypeInfo, name: string, entry: ElementPropertyEntry): void => {
     if ((entry[FLAGS] & CONSTRUCT_ONLY) !== 0) {
         info.constructOnly.add(name);
     }
@@ -101,17 +156,26 @@ const resolveProperties = (info: TypeInfo): void => {
 };
 
 const applyBehaviorFlags = (info: TypeInfo, behavior: ElementBehavior): void => {
-    if (behavior.flush !== undefined) {
-        info.hasFlush = true;
-    }
-
-    addAll(info.deferred, deferredProps(behavior));
     addAll(info.declaredConstructOnly, behavior.constructOnly);
 };
 
 const resolveBehaviorFlags = (info: TypeInfo): void => {
     for (const behavior of info.behaviors) {
         applyBehaviorFlags(info, behavior);
+    }
+};
+
+const resolveCreateProps = (info: TypeInfo): void => {
+    const config = ELEMENTS[info.typeName];
+    const behaviors = config?.behaviors ?? [];
+
+    for (const behavior of behaviors) {
+        if (behavior.create === undefined) {
+            continue;
+        }
+
+        addAll(info.createProps, config?.props?.constructOnly);
+        addAll(info.createProps, behavior.constructOnly);
     }
 };
 
@@ -123,11 +187,16 @@ const buildTypeInfo = (name: string): TypeInfo => {
         properties: {},
         signals: {},
         userEventSignals: new Set(),
+        controlledProps: {},
+        defaultProps: {},
+        childNamingProps: new Set(),
+        childPositionProps: new Map(),
+        anchoredProps: new Set(),
         behaviors: [],
-        deferred: new Set(),
+        omittedProps: new Set(),
+        createProps: new Set(),
         declaredConstructOnly: new Set(),
         isLazy: false,
-        hasFlush: false,
         constructOnly: new Set(),
         construct: new Set(),
         defaults: {},
@@ -138,10 +207,11 @@ const buildTypeInfo = (name: string): TypeInfo => {
     }
 
     resolveBehaviorFlags(info);
+    resolveCreateProps(info);
     info.isLazy = chain.some((ancestor) => ELEMENTS[ancestor]?.isLazy === true);
 
     for (const ancestor of chain.toReversed()) {
-        Object.assign(info.properties, properties[ancestor] ?? {});
+        Object.assign(info.properties, registeredElementProperties[ancestor] ?? {});
     }
 
     resolveProperties(info);
@@ -149,9 +219,13 @@ const buildTypeInfo = (name: string): TypeInfo => {
     return info;
 };
 
-const typeInfoFor = (name: string): TypeInfo => getOrInsert(typeInfoCache, name, buildTypeInfo);
+const typeInfoFor = (name: string): TypeInfo => {
+    dropStaleCaches();
 
-const getTypeInfo = (object: GObject.Object): TypeInfo | undefined => {
+    return typeInfoCache.getOrInsertComputed(name, buildTypeInfo);
+};
+
+const getTypeInfo = (object: object): TypeInfo | undefined => {
     const name = typeName(getClassType(object.constructor as AnyClass));
 
     return name === null ? undefined : typeInfoFor(name);
@@ -159,14 +233,47 @@ const getTypeInfo = (object: GObject.Object): TypeInfo | undefined => {
 
 const hasProperty = (info: TypeInfo, accessor: string): boolean => Object.hasOwn(info.properties, accessor);
 
-const propertyNameFor = (info: TypeInfo, accessor: string): string | undefined =>
-    info.properties[accessor]?.[NAME];
+const hasSetter = (object: object, name: string): boolean => {
+    let prototype = Reflect.getPrototypeOf(object);
 
-const getPropertyName = (object: GObject.Object, accessor: string): string | undefined => {
-    const info = getTypeInfo(object);
+    while (prototype !== null) {
+        const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
 
-    return (info === undefined ? undefined : propertyNameFor(info, accessor)) ??
-        getDeclaredPropertyName(object, accessor);
+        if (descriptor !== undefined) {
+            return descriptor.set !== undefined;
+        }
+
+        prototype = Reflect.getPrototypeOf(prototype);
+    }
+
+    return false;
 };
 
-export { getPropertyName, hasProperty, typeInfoFor, type TypeInfo };
+const isKnownProp = (info: TypeInfo, object: object, name: string): boolean =>
+    hasProperty(info, name) || hasSetter(object, name);
+
+const isReadableProperty = (info: TypeInfo, accessor: string): boolean =>
+    ((info.properties[accessor]?.[FLAGS] ?? 0) & READABLE) !== 0;
+
+const isReadOnlyProperty = (info: TypeInfo, accessor: string): boolean =>
+    ((info.properties[accessor]?.[FLAGS] ?? 0) & (READABLE | WRITABLE)) === READABLE;
+
+const propertyNameFor = (info: TypeInfo, accessor: string): string | undefined => info.properties[accessor]?.[NAME];
+
+const getPropertyName = (object: object, accessor: string): string | undefined => {
+    const info = getTypeInfo(object);
+
+    return (
+        (info === undefined ? undefined : propertyNameFor(info, accessor)) ?? getDeclaredPropertyName(object, accessor)
+    );
+};
+
+export {
+    getPropertyName,
+    hasProperty,
+    isKnownProp,
+    isReadableProperty,
+    isReadOnlyProperty,
+    typeInfoFor,
+    type TypeInfo,
+};

@@ -1,26 +1,100 @@
+import { type ControlledProp, defaultPropName } from "@gtkx/config/elements";
 import type { SignalHandler } from "@gtkx/runtime";
+import * as Gio from "@gtkx/gi/gio";
 import * as GObject from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
 import { coerceObjectProperty, getInstanceType, signalForHandlerName, TYPE_INVALID } from "@gtkx/runtime";
-import { drain, isDeepEqual, kebabCase, lowerFirst, unsanitizeIdentifier } from "@gtkx/utils";
+import { getObjectPropertyDefault } from "@gtkx/runtime/internal";
+import {
+    camelCase,
+    CONSTRUCT_ONLY_PROP_CHANGE,
+    drain,
+    isDeepEqual,
+    kebabCase,
+    lowerFirst,
+    toCamelIdentifier,
+    unsanitizeIdentifier,
+    upperFirst,
+} from "@gtkx/utils";
+import { closestMatch } from "leven";
 import type { ElementBehavior, Props } from "./registry.js";
 import { applyAccessibleProps, isAccessibleProp } from "../utils/accessible-props.js";
-import { getPropertyName, hasProperty, type TypeInfo, typeInfoFor } from "./metadata.js";
-import { type ElementNode, getOrCreateContext, type SignalTarget } from "./node.js";
-import { applyWrite, connectHandler, disconnectHandler } from "./signals.js";
-import { bufferText, hasSameText, isContentPaintableProp, markTextDirty, TEXT_PROP } from "./text.js";
+import { describeElement, warnDismissal } from "../utils/dismissal.js";
+import { slotNameOf } from "./behaviors.js";
+import {
+    getPropertyName,
+    hasProperty,
+    isKnownProp,
+    isReadableProperty,
+    type TypeInfo,
+    typeInfoFor,
+} from "./metadata.js";
+import {
+    DEFAULT_SLOT,
+    type ElementNode,
+    isUncommitted,
+    markCommitted,
+    markUncommitted,
+    type PlacedChild,
+    type SignalTarget,
+} from "./node.js";
+import {
+    type ActivityRecord,
+    isActivityHidden,
+    recordWhileHidden,
+    screenWait,
+    setActivityHidden,
+    showOnScreen,
+    shownValue,
+    takeActivityHidden,
+    whileRevealing,
+} from "./on-screen.js";
+import {
+    applyMutation,
+    applyPlacement,
+    applyWrite,
+    connectHandler,
+    disconnectHandler,
+    isApplyingWrite,
+    releaseNotifies,
+    settleQueuedNotifies,
+} from "./signals.js";
+import { updateStyle } from "./style.js";
+import {
+    bufferText,
+    hasSameText,
+    isContentPaintableProp,
+    keepingBufferSelection,
+    keepingEditableSelection,
+    markTextDirty,
+    TEXT_PROP,
+    writeEditableText,
+} from "./text.js";
 
 type PropDelta = { name: string; value: unknown; prevValue: unknown };
-type BehaviorUpdateContext = { node: ElementNode; prev: Props; next: Props; consumed: Set<string> };
+type BehaviorUpdateContext = { target: SignalTarget; prev: Props; next: Props; consumed: Set<string> };
 type PropChange = { prev: Props; next: Props };
 
 const REACT_RESERVED_PROPS = new Set(["children", "ref", "key"]);
 const NOTIFY_PREFIX = "onNotify";
+const NOTIFY_SIGNAL_PREFIX = "notify::";
 const HANDLER_NAME = /^on[A-Z]/;
-const flushDirty: Set<ElementNode> = new Set();
+const VISIBLE_PROP = "visible";
+
+/**
+ * A write of `true` to an anchored prop waiting for the widget to be on screen: written unseen by any handler when a
+ * default or a reveal asked for it, and also made while the prop is left out when they did.
+ */
+type Opening = { isQuiet: boolean; isUncontrolled: boolean };
 const accessibleDirty: Map<ElementNode, Props> = new Map();
-const mapWatched: WeakMap<ElementNode, () => void> = new WeakMap();
-const pendingMap: Set<ElementNode> = new Set();
+const insertedElements: Set<ElementNode> = new Set();
+const dependentPropsDirty: Set<ElementNode> = new Set();
+const dependentValuesBefore: Map<ElementNode, Props> = new Map();
+const committedControlled: Set<ElementNode> = new Set();
+const changedControlled: Set<ElementNode> = new Set();
+const pendingOpenings: WeakMap<ElementNode, Opening> = new WeakMap();
+const waitingDefaults: WeakMap<ElementNode, Set<string>> = new WeakMap();
+const placedPositions: Map<ElementNode, Set<string>> = new Map();
 
 const isHandlerName = (name: string): boolean => HANDLER_NAME.test(name);
 const notifiedAccessor = (name: string): string => lowerFirst(name.slice(NOTIFY_PREFIX.length));
@@ -28,9 +102,55 @@ const notifiedAccessor = (name: string): string => lowerFirst(name.slice(NOTIFY_
 const unknownSignalError = (typeName: string, name: string): Error =>
     new Error(
         `The handler prop '${name}' of <${typeName}> names no signal ${typeName} carries. Name a ` +
-        `signal the element carries, or declare the one '${name}' stands for on ${typeName} when ` +
-        "its class is registered.",
+            `signal the element carries, or declare the one '${name}' stands for on ${typeName} when ` +
+            "its class is registered.",
     );
+
+const FOREIGN_PROPS: Map<string, string> = new Map([
+    ["class", "cssClasses"],
+    ["className", "cssClasses"],
+    ["disabled", "sensitive"],
+    ["hidden", "visible"],
+]);
+
+const nearestProp = (name: string, candidates: string[]): string | undefined => {
+    const spelled = FOREIGN_PROPS.get(name) ?? camelCase(name);
+
+    if (spelled !== name && candidates.includes(spelled)) {
+        return spelled;
+    }
+
+    return closestMatch(name, candidates, { maxDistance: Math.max(2, Math.floor(name.length / 3)) });
+};
+
+const isSlotName = (info: TypeInfo, name: string): boolean =>
+    info.behaviors.some((behavior) => slotNameOf(behavior) === name);
+
+const unknownPropError = (target: SignalTarget, info: TypeInfo, name: string, consumed: Set<string>): Error => {
+    const candidates = [...Object.keys(info.properties), ...consumed].filter(
+        (candidate) => !info.omittedProps.has(candidate),
+    );
+    const nearest = nearestProp(name, candidates);
+    const hint =
+        nearest === undefined
+            ? `Check the element reference for the props <${target.typeName}> takes.`
+            : `Did you mean '${nearest}'?`;
+
+    return new Error(`<${target.typeName}> has no prop '${name}'. ${hint}`);
+};
+
+const assertKnownProp = (
+    target: SignalTarget,
+    info: TypeInfo,
+    delta: Omit<PropDelta, "prevValue">,
+    consumed: Set<string>,
+): void => {
+    const { name, value } = delta;
+
+    if (value !== null && value !== undefined && !isKnownProp(info, target.object, name) && !isSlotName(info, name)) {
+        throw unknownPropError(target, info, name, consumed);
+    }
+};
 
 const lookedUpSignal = (target: SignalTarget, name: string): string => {
     const type = getInstanceType(target.object);
@@ -62,24 +182,43 @@ const isReservedName = (name: string, info: TypeInfo): boolean =>
     REACT_RESERVED_PROPS.has(name) ||
     (isHandlerName(name) && !hasProperty(info, name)) ||
     (isAccessibleProp(name) && !hasProperty(info, name)) ||
+    info.createProps.has(name) ||
     info.constructOnly.has(name);
 
 const isSkippedValueName = (name: string, info: TypeInfo, consumed: Set<string>): boolean =>
     isReservedName(name, info) || consumed.has(name);
 
 const writeValue = (object: GObject.Object, name: string, value: unknown): void => {
-    if (hasSameText(object, name, value)) {
+    if (hasSameText(object, name, value) || recordWhileHidden(object, name, value)) {
         return;
     }
 
     applyWrite(name, () => {
-        Reflect.set(object, name, coerceObjectProperty(object, name, value));
+        if (name === TEXT_PROP && object instanceof Gtk.Editable && typeof value === "string") {
+            writeEditableText(object, value);
+        } else {
+            Reflect.set(object, name, coerceObjectProperty(object, name, value));
+        }
     });
+};
+
+const paramSpecDefault = (object: GObject.Object, name: string): unknown => {
+    const property = getPropertyName(object, name);
+
+    return property === undefined ? null : getObjectPropertyDefault(object, property);
 };
 
 const resetPlain = (object: GObject.Object, info: TypeInfo, name: string): void => {
     if (Object.hasOwn(info.defaults, name)) {
         writeValue(object, name, info.defaults[name]);
+
+        return;
+    }
+
+    const value = paramSpecDefault(object, name);
+
+    if (value !== null) {
+        writeValue(object, name, value);
     }
 };
 
@@ -91,28 +230,250 @@ const setOrReset = (object: GObject.Object, info: TypeInfo, name: string, value:
     }
 };
 
+const placedChildName = ({ adopted, object }: PlacedChild): unknown => Reflect.get(adopted ?? object, "name");
+
+/**
+ * Whether `value`, given to `name`, names a child `node` does not hold, for a prop that names one of its children,
+ * such as a preferences dialog's `visiblePageName`. The widget warns when such a value is written.
+ */
+const namesMissingChild = (node: ElementNode, info: TypeInfo, name: string, value: unknown): boolean =>
+    info.childNamingProps.has(name) &&
+    typeof value === "string" &&
+    !(node.placements.get(DEFAULT_SLOT) ?? []).some((entry) => placedChildName(entry) === value);
+
+/**
+ * Writes a rendered value, leaving `true` for an anchored prop, such as a menu button's `active`, until the widget is
+ * on screen and revealed, and a value that names a child the element does not hold, such as a preferences dialog's
+ * `visiblePageName`, until that child is placed.
+ */
+const writeRendered = (node: ElementNode, info: TypeInfo, name: string, value: unknown): void => {
+    if (!namesMissingChild(node, info, name, value) && !isDeferredOpening(node, info, name, value)) {
+        setOrReset(node.object, info, name, value);
+    }
+};
+
+/** The list model held by `property` of `node`, whose items are the children a prop holds the position of. */
+const childModel = (node: ElementNode, property: string): Gio.ListModel => {
+    const model: unknown = Reflect.get(node.object, property);
+
+    if (!(model instanceof Gio.ListModel)) {
+        throw new Error(`<${node.typeName}> holds no list model in '${property}'`);
+    }
+
+    return model;
+};
+
+/**
+ * Whether `value`, given to `name`, refers to a child `node` does not hold: a name no child has, or a position past
+ * its last child.
+ */
+const refersToMissingChild = (node: ElementNode, info: TypeInfo, name: string, value: unknown): boolean => {
+    const property = info.childPositionProps.get(name);
+
+    return property === undefined
+        ? namesMissingChild(node, info, name, value)
+        : typeof value === "number" && value >= childModel(node, property).getNItems();
+};
+
+const waitingHandlerKey = (prop: string): string => `waiting:${prop}`;
+
+const isWaitingDefault = (node: ElementNode, name: string): boolean =>
+    node.props[name] === undefined && waitingDefaults.get(node)?.has(name) === true;
+
+/**
+ * The value `node` asks `name` to hold: the rendered one, or the value of its `default*` prop while that default waits
+ * for the child it refers to.
+ */
+const referencedValue = (node: ElementNode, name: string): unknown =>
+    isWaitingDefault(node, name) ? node.props[defaultPropName(name)] : node.props[name];
+
+const stopWaiting = (node: ElementNode, name: string): void => {
+    waitingDefaults.get(node)?.delete(name);
+    disconnectHandler(node, waitingHandlerKey(name));
+};
+
+/**
+ * Leaves the `default*` value of `name` waiting for the child it refers to, until that child is placed or the user
+ * changes the prop, which the default then no longer starts.
+ */
+const waitForChild = (node: ElementNode, name: string): void => {
+    waitingDefaults.getOrInsertComputed(node, () => new Set()).add(name);
+    connectHandler(
+        node,
+        waitingHandlerKey(name),
+        `notify::${kebabCase(name)}`,
+        () => {
+            if (!isApplyingWrite()) {
+                stopWaiting(node, name);
+            }
+        },
+        false,
+    );
+};
+
+/**
+ * Writes the value `node` asks `name` to hold now that the child it refers to is placed, wherever the widget holds
+ * another value. A default that waited for that child is written this once.
+ */
+const writeReferencedChild = (node: ElementNode, name: string): void => {
+    const value = referencedValue(node, name);
+    stopWaiting(node, name);
+
+    if (value === undefined) {
+        return;
+    }
+
+    if (Reflect.get(node.object, name) === value) {
+        settleQueuedNotifies(node.object, name);
+    } else {
+        applyMutation(() => {
+            writeValue(node.object, name, value);
+        });
+    }
+};
+
+/**
+ * Writes the props of `node` that name the child `entry` placed, such as the page a preferences dialog shows, so a
+ * child placed after the prop was rendered is still the one it names.
+ */
+const writeNamedChild = (node: ElementNode, entry: PlacedChild): void => {
+    for (const name of typeInfoFor(node.typeName).childNamingProps) {
+        const value = referencedValue(node, name);
+
+        if (typeof value === "string" && entry.slot === DEFAULT_SLOT && placedChildName(entry) === value) {
+            writeReferencedChild(node, name);
+        }
+    }
+};
+
+const positionHandlerKey = (prop: string): string => `position:${prop}`;
+
+/**
+ * Whether the renderer's change to `model`, which added `added` items at `position`, placed the child `name` of `node`
+ * refers to: the one at its position, or for a waiting default, any child at that position.
+ */
+const placesReferencedChild = (
+    node: ElementNode,
+    name: string,
+    model: Gio.ListModel,
+    [position, , added]: unknown[],
+): boolean => {
+    const value = referencedValue(node, name);
+
+    if (typeof value !== "number") {
+        return false;
+    }
+
+    if (isWaitingDefault(node, name)) {
+        return value < model.getNItems();
+    }
+
+    return typeof position === "number" && typeof added === "number" && value >= position && value < position + added;
+};
+
+/**
+ * Watches the models holding the children whose position a prop of `node` holds, such as a notebook's `pages`, while
+ * the element passes that prop or its `default*` prop, so the commit whose placement adds the child at that position
+ * writes it. Changes the renderer does not make, such as the user reordering tabs, write nothing.
+ */
+const watchChildPositions = (node: ElementNode, info: TypeInfo, next: Props): void => {
+    for (const [name, property] of info.childPositionProps) {
+        if (next[name] === undefined && next[defaultPropName(name)] === undefined) {
+            disconnectHandler(node, positionHandlerKey(name));
+
+            continue;
+        }
+
+        const model = childModel(node, property);
+        connectHandler(
+            { object: model, handlers: node.handlers, typeName: node.typeName, dispatch: node.dispatch },
+            positionHandlerKey(name),
+            "items-changed",
+            (...args: unknown[]) => {
+                if (!isUncommitted(node) && isApplyingWrite() && placesReferencedChild(node, name, model, args)) {
+                    placedPositions.getOrInsertComputed(node, () => new Set()).add(name);
+                }
+            },
+            false,
+        );
+    }
+};
+
+/**
+ * Writes the props whose child the commit placed at the position they hold, such as a notebook's `page`, wherever the
+ * widget holds another value.
+ */
+const flushPlacedPositions = (): void => {
+    for (const [node, names] of placedPositions) {
+        for (const name of names) {
+            writeReferencedChild(node, name);
+        }
+    }
+
+    placedPositions.clear();
+};
+
 const applyBufferText = (buffer: Gtk.TextBuffer, text: string): void => {
     if (bufferText(buffer) === text) {
         return;
     }
 
     applyWrite(TEXT_PROP, () => {
-        buffer.beginIrreversibleAction();
-        buffer.setText(text, -1);
-        buffer.endIrreversibleAction();
+        keepingBufferSelection(buffer, () => {
+            buffer.beginIrreversibleAction();
+            buffer.setText(text, -1);
+            buffer.endIrreversibleAction();
+        });
+    });
+};
+
+/** Writes `text` to `buffer` as one user action, which its undo history records instead of clearing. */
+const restoreBufferText = (buffer: Gtk.TextBuffer, text: string): void => {
+    applyWrite(TEXT_PROP, () => {
+        keepingBufferSelection(buffer, () => {
+            buffer.beginUserAction();
+            buffer.delete(buffer.getStartIter(), buffer.getEndIter());
+            buffer.insert(buffer.getStartIter(), text, -1);
+            buffer.endUserAction();
+        });
     });
 };
 
 const isBufferText = (node: ElementNode, name: string): node is ElementNode & { object: Gtk.TextBuffer } =>
     name === TEXT_PROP && node.contentKind === "buffer" && node.object instanceof Gtk.TextBuffer;
 
+/** Writes `text` to `buffer`, keeping the cursor and selection of `editable`, which shows it, within the new text. */
+const applyEntryBufferText = (buffer: Gtk.EntryBuffer, editable: Gtk.Editable, text: string): void => {
+    if (hasSameText(buffer, TEXT_PROP, text)) {
+        return;
+    }
+
+    applyWrite(TEXT_PROP, () => {
+        keepingEditableSelection(editable, () => {
+            buffer.setText(text, -1);
+        });
+    });
+};
+
+const isEntryBufferText = (
+    node: ElementNode,
+    name: string,
+): node is ElementNode & { object: Gtk.EntryBuffer; bufferEditable: Gtk.Editable } =>
+    name === TEXT_PROP && node.object instanceof Gtk.EntryBuffer && node.bufferEditable !== null;
+
 const propText = (value: unknown): string => (typeof value === "string" ? value : JSON.stringify(value));
 
-const applyEntry = (node: ElementNode, info: TypeInfo, delta: PropDelta): void => {
+const applyEntry = (node: ElementNode, info: TypeInfo, delta: PropDelta, consumed: Set<string>): void => {
     const { name, value, prevValue } = delta;
 
     if (value !== undefined && isBufferText(node, name)) {
         applyBufferText(node.object, propText(value));
+
+        return;
+    }
+
+    if (typeof value === "string" && isEntryBufferText(node, name)) {
+        applyEntryBufferText(node.object, node.bufferEditable, value);
 
         return;
     }
@@ -123,11 +484,21 @@ const applyEntry = (node: ElementNode, info: TypeInfo, delta: PropDelta): void =
         return;
     }
 
-    const isInitialNull = value === null && prevValue === undefined;
+    assertKnownProp(node, info, delta, consumed);
 
-    if (!isInitialNull) {
-        setOrReset(node.object, info, name, value);
+    if (value === null && prevValue === undefined) {
+        return;
     }
+
+    if (value instanceof GObject.Object || prevValue instanceof GObject.Object) {
+        placeDependingProps(node, () => {
+            applyPlacement(node, () => setOrReset(node.object, info, name, value));
+        });
+
+        return;
+    }
+
+    writeRendered(node, info, name, value);
 };
 
 const eachChangedName = (prev: Props, next: Props, visit: (name: string) => void): void => {
@@ -143,21 +514,41 @@ const eachChangedName = (prev: Props, next: Props, visit: (name: string) => void
 };
 
 const propChangeError = (typeName: string, name: string): Error =>
-    new Error(
-        `Cannot change the construct-only prop '${name}' of <${typeName}> after it is created. ` +
-        "It is only accepted while the element is being built, so give the element a key that " +
-        `changes with '${name}' and React will build a new one.`,
+    Object.assign(
+        new Error(
+            `Cannot change the construct-only prop '${name}' of <${typeName}> after it is created. ` +
+                "It is only accepted while the element is being built, so give the element a key that " +
+                `changes with '${name}' and React will build a new one.`,
+        ),
+        { code: CONSTRUCT_ONLY_PROP_CHANGE },
     );
 
 const hasAppliedValue = (value: unknown): boolean => (Array.isArray(value) ? value.length > 0 : value !== undefined);
 
+type EquatableValue = { equal: (other: EquatableValue) => boolean };
+
+const isEquatableValue = (value: unknown): value is EquatableValue =>
+    typeof value === "object" && value !== null && typeof Reflect.get(value, "equal") === "function";
+
+const isSameArray = (prev: unknown[], next: unknown[]): boolean =>
+    prev.length === next.length && prev.every((item, index) => isSameNativeValue(item, next[index]));
+
+const isSameNativeValue = (prev: unknown, next: unknown): boolean =>
+    Object.is(prev, next) ||
+    (Array.isArray(prev) && Array.isArray(next) && isSameArray(prev, next)) ||
+    (isEquatableValue(prev) &&
+        isEquatableValue(next) &&
+        Object.getPrototypeOf(prev) === Object.getPrototypeOf(next) &&
+        prev.equal(next));
+
 const isConstructOnlyChange = (info: TypeInfo, name: string, change: PropChange): boolean =>
-    info.constructOnly.has(name) && !Object.is(change.prev[name], change.next[name]);
+    info.constructOnly.has(name) && !isSlotName(info, name) && !isSameNativeValue(change.prev[name], change.next[name]);
 
 const isDeclaredConstructOnlyChange = (info: TypeInfo, name: string, change: PropChange): boolean =>
     info.declaredConstructOnly.has(name) &&
     hasAppliedValue(change.prev[name]) &&
-    !isDeepEqual(change.prev[name], change.next[name]);
+    !isDeepEqual(change.prev[name], change.next[name]) &&
+    !isSameNativeValue(change.prev[name], change.next[name]);
 
 const assertPropsCanChange = (typeName: string, prev: Props, next: Props): void => {
     const info = typeInfoFor(typeName);
@@ -175,7 +566,7 @@ const collectConsumed = (ctx: BehaviorUpdateContext, behavior: ElementBehavior):
         return;
     }
 
-    const result = behavior.update(ctx.node.object, ctx.prev, ctx.next, getOrCreateContext(ctx.node, behavior));
+    const result = behavior.update(ctx.target.object, ctx.prev, ctx.next);
 
     if (result === undefined) {
         return;
@@ -186,9 +577,9 @@ const collectConsumed = (ctx: BehaviorUpdateContext, behavior: ElementBehavior):
     }
 };
 
-const runBehaviorUpdates = (node: ElementNode, info: TypeInfo, prev: Props, next: Props): Set<string> => {
+const runBehaviorUpdates = (target: SignalTarget, info: TypeInfo, prev: Props, next: Props): Set<string> => {
     const consumed: Set<string> = new Set();
-    const ctx: BehaviorUpdateContext = { node, prev, next, consumed };
+    const ctx: BehaviorUpdateContext = { target, prev, next, consumed };
 
     for (const behavior of info.behaviors) {
         collectConsumed(ctx, behavior);
@@ -199,11 +590,15 @@ const runBehaviorUpdates = (node: ElementNode, info: TypeInfo, prev: Props, next
 
 const applyValueEntries = (node: ElementNode, info: TypeInfo, change: PropChange, consumed: Set<string>): void => {
     eachChangedName(change.prev, change.next, (name) => {
-        if (isSkippedValueName(name, info, consumed) || Object.is(change.prev[name], change.next[name])) {
+        if (
+            isSkippedValueName(name, info, consumed) ||
+            Object.hasOwn(info.defaultProps, name) ||
+            Object.is(change.prev[name], change.next[name])
+        ) {
             return;
         }
 
-        applyEntry(node, info, { name, value: change.next[name], prevValue: change.prev[name] });
+        applyEntry(node, info, { name, value: change.next[name], prevValue: change.prev[name] }, consumed);
     });
 };
 
@@ -239,33 +634,6 @@ const applyHandlers = (target: SignalTarget, info: TypeInfo, prev: Props, next: 
     });
 };
 
-const markFlush = (node: ElementNode): void => {
-    if (typeInfoFor(node.typeName).hasFlush) {
-        flushDirty.add(node);
-    }
-};
-
-const eachBehavior = (node: ElementNode, visit: (behavior: ElementBehavior, context: unknown) => void): void => {
-    for (const behavior of typeInfoFor(node.typeName).behaviors) {
-        visit(behavior, getOrCreateContext(node, behavior));
-    }
-};
-
-const flushBehaviors = (): void => {
-    drain(flushDirty, (node) => {
-        eachBehavior(node, (behavior, context) => behavior.flush?.(node.object, context));
-    });
-};
-
-const teardownBehaviors = (node: ElementNode): void => {
-    flushDirty.delete(node);
-    unwatchMap(node);
-
-    for (const [behavior, context] of node.contexts) {
-        behavior.teardown?.(node.object, context);
-    }
-};
-
 const applyAccessible = (object: GObject.Object, prev: Props | null, next: Props): void => {
     if (object instanceof Gtk.Accessible) {
         applyAccessibleProps(object, prev, next);
@@ -273,86 +641,161 @@ const applyAccessible = (object: GObject.Object, prev: Props | null, next: Props
 };
 
 const markAccessible = (node: ElementNode, prev: Props): void => {
-    if (!accessibleDirty.has(node)) {
+    if (!isUncommitted(node) && !accessibleDirty.has(node)) {
         accessibleDirty.set(node, prev);
     }
-};
-
-const hasAccessibleProp = (props: Props): boolean => {
-    for (const name in props) {
-        if (isAccessibleProp(name)) {
-            return true;
-        }
-    }
-
-    return false;
-};
-
-const watchMap = (node: ElementNode): void => {
-    const { object } = node;
-
-    if (mapWatched.has(node) || !(object instanceof Gtk.Widget) || !hasAccessibleProp(node.props)) {
-        return;
-    }
-
-    const onMapped = (): undefined => {
-        pendingMap.add(node);
-        setTimeout(settleAccessible, 0);
-    };
-
-    object.on("map", onMapped);
-
-    mapWatched.set(node, () => {
-        object.off("map", onMapped);
-    });
-};
-
-const unwatchMap = (node: ElementNode): void => {
-    mapWatched.get(node)?.();
-    mapWatched.delete(node);
-    pendingMap.delete(node);
-    accessibleDirty.delete(node);
-};
-
-const settleAccessible = (): void => {
-    drain(pendingMap, (node) => {
-        if (node.object instanceof Gtk.Widget && node.object.getMapped()) {
-            applyAccessible(node.object, null, node.props);
-        }
-    });
 };
 
 const flushAccessible = (): void => {
     for (const [node, prev] of accessibleDirty) {
         applyAccessible(node.object, prev, node.props);
-        watchMap(node);
     }
 
     accessibleDirty.clear();
 };
 
-const applyElementProps = (node: ElementNode, prev: Props, next: Props): void => {
+const discardAccessible = (node: ElementNode): void => {
+    accessibleDirty.delete(node);
+    insertedElements.delete(node);
+    placedPositions.delete(node);
+    dependentPropsDirty.delete(node);
+    dependentValuesBefore.delete(node);
+    committedControlled.delete(node);
+    changedControlled.delete(node);
+};
+
+const controlledHandlerKey = (prop: string): string => `controlled:${prop}`;
+const refusedHandlerKey = (prop: string): string => `refused:${prop}`;
+const refuse = (): boolean => true;
+
+const watchedSignals = (prop: string, { signal, range }: ControlledProp): [string, string][] => [
+    [prop, signal],
+    ...(range ?? []).map((bound): [string, string] => [`${prop}:${bound}`, `notify::${kebabCase(bound)}`]),
+];
+
+const queueSettle = (node: ElementNode, queue: Set<ElementNode>): void => {
+    if (!isUncommitted(node)) {
+        queue.add(node);
+    }
+};
+
+const watchControlledProps = (node: ElementNode, info: TypeInfo, next: Props, consumed: Set<string>): void => {
+    for (const [prop, controlled] of Object.entries(info.controlledProps)) {
+        consumed.add(prop);
+
+        if (next[prop] === undefined) {
+            disconnectHandler(node, refusedHandlerKey(prop));
+        } else if (controlled.refusedSignal !== undefined) {
+            connectHandler(node, refusedHandlerKey(prop), controlled.refusedSignal, refuse, false, true);
+        }
+
+        for (const [name, signal] of watchedSignals(prop, controlled)) {
+            if (next[prop] === undefined) {
+                disconnectHandler(node, controlledHandlerKey(name));
+            } else {
+                connectHandler(
+                    node,
+                    controlledHandlerKey(name),
+                    signal,
+                    () => {
+                        queueSettle(node, isApplyingWrite() ? committedControlled : changedControlled);
+                    },
+                    false,
+                );
+                queueSettle(node, committedControlled);
+            }
+        }
+    }
+};
+
+const warnDefaultConflicts = (node: ElementNode, info: TypeInfo, props: Props): void => {
+    for (const [name, prop] of Object.entries(info.defaultProps)) {
+        if (props[name] !== undefined && props[prop] !== undefined) {
+            warnDismissal(
+                `${node.typeName}:${name}:conflict`,
+                `${describeElement(node.object, props)} was given both ${prop} and ${name}, so it ignores ${name}. ` +
+                    `Pass ${prop} to control the value, or ${name} to give it a starting value the user can change.`,
+            );
+        }
+    }
+};
+
+const warnControlledSwitches = (node: ElementNode, info: TypeInfo, prev: Props, next: Props): void => {
+    for (const prop of Object.keys(info.controlledProps)) {
+        const isControlled = next[prop] !== undefined;
+
+        if (isControlled !== (prev[prop] !== undefined)) {
+            const [from, to] = isControlled ? ["uncontrolled", "controlled"] : ["controlled", "uncontrolled"];
+            warnDismissal(
+                `${node.typeName}:controlled-switch`,
+                `${describeElement(node.object, next)} switched ${prop} from ${from} to ${to} while mounted. Keep ` +
+                    `${prop} controlled by always passing it, or uncontrolled by leaving it out and passing a starting ` +
+                    `value through ${defaultPropName(prop)}. Give the element a new key to start over.`,
+            );
+        }
+    }
+};
+
+/**
+ * Rejects a `default*` value that is a number but not a finite one, which no property takes, while React renders the
+ * element, where an error boundary catches it, instead of when the commit writes it.
+ */
+const checkDefaultValues = (typeName: string, info: TypeInfo, props: Props): void => {
+    for (const name of Object.keys(info.defaultProps)) {
+        const value = props[name];
+
+        if (typeof value === "number" && !Number.isFinite(value)) {
+            throw new RangeError(`<${typeName}> cannot take ${String(value)} for ${name}. Pass a finite number.`);
+        }
+    }
+};
+
+const applyElementProps = (node: ElementNode, prev: Props, next: Props, initialized?: Props): void => {
     const info = typeInfoFor(node.typeName);
+
+    if (initialized !== undefined) {
+        markUncommitted(node);
+        checkDefaultValues(node.typeName, info, next);
+    }
+
     const consumed = runBehaviorUpdates(node, info, prev, next);
+    if (node.object instanceof Gtk.Widget) {
+        updateStyle(node.object, prev, next, node);
+        consumed.add("style");
+        consumed.add("cssClasses");
+    }
+
+    watchControlledProps(node, info, next, consumed);
+    watchChildPositions(node, info, next);
+    node.behaviorProps = new Set(consumed);
+    if (initialized !== undefined) {
+        for (const name of [...Object.keys(initialized), ...info.childNamingProps]) {
+            consumed.add(name);
+        }
+    }
+
     applyValueEntries(node, info, { prev, next }, consumed);
     restoreActionableSensitivity(node, info, prev, next);
     applyHandlers(node, info, prev, next);
     markAccessible(node, prev);
-    markFlush(node);
     node.props = next;
-};
 
-const isSkippedAdoptedName = (info: TypeInfo, name: string): boolean => isReservedName(name, info);
+    if (process.env.NODE_ENV !== "production" && initialized === undefined) {
+        warnControlledSwitches(node, info, prev, next);
+    }
+};
 
 const applyAdoptedProps = (target: SignalTarget, prev: Props, next: Props): void => {
     const { object, typeName } = target;
     const info = typeInfoFor(typeName);
+    const consumed = runBehaviorUpdates(target, info, prev, next);
 
     eachChangedName(prev, next, (name) => {
-        if (isSkippedAdoptedName(info, name) || Object.is(prev[name], next[name])) {
+        if (isSkippedValueName(name, info, consumed) || Object.is(prev[name], next[name])) {
             return;
         }
 
+        assertKnownProp(target, info, { name, value: next[name] }, consumed);
         setOrReset(object, info, name, next[name]);
     });
 
@@ -360,13 +803,463 @@ const applyAdoptedProps = (target: SignalTarget, prev: Props, next: Props): void
     applyHandlers(target, info, prev, next);
 };
 
+const isRestorableProp = (node: ElementNode, info: TypeInfo, name: string, value: unknown): boolean =>
+    value !== undefined &&
+    isReadableProperty(info, name) &&
+    info.construct.has(name) &&
+    !isSkippedValueName(name, info, node.behaviorProps) &&
+    (value === null || typeof value !== "object" || value instanceof GObject.Object);
+
+const restorableProps = (node: ElementNode): [string, unknown][] => {
+    const info = typeInfoFor(node.typeName);
+
+    return Object.entries(node.props).filter(([name, value]) => isRestorableProp(node, info, name, value));
+};
+
+/**
+ * Runs a write that places a native object on `node`, then restores the construct props that placing it changed.
+ * Props that kept their value through the placement are left alone, so a value the user changed survives, while
+ * controlled props return to their rendered value either way. An element React has not committed yet has all its
+ * construct props restored once React commits it.
+ */
+const placeDependingProps = (node: ElementNode, write: () => void): void => {
+    if (isUncommitted(node)) {
+        write();
+
+        return;
+    }
+
+    if (!dependentValuesBefore.has(node)) {
+        dependentValuesBefore.set(
+            node,
+            Object.fromEntries(restorableProps(node).map(([name]) => [name, Reflect.get(node.object, name)])),
+        );
+    }
+
+    write();
+    dependentPropsDirty.add(node);
+    committedControlled.add(node);
+};
+
+const isChangedByPlacement = (before: Props, name: string, current: unknown): boolean =>
+    !Object.hasOwn(before, name) || !Object.is(before[name], current);
+
+const restoreDependentProps = (node: ElementNode): void => {
+    const info = typeInfoFor(node.typeName);
+    const before = dependentValuesBefore.get(node) ?? {};
+    dependentValuesBefore.delete(node);
+
+    applyMutation(() => {
+        for (const [name, value] of restorableProps(node)) {
+            const current: unknown = Reflect.get(node.object, name);
+
+            if (Object.is(current, value)) {
+                settleQueuedNotifies(node.object, name);
+            } else if (isChangedByPlacement(before, name, current)) {
+                writeRendered(node, info, name, value);
+            }
+        }
+    });
+};
+
+/**
+ * Queues for the end of the commit the work for `node`, which React commits for the first time by inserting it or an
+ * element above it: restoring every construct prop that construction or its children left at another value, writing
+ * its `default*` props, settling its controlled props, applying its accessibility props and setting the text its text
+ * children give. The property notifications held for it until then are delivered after the commit.
+ */
+const commitElement = (node: ElementNode): void => {
+    const info = typeInfoFor(node.typeName);
+    markCommitted(node);
+    releaseNotifies(node);
+    insertedElements.add(node);
+    markAccessible(node, {});
+
+    if (node.content.length > 0) {
+        markTextDirty(node);
+    }
+
+    if (hasGivenProp(info.controlledProps, node.props)) {
+        committedControlled.add(node);
+    }
+};
+
+/**
+ * Restores the construct props of the elements the commit inserted, then those that placing native objects changed on
+ * the elements already in place.
+ */
+const flushDependentProps = (): void => {
+    for (const node of insertedElements) {
+        restoreDependentProps(node);
+    }
+
+    drain(dependentPropsDirty, restoreDependentProps);
+};
+
+/**
+ * Writes the `default*` props of the elements the commit inserted, children first, once their props, text, styles and
+ * accessibility are in place.
+ */
+const flushDefaultProps = (): void => {
+    drain(insertedElements, writeDefaultProps);
+};
+
+const reachableValue = (object: GObject.Object, value: unknown, { range }: ControlledProp): unknown => {
+    if (range === undefined) {
+        return value;
+    }
+
+    const [min, max] = range;
+
+    return Math.min(Math.max(Number(value), Number(Reflect.get(object, min))), Number(Reflect.get(object, max)));
+};
+
+const controlledValues = (node: ElementNode, info: TypeInfo): [string, unknown][] =>
+    Object.entries(info.controlledProps)
+        .filter(([name]) => node.props[name] !== undefined)
+        .map(([name, controlled]): [string, unknown] => [
+            name,
+            reachableValue(node.object, node.props[name], controlled),
+        ]);
+
+/**
+ * Whether writing `true` to `name`, a prop that shows something anchored to the widget, is left for later: while an
+ * `Activity` boundary hides the widget, whose reveal opens it, while another opening of the element waits, and until
+ * the widget is on screen, when it is written as rendered. Writing `false` is never left for later.
+ */
+const isDeferredOpening = (node: ElementNode, info: TypeInfo, name: string, value: unknown): boolean => {
+    const widget = node.object;
+
+    if (value !== true || !info.anchoredProps.has(name) || !(widget instanceof Gtk.Widget)) {
+        return false;
+    }
+
+    if (recordWhileHidden(widget, name, true)) {
+        return true;
+    }
+
+    if (!pendingOpenings.has(node) && screenWait(widget) === null) {
+        return false;
+    }
+
+    writeOnScreen(node, widget, name, { isQuiet: false, isUncontrolled: false });
+
+    return true;
+};
+
+const isAppliedByBehavior = (node: ElementNode, info: TypeInfo, change: PropDelta): boolean =>
+    runBehaviorUpdates(
+        node,
+        info,
+        { ...node.props, [change.name]: change.prevValue },
+        { ...node.props, [change.name]: change.value },
+    ).has(change.name);
+
+const writeControlledValue = (node: ElementNode, name: string, value: unknown): void => {
+    if (isBufferText(node, name)) {
+        const write = changedControlled.has(node) ? restoreBufferText : applyBufferText;
+        write(node.object, propText(value));
+    } else {
+        writeValue(node.object, name, value);
+    }
+};
+
+const recordShown = (node: ElementNode, info: TypeInfo): ActivityRecord => {
+    const { object } = node;
+    const opening = pendingOpenings.get(node);
+    pendingOpenings.delete(node);
+
+    return new Map([
+        [VISIBLE_PROP, Reflect.get(object, VISIBLE_PROP) === true],
+        ...[...info.anchoredProps].map((prop): [string, boolean] => [
+            prop,
+            Reflect.get(object, prop) === true || (opening !== undefined && isOpeningWanted(node, prop, opening)),
+        ]),
+    ]);
+};
+
+const hideForActivity = (node: ElementNode, info: TypeInfo): void => {
+    const { object } = node;
+    const record = takeActivityHidden(object) ?? recordShown(node, info);
+    applyMutation(() => {
+        for (const name of record.keys()) {
+            writeValue(object, name, false);
+        }
+    });
+    setActivityHidden(object, record);
+};
+
+/**
+ * Hides `node` while an `Activity` boundary hides it, closing what its anchored props show. Until the boundary reveals
+ * it, the renderer's writes of those props and of `visible` update what the renderer shows for it instead of the
+ * widget, and the reveal applies that, so the element shows what it would show had it never been hidden. An element
+ * the boundary never hid, such as one inserted in the revealing commit, is left as it is. A `visible` an element
+ * behavior consumes, such as a popover's, is applied by that behavior, and an anchored prop opens once the widget is on
+ * screen. These are renderer writes, so the handlers of the user's changes stay quiet.
+ */
+const applyActivityVisibility = (node: ElementNode, isHidden: boolean): void => {
+    const info = typeInfoFor(node.typeName);
+
+    if (isHidden) {
+        hideForActivity(node, info);
+
+        return;
+    }
+
+    const record = takeActivityHidden(node.object);
+
+    if (record === undefined || !(node.object instanceof Gtk.Widget)) {
+        return;
+    }
+
+    const widget = node.object;
+    const isVisible = record.get(VISIBLE_PROP) === true;
+    applyMutation(() => {
+        const { visible } = node.props;
+        const isApplied = whileRevealing(widget, isVisible, () =>
+            isAppliedByBehavior(node, info, { name: VISIBLE_PROP, value: visible, prevValue: visible }),
+        );
+
+        if (!isApplied) {
+            writeValue(widget, VISIBLE_PROP, isVisible);
+        }
+    });
+
+    for (const name of info.anchoredProps) {
+        if (record.get(name) === true) {
+            writeOnScreen(node, widget, name, { isQuiet: true, isUncontrolled: true });
+        }
+    }
+};
+
+/**
+ * Writes the controlled props of `node` that the widget holds at another value. A prop an element behavior consumes is
+ * applied by that behavior, as when the prop changes from the widget's value to the rendered one, a prop that shows
+ * something anchored to the widget waits until the widget is on screen, and a prop that names a child the element
+ * does not hold waits until that child is placed.
+ */
+const settleControlledProps = (node: ElementNode): void => {
+    const info = typeInfoFor(node.typeName);
+
+    if (isActivityHidden(node.object)) {
+        hideForActivity(node, info);
+    }
+
+    for (const [name, value] of controlledValues(node, info)) {
+        const prevValue = shownValue(node.object, name);
+
+        if (Object.is(prevValue, value)) {
+            settleQueuedNotifies(node.object, name);
+        } else if (
+            !namesMissingChild(node, info, name, value) &&
+            !isDeferredOpening(node, info, name, value) &&
+            !isAppliedByBehavior(node, info, { name, value, prevValue })
+        ) {
+            writeControlledValue(node, name, value);
+        }
+    }
+};
+
+/**
+ * Writes the controlled props of `nodes` that the widget holds at another value, nearest type first, such as a spin
+ * button's `value` before its `text`. The elements those writes changed are checked once more, so props that depend
+ * on each other settle, and a value the widget keeps refusing ends the check instead of repeating it.
+ */
+const settleControlledNodes = (nodes: Set<ElementNode>): void => {
+    const pending = [...nodes];
+    nodes.clear();
+
+    for (const node of pending) {
+        settleControlledProps(node);
+    }
+
+    drain(committedControlled, settleControlledProps);
+};
+
+/**
+ * Writes the controlled props of the elements the commit rendered wherever the widget holds another value, after
+ * the commit's children and object props are in place.
+ */
+const flushControlledProps = (): void => {
+    settleControlledNodes(committedControlled);
+};
+
+const handlerNameFor = (signal: string): string =>
+    signal.startsWith(NOTIFY_SIGNAL_PREFIX)
+        ? `${NOTIFY_PREFIX}${upperFirst(toCamelIdentifier(signal.slice(NOTIFY_SIGNAL_PREFIX.length)))}`
+        : `on${upperFirst(toCamelIdentifier(signal))}`;
+
+const changeHandlerNames = (
+    node: ElementNode,
+    prop: string,
+    { signal, reportedBy = [], refusedSignal, refusedUnless }: ControlledProp,
+): string[] => {
+    if (
+        refusedSignal !== undefined &&
+        (refusedUnless === undefined || Reflect.get(node.object, refusedUnless) !== true)
+    ) {
+        return [handlerNameFor(refusedSignal)];
+    }
+
+    return [
+        ...new Set([
+            `${NOTIFY_PREFIX}${upperFirst(prop)}`,
+            ...[signal, ...reportedBy, ...(refusedSignal === undefined ? [] : [refusedSignal])].map(handlerNameFor),
+            NOTIFY_PREFIX,
+        ]),
+    ];
+};
+
+const editingWidget = (node: ElementNode): Gtk.Widget | null =>
+    node.object instanceof Gtk.Widget ? node.object : node.bufferView;
+
+const canUserChange = (node: ElementNode, { enabledBy }: ControlledProp): boolean => {
+    const widget = editingWidget(node);
+
+    return (
+        widget !== null && widget.isSensitive() && (enabledBy === undefined || Reflect.get(widget, enabledBy) !== false)
+    );
+};
+
+const warnUnreportedProps = (node: ElementNode, info: TypeInfo): void => {
+    for (const [prop, controlled] of Object.entries(info.controlledProps)) {
+        const handlers = changeHandlerNames(node, prop, controlled);
+        const isUnreported = handlers.every((name) => typeof node.props[name] !== "function");
+
+        if (node.props[prop] !== undefined && isUnreported && canUserChange(node, controlled)) {
+            warnDismissal(
+                `${node.typeName}:${prop}:handler`,
+                `${describeElement(node.object, node.props)} is given ${prop} without ${handlers.join(" or ")}, so ` +
+                    `the user cannot change it: GTKX restores the rendered ${prop} after every change. Update ${prop} ` +
+                    `from one of those handlers, or pass a starting value through ${defaultPropName(prop)} instead.`,
+            );
+        }
+    }
+};
+
+const hasGivenProp = (names: Record<string, unknown>, props: Props): boolean =>
+    Object.keys(names).some((name) => props[name] !== undefined);
+
+const isOpeningWanted = (node: ElementNode, name: string, { isUncontrolled }: Opening): boolean =>
+    node.props[name] === true || (node.props[name] === undefined && isUncontrolled);
+
+/**
+ * Writes `true` to `name`, a prop that shows something anchored to `widget`, once the widget is on screen, then settles
+ * the element's controlled props again, so those the write changed elsewhere, such as the `visible` of the popover a
+ * menu button opens, return to their rendered value. An element has one waiting write, which takes in the later
+ * requests: it is made while the element renders `true`, or leaves the prop out after a default or a reveal asked for
+ * it, and an `Activity` boundary that hides the element takes it over.
+ */
+const writeOnScreen = (node: ElementNode, widget: Gtk.Widget, name: string, request: Opening): void => {
+    const pending = pendingOpenings.get(node);
+
+    if (pending !== undefined) {
+        pending.isQuiet ||= request.isQuiet;
+        pending.isUncontrolled ||= request.isUncontrolled;
+
+        return;
+    }
+
+    const opening = { ...request };
+    pendingOpenings.set(node, opening);
+    queueMicrotask(() => {
+        showOnScreen(widget, () => {
+            if (pendingOpenings.get(node) !== opening) {
+                return;
+            }
+
+            pendingOpenings.delete(node);
+
+            if (isOpeningWanted(node, name, opening)) {
+                if (opening.isQuiet) {
+                    applyMutation(() => {
+                        writeValue(widget, name, true);
+                    });
+                } else {
+                    writeValue(widget, name, true);
+                }
+            }
+
+            committedControlled.add(node);
+            flushControlledProps();
+        });
+    });
+};
+
+/**
+ * Writes the values of the `default*` props of `node` once React commits it, with its children and object props in
+ * place, so a render React abandons leaves its widget alone; the controlled props those writes change elsewhere, such
+ * as the value of a spin button whose adjustment takes a default, are settled afterwards. Each value is written even
+ * when the widget already reports it, which pins values the widget otherwise picks itself, such as an unset paned
+ * position. A default an element behavior consumes, such as a popover's `defaultVisible`, is applied by that
+ * behavior, and a default of `true` for a prop that shows something anchored to the widget, such as a menu button's
+ * `defaultActive`, is written once the widget is on screen, or recorded for the reveal while an `Activity` boundary
+ * hides the widget. In development, it also warns about a prop given with its default, and about controlled props
+ * passed without a handler that reports the user's change, unless the user cannot change them where they are. Objects
+ * that no known widget edits, such as an adjustment, are left out of that check: the widget that uses one reports its
+ * changes.
+ */
+const writeDefaultProps = (node: ElementNode): void => {
+    const info = typeInfoFor(node.typeName);
+    const { object } = node;
+
+    if (hasGivenProp(info.defaultProps, node.props)) {
+        applyMutation(() => {
+            for (const [name, prop] of Object.entries(info.defaultProps)) {
+                if (node.props[name] === undefined || node.props[prop] !== undefined || node.behaviorProps.has(name)) {
+                    continue;
+                }
+
+                if (info.anchoredProps.has(prop) && node.props[name] === true && object instanceof Gtk.Widget) {
+                    if (!recordWhileHidden(object, prop, true)) {
+                        writeOnScreen(node, object, prop, { isQuiet: true, isUncontrolled: true });
+                    }
+                } else if (refersToMissingChild(node, info, prop, node.props[name])) {
+                    waitForChild(node, prop);
+                } else {
+                    writeValue(object, prop, node.props[name]);
+                    settleQueuedNotifies(object, prop);
+                }
+            }
+        });
+    }
+
+    if (process.env.NODE_ENV !== "production") {
+        warnDefaultConflicts(node, info, node.props);
+
+        if (hasGivenProp(info.controlledProps, node.props)) {
+            warnUnreportedProps(node, info);
+        }
+    }
+};
+
+/** Whether the user changed a controlled prop that has not been restored yet. */
+const hasControlledChanges = (): boolean => changedControlled.size > 0;
+
+/**
+ * Restores the controlled props the user changed to their last rendered value. Call it once React has committed the
+ * updates the change caused, so a handler that renders the new value keeps it.
+ */
+const restoreControlledProps = (): void => {
+    drain(changedControlled, settleControlledProps);
+    drain(committedControlled, settleControlledProps);
+};
+
 export {
-    markFlush,
+    applyActivityVisibility,
+    commitElement,
+    discardAccessible,
     flushAccessible,
-    settleAccessible,
-    flushBehaviors,
-    teardownBehaviors,
+    flushPlacedPositions,
+    flushControlledProps,
+    flushDefaultProps,
+    flushDependentProps,
+    hasControlledChanges,
+    restoreControlledProps,
+    placeDependingProps,
+    writeNamedChild,
     applyElementProps,
     applyAdoptedProps,
     assertPropsCanChange,
+    propChangeError,
 };

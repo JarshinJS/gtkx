@@ -1,14 +1,23 @@
 import type { DeploySettings } from "./types.js";
+import { PACKAGED_SONAMES, type PackagedSoname } from "./node-runtime/sonames.js";
 
 type Relations = {
     deb: string[];
     rpm: string[];
 };
 
-type LibraryPackages = {
+type PackageNames = {
     deb: string;
     rpm: string;
+};
+
+type LibraryPackages = PackageNames & {
     extra: Relations;
+};
+
+type UncoveredLibrary = {
+    library: string;
+    sharedLibraries: string[];
 };
 
 const SONAME_SUFFIX = "()(64bit)";
@@ -25,11 +34,25 @@ const DEPENDS_BY_LIBRARY: Record<string, LibraryPackages> = {
     "Gtk-4.0": { deb: "libgtk-4-1", rpm: "gtk4", extra: { deb: [], rpm: [GLES_SONAME] } },
 };
 
+const RUNTIME_PACKAGES: Record<PackagedSoname, PackageNames> = {
+    "libatomic.so.1": { deb: "libatomic1", rpm: `libatomic.so.1${SONAME_SUFFIX}` },
+    "libgcc_s.so.1": { deb: "libgcc-s1", rpm: `libgcc_s.so.1${SONAME_SUFFIX}` },
+    "libstdc++.so.6": { deb: "libstdc++6", rpm: `libstdc++.so.6${SONAME_SUFFIX}` },
+};
+
+const RUNTIME_DEPENDS: Relations = {
+    deb: PACKAGED_SONAMES.map((soname) => RUNTIME_PACKAGES[soname].deb),
+    rpm: PACKAGED_SONAMES.map((soname) => RUNTIME_PACKAGES[soname].rpm),
+};
+
 const debRelation = (name: string, minimum: string | undefined): string =>
     minimum === undefined ? name : `${name} (>= ${minimum})`;
 
 const rpmRelation = (name: string, minimum: string | undefined): string =>
     minimum === undefined ? name : `${name} >= ${minimum}`;
+
+const sharedLibrariesOf = (settings: DeploySettings, library: string): string[] =>
+    settings.sharedLibraries[library] ?? [];
 
 const libraryDepends = (settings: DeploySettings): Relations => {
     const deb: string[] = [];
@@ -38,16 +61,27 @@ const libraryDepends = (settings: DeploySettings): Relations => {
     for (const library of settings.libraries) {
         const packages = DEPENDS_BY_LIBRARY[library];
 
-        if (packages === undefined) {
-            continue;
+        if (packages !== undefined) {
+            const minimum = settings.minimumLibraryVersions[library];
+            deb.push(debRelation(packages.deb, minimum), ...packages.extra.deb);
+            rpm.push(rpmRelation(packages.rpm, minimum), ...packages.extra.rpm);
         }
 
-        const minimum = settings.minimumLibraryVersions[library];
-        deb.push(debRelation(packages.deb, minimum), ...packages.extra.deb);
-        rpm.push(rpmRelation(packages.rpm, minimum), ...packages.extra.rpm);
+        rpm.push(...sharedLibrariesOf(settings, library).map((soname) => `${soname}${SONAME_SUFFIX}`));
     }
 
     return { deb, rpm };
+};
+
+const uncoveredDebLibraries = (settings: DeploySettings): UncoveredLibrary[] => {
+    if ((settings.deploy.depends?.deb ?? []).length > 0) {
+        return [];
+    }
+
+    return settings.libraries
+        .filter((library) => DEPENDS_BY_LIBRARY[library] === undefined)
+        .map((library) => ({ library, sharedLibraries: sharedLibrariesOf(settings, library) }))
+        .filter((uncovered) => uncovered.sharedLibraries.length > 0);
 };
 
 const glibcDepends = (glibcMinimum: string | null): Relations =>
@@ -63,9 +97,21 @@ const resolveDepends = (settings: DeploySettings, glibcMinimum: string | null): 
     const extra = settings.deploy.depends ?? {};
 
     return {
-        deb: dedupe([...fromLibraries.deb, ...BASE_DEPENDS.deb, ...fromGlibc.deb, ...(extra.deb ?? [])]),
-        rpm: dedupe([...fromLibraries.rpm, ...BASE_DEPENDS.rpm, ...fromGlibc.rpm, ...(extra.rpm ?? [])]),
+        deb: dedupe([
+            ...fromLibraries.deb,
+            ...BASE_DEPENDS.deb,
+            ...fromGlibc.deb,
+            ...RUNTIME_DEPENDS.deb,
+            ...(extra.deb ?? []),
+        ]),
+        rpm: dedupe([
+            ...fromLibraries.rpm,
+            ...BASE_DEPENDS.rpm,
+            ...fromGlibc.rpm,
+            ...RUNTIME_DEPENDS.rpm,
+            ...(extra.rpm ?? []),
+        ]),
     };
 };
 
-export { resolveDepends };
+export { resolveDepends, uncoveredDebLibraries };

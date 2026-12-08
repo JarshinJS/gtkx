@@ -2,7 +2,7 @@
     "name": "<%= name %>",
     "version": "0.0.1",
     "private": true,
-    "description": "A GTK4 application built with GTKX",
+    "description": "A Linux application built with GTKX",
     "license": "MIT",
 <% if (developerEmail) { -%>
     "author": <%- sourceStringLiteral(`${developerName} <${developerEmail}>`) %>,
@@ -10,13 +10,16 @@
     "author": <%- sourceStringLiteral(developerName) %>,
 <% } -%>
     "type": "module",
-    "imports": {
-        "#data/*": "./data/*"
+    "engines": {
+        "node": ">=26.7.0"
     },
     "scripts": {
         "dev": "gtkx dev",
         "build": "gtkx build",
         "codegen": "gtkx codegen",
+<% if (shouldIncludeTesting) { -%>
+        "test": "vitest run",
+<% } -%>
 <% if (isTypescript) { -%>
         "typecheck": "gtkx codegen && tsc",
 <% } -%>

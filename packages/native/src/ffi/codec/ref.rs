@@ -1,8 +1,9 @@
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
 
 use anyhow::bail;
 
 use super::prelude::*;
+use crate::api::reference::ReferenceRequest;
 use crate::ffi::codec::Codec;
 use crate::ffi::{StashData, StashStorage};
 
@@ -36,131 +37,216 @@ impl RefCodec {
         self.inout
     }
 
+    fn inout_array_input(&self) -> Option<super::ArrayCodec> {
+        let Codec::Array(array) = &*self.inner_codec else {
+            return None;
+        };
+        if !self.inout
+            || !array.ownership.is_full()
+            || !array.item_codec.transfer().is_full()
+            || !(array.is_garray_container() || array.ptr_array_item().is_some())
+        {
+            return None;
+        }
+        let mut input = array.clone();
+        input.element_ownership = super::array::ElementOwnership::Container;
+        Some(input)
+    }
+
     #[must_use]
     pub fn supports_inner(inner: &Codec) -> bool {
-        match inner {
-            Codec::Callback(_)
-            | Codec::Void(_)
-            | Codec::Buffer(_)
-            | Codec::Lease(_)
-            | Codec::Ref(_) => false,
-            Codec::Integer(_)
-            | Codec::BigInt(_)
-            | Codec::Float(_)
-            | Codec::EnumFlags(_)
-            | Codec::String(_)
-            | Codec::Boolean(_)
-            | Codec::Object(_)
-            | Codec::Boxed(_)
-            | Codec::Struct(_)
-            | Codec::Fundamental(_)
-            | Codec::Array(_)
-            | Codec::HashTable(_)
-            | Codec::Resource(_)
-            | Codec::Unichar(_) => true,
+        !matches!(
+            inner,
+            Codec::Callback(_) | Codec::Void(_) | Codec::Buffer(_) | Codec::Ref(_)
+        )
+    }
+
+    pub(crate) fn is_caller_allocated_buffer(&self) -> bool {
+        matches!(&*self.inner_codec, Codec::Array(array) if array.caller_allocated && !array.is_garray_container())
+    }
+
+    pub(crate) fn prepare_storage(
+        &self,
+        env: &Env,
+        seed: Unknown<'_>,
+        independent: bool,
+    ) -> anyhow::Result<ffi::Stash> {
+        anyhow::ensure!(
+            !self.inner_codec.is_scalar(),
+            "Scalar references use allocated ABI storage"
+        );
+        anyhow::ensure!(
+            !independent || Self::supports_async_output(&self.inner_codec),
+            "Asynchronous reference outputs must borrow all native resources until completion"
+        );
+        if let Codec::Bytes(bytes) = &*self.inner_codec
+            && let Some(length) = bytes.length
+        {
+            return Self::encode_fixed_bytes(seed, length);
+        }
+        if let Codec::Array(array) = &*self.inner_codec
+            && array.caller_allocated
+        {
+            anyhow::ensure!(!self.inout, "Caller-allocated array storage is output-only");
+            if array.is_garray_container() {
+                let mut allocation = array.clone();
+                allocation.ownership = Ownership::Borrowed;
+                allocation.caller_allocated = false;
+                return allocation.encode_owned(env, value::js_array(env, Vec::new())?);
+            }
+            let handle = value::read_handle(seed)?;
+            let byte_len = handle.allocated_bytes().ok_or_else(|| {
+                anyhow::anyhow!("Caller-allocated arrays require a bounded allocation")
+            })?;
+            value::checked_array_length(byte_len)?;
+            let minimum = array.caller_allocation_len(Some(0))?.unwrap_or(0);
+            let stride = array.element_stride()?;
+            anyhow::ensure!(
+                byte_len >= minimum && stride > 0 && byte_len.is_multiple_of(stride),
+                "Caller-allocated array storage has insufficient capacity or invalid alignment"
+            );
+            let ptr =
+                crate::api::handle_memory_range(handle, 0, byte_len, "caller-allocated array")?;
+            let retained = if independent {
+                handle.retain_owned()?
+            } else {
+                handle.clone()
+            };
+            return Ok(ffi::Stash::Storage(
+                StashStorage::new(ptr, StashData::Handle(retained)).with_reference_extent(byte_len),
+            ));
+        }
+        if self.inout {
+            let input = self.inout_array_input();
+            let encoded = match input {
+                Some(input) if independent => input.encode_owned(env, seed)?,
+                Some(input) => input.encode(env, seed)?,
+                None if independent => self.inner_codec.encode_owned(env, seed)?,
+                None => self.inner_codec.encode(env, seed)?,
+            };
+            return Self::indirect_storage(Self::bounded_seed(env, seed, encoded)?);
+        }
+        if matches!(seed.get_type()?, ValueType::Null | ValueType::Undefined) {
+            return Ok(Self::null_ptr_stash());
+        }
+        let Codec::Array(array) = &*self.inner_codec else {
+            bail!("Expected Null for an output reference seed")
+        };
+        let encoded = if independent {
+            array.encode_owned(env, seed)?
+        } else {
+            array.encode(env, seed)?
+        };
+        let encoded = Self::bounded_seed(env, seed, encoded)?;
+        if array.is_length_bounded() {
+            Ok(encoded)
+        } else {
+            Self::indirect_storage(encoded)
         }
     }
 
-    fn inner_value<'e>(env: &'e Env, value: Unknown<'e>) -> anyhow::Result<Option<Unknown<'e>>> {
-        match value.get_type()? {
-            ValueType::Null | ValueType::Undefined => Ok(None),
-            ValueType::Object => {
-                let obj = Object::from_raw(env.raw(), value.raw());
-                Ok(Some(obj.get_named_property::<Unknown<'_>>("value")?))
-            }
-            _ => bail_expected!("a Ref", "ref"),
+    fn bounded_seed(
+        env: &Env,
+        seed: Unknown<'_>,
+        encoded: ffi::Stash,
+    ) -> anyhow::Result<ffi::Stash> {
+        if let ffi::Stash::Ptr(ptr) = encoded
+            && let Some(view) = value::TypedView::from_unknown(env, seed)?
+        {
+            let byte_len = view
+                .length()
+                .checked_mul(view.kind().element_size())
+                .ok_or_else(|| anyhow::anyhow!("Reference view extent overflow"))?;
+            return Ok(ffi::Stash::Storage(
+                StashStorage::unit(ptr).with_reference_extent(byte_len),
+            ));
         }
+        Ok(encoded)
+    }
+
+    fn indirect_storage(encoded: ffi::Stash) -> anyhow::Result<ffi::Stash> {
+        match encoded {
+            ffi::Stash::Storage(storage) => Ok(Self::ptr_slot_stash(storage)),
+            ffi::Stash::Ptr(ptr) => Ok(Self::slot_stash(ptr, None)),
+            _ => bail!("Expected pointer storage for a non-scalar reference"),
+        }
+    }
+
+    fn encode_fixed_bytes(value: Unknown<'_>, length: usize) -> anyhow::Result<ffi::Stash> {
+        let Some(mut buffer) = super::bytes::read_bytes(value)? else {
+            return Ok(ffi::Stash::Ptr(std::ptr::null_mut()));
+        };
+        anyhow::ensure!(
+            length > 0 && buffer.len() == length,
+            "Expected a fixed Ref<Bytes> buffer of {length} bytes"
+        );
+        CStr::from_bytes_until_nul(&buffer)?;
+        let ptr = buffer.as_mut_ptr().cast::<c_void>();
+        Ok(ffi::Stash::Storage(StashStorage::new(
+            ptr,
+            StashData::Buffer(buffer),
+        )))
+    }
+
+    fn supports_async_output(codec: &Codec) -> bool {
+        if !codec.transfer().is_borrowed() {
+            return false;
+        }
+        match codec {
+            Codec::Array(array) => Self::supports_async_output(&array.item_codec),
+            Codec::HashTable(table) => {
+                Self::supports_async_output(&table.key_codec)
+                    && Self::supports_async_output(&table.value_codec)
+            }
+            _ => true,
+        }
+    }
+
+    fn encode_scalar_storage(
+        &self,
+        value: Unknown<'_>,
+        retain_for_async: bool,
+    ) -> anyhow::Result<ffi::Stash> {
+        if matches!(value.get_type()?, ValueType::Null | ValueType::Undefined) {
+            return Ok(ffi::Stash::Ptr(std::ptr::null_mut()));
+        }
+        let handle = value::read_handle(value)?;
+        let size = self
+            .inner_codec
+            .field_size()
+            .ok_or_else(|| anyhow::anyhow!("The reference has no declared storage size"))?;
+        let ptr = crate::api::handle_memory_range(handle, 0, size, "scalar reference")?;
+        let retained = if retain_for_async {
+            handle.retain_owned()?
+        } else {
+            handle.clone()
+        };
+
+        Ok(ffi::Stash::Storage(StashStorage::new(
+            ptr,
+            StashData::Handle(retained),
+        )))
     }
 }
 
 impl Encoder for RefCodec {
     fn encode(&self, env: &Env, value: Unknown<'_>) -> anyhow::Result<ffi::Stash> {
-        let Some(inner) = Self::inner_value(env, value)? else {
-            return Ok(ffi::Stash::Ptr(std::ptr::null_mut()));
-        };
-        let inner_type = inner.get_type()?;
-        let is_nullish = matches!(inner_type, ValueType::Null | ValueType::Undefined);
-
-        if self.inner_codec.is_handle_backed() {
-            return if is_nullish {
-                Ok(Self::null_ptr_stash())
-            } else {
-                bail!("Expected Null for Ref<Boxed/Struct/Object/Fundamental/Resource>")
-            };
+        if self.inner_codec.is_scalar() {
+            return self.encode_scalar_storage(value, false);
         }
+        if matches!(value.get_type()?, ValueType::Null | ValueType::Undefined) {
+            return Ok(ffi::Stash::Ptr(std::ptr::null_mut()));
+        }
+        ReferenceRequest::capture(self, value)?.prepare(env, false)
+    }
 
-        match &*self.inner_codec {
-            Codec::Array(array_codec) => {
-                if let Some(byte_len) = array_codec.caller_allocation_len()? {
-                    let allocation = ffi::CallerAllocation::zeroed(byte_len);
-
-                    return Ok(ffi::Stash::Storage(StashStorage::new(
-                        allocation.ptr(),
-                        StashData::CallerAllocation(allocation),
-                    )));
-                }
-
-                if inner_type == ValueType::Object
-                    && inner.is_array()?
-                    && Array::from_unknown(inner)?.len() > 0
-                {
-                    let ffi::Stash::Storage(storage) = array_codec.encode(env, inner)? else {
-                        bail!("Expected Storage from array encode for Ref<Array>")
-                    };
-
-                    if array_codec.is_length_bounded() {
-                        return Ok(ffi::Stash::Storage(storage));
-                    }
-
-                    Ok(Self::ptr_slot_stash(storage))
-                } else if is_nullish || (inner_type == ValueType::Object && inner.is_array()?) {
-                    Ok(Self::null_ptr_stash())
-                } else {
-                    bail!("Expected Array, Null, or Undefined for Ref<Array>")
-                }
-            }
-            Codec::String(string_codec) => {
-                let inner_string = if is_nullish {
-                    None
-                } else if inner_type == ValueType::String {
-                    Some(value::read_napi::<String>(inner)?)
-                } else {
-                    bail!("Expected a String, Null, or length for Ref<String>")
-                };
-
-                let buffer_size = match (&string_codec.length, &inner_string) {
-                    (Some(len), _) => {
-                        anyhow::ensure!(
-                            *len > 0,
-                            "A Ref<String> buffer length must be at least 1 to hold the trailing NUL byte"
-                        );
-                        *len
-                    }
-                    (None, Some(s)) => s.len() + 1,
-                    (None, None) => return Ok(Self::null_ptr_stash()),
-                };
-
-                let mut buffer: Vec<u8> = Self::zeroed_buffer(buffer_size)?;
-                if let Some(content) = inner_string.as_deref() {
-                    let bytes = content.as_bytes();
-                    let copy_len = bytes.len().min(buffer_size.saturating_sub(1));
-                    buffer[..copy_len].copy_from_slice(&bytes[..copy_len]);
-                }
-
-                let ptr = buffer.as_mut_ptr().cast::<c_void>();
-                Ok(ffi::Stash::Storage(StashStorage::new(
-                    ptr,
-                    StashData::Buffer(buffer),
-                )))
-            }
-            _ => {
-                if is_nullish {
-                    Ok(Self::zeroed_scalar_stash())
-                } else {
-                    let encoded = self.inner_codec.encode(env, inner)?;
-                    Self::scalar_out_stash(&encoded)
-                }
-            }
+    fn encode_owned(&self, env: &Env, value: Unknown<'_>) -> anyhow::Result<ffi::Stash> {
+        if self.inner_codec.is_scalar() {
+            self.encode_scalar_storage(value, true)
+        } else if matches!(value.get_type()?, ValueType::Null | ValueType::Undefined) {
+            Ok(ffi::Stash::Ptr(std::ptr::null_mut()))
+        } else {
+            ReferenceRequest::capture(self, value)?.prepare(env, true)
         }
     }
 
@@ -169,12 +255,6 @@ impl Encoder for RefCodec {
 
 impl Decoder for RefCodec {
     unsafe fn read<'e>(&self, env: &'e Env, ctx: ReadCtx<'_>) -> anyhow::Result<Unknown<'e>> {
-        if let Codec::Resource(resource) = &*self.inner_codec
-            && let ReadSource::Call(stash) = ctx.source
-        {
-            return resource.decode(env, stash);
-        }
-
         let storage = match ctx.source {
             ReadSource::Call(stash) => {
                 let Some(storage) = stash.as_storage_or_null("Ref")? else {
@@ -204,7 +284,7 @@ impl Decoder for RefCodec {
         }
 
         match &*self.inner_codec {
-            Codec::String(string_codec) => Self::decode_ref_string(env, storage, string_codec),
+            Codec::Bytes(bytes_codec) => Self::decode_ref_bytes(env, storage, bytes_codec),
             Codec::HashTable(_) => {
                 let actual_ptr = unsafe { *(storage.ptr() as *const *mut c_void) };
                 self.inner_codec.decode(env, &ffi::Stash::Ptr(actual_ptr))
@@ -233,17 +313,51 @@ impl Decoder for RefCodec {
                 return Ok(value::js_null(env)?);
             };
 
+            if array_codec.caller_allocated && array_codec.is_garray_container() {
+                return array_codec.decode_with_context(env, stash, ffi_args, arg_codecs);
+            }
+
             let actual_ptr = match storage.data() {
                 StashData::PtrSlot(_, _) => unsafe { *(storage.ptr() as *const *mut c_void) },
                 _ => storage.ptr(),
             };
 
             if actual_ptr.is_null() {
-                return array_codec.decode_empty_sequence(env);
+                return Ok(value::js_null(env)?);
+            }
+
+            let backing = match storage.data() {
+                StashData::PtrSlot(_, Some(inner)) => Some(&**inner),
+                StashData::PtrSlot(_, _) => None,
+                _ => Some(storage),
+            };
+            let remaining = backing.and_then(|backing| {
+                let byte_len = backing.byte_len()?;
+                let offset = (actual_ptr as usize).checked_sub(backing.ptr() as usize)?;
+                byte_len.checked_sub(offset)
+            });
+            if let Some(byte_len) = remaining
+                && let Some(extent) = array_codec.replacement_extent(ffi_args, arg_codecs)?
+            {
+                let bytes = extent
+                    .checked_mul(array_codec.element_stride()?)
+                    .ok_or_else(|| anyhow::anyhow!("Reference array extent overflow"))?;
+                anyhow::ensure!(
+                    bytes <= byte_len,
+                    "Reference array output exceeds its capacity: {bytes} bytes requested, {byte_len} available"
+                );
             }
 
             let ptr_stash = ffi::Stash::Ptr(actual_ptr);
-            let result = array_codec.decode_with_context(env, &ptr_stash, ffi_args, arg_codecs);
+            let same_input = matches!(
+                storage.data(),
+                StashData::PtrSlot(_, Some(inner)) if inner.ptr() == actual_ptr
+            );
+            let input_codec = same_input.then(|| self.inout_array_input()).flatten();
+            let result = input_codec
+                .as_ref()
+                .unwrap_or(array_codec)
+                .decode_with_context(env, &ptr_stash, ffi_args, arg_codecs);
 
             if matches!(storage.data(), StashData::PtrSlot(_, _))
                 && array_codec.ownership.is_full()
@@ -262,16 +376,6 @@ impl Decoder for RefCodec {
 impl PtrWriter for RefCodec {}
 
 impl RefCodec {
-    fn zeroed_buffer(size: usize) -> anyhow::Result<Vec<u8>> {
-        let mut buffer: Vec<u8> = Vec::new();
-        buffer
-            .try_reserve_exact(size)
-            .map_err(|_| anyhow::anyhow!("Cannot allocate a {size}-byte Ref<String> buffer"))?;
-        buffer.resize(size, 0);
-
-        Ok(buffer)
-    }
-
     fn null_ptr_stash() -> ffi::Stash {
         Self::slot_stash(std::ptr::null_mut(), None)
     }
@@ -286,40 +390,32 @@ impl RefCodec {
         ffi::Stash::Storage(StashStorage::new(ptr, StashData::PtrSlot(slot, inner)))
     }
 
-    fn scalar_out_stash(encoded: &ffi::Stash) -> anyhow::Result<ffi::Stash> {
-        let storage = StashStorage::from(vec![0u64]);
-        unsafe { encoded.write_scalar_to_ptr(storage.ptr())? };
-        Ok(ffi::Stash::Storage(storage))
-    }
-
-    fn zeroed_scalar_stash() -> ffi::Stash {
-        ffi::Stash::Storage(StashStorage::from(vec![0u64]))
-    }
-
-    fn decode_ref_string<'e>(
+    fn decode_ref_bytes<'e>(
         env: &'e Env,
         storage: &StashStorage,
-        string_codec: &super::StringCodec,
+        bytes_codec: &super::BytesCodec,
     ) -> anyhow::Result<Unknown<'e>> {
         if storage.ptr().is_null() {
             return Ok(value::js_null(env)?);
         }
 
-        if let StashData::Buffer(_) = storage.data() {
-            let string = unsafe { lossy_c_string(storage.ptr() as *const c_char) };
-            Ok(string.into_unknown(env)?)
+        if let StashData::Buffer(buffer) = storage.data() {
+            let source = CStr::from_bytes_until_nul(buffer)?.to_bytes();
+            let bytes = unsafe { value::js_byte_array(env, source.as_ptr(), source.len()) };
+            Ok(bytes?)
         } else {
             let str_ptr = unsafe { *(storage.ptr() as *const *const c_char) };
             if str_ptr.is_null() {
                 return Ok(value::js_null(env)?);
             }
-            let string = unsafe { lossy_c_string(str_ptr) };
+            let source = unsafe { CStr::from_ptr(str_ptr) }.to_bytes();
+            let bytes = unsafe { value::js_byte_array(env, source.as_ptr(), source.len()) };
 
-            if string_codec.ownership.is_full() {
+            if bytes_codec.ownership.is_full() {
                 unsafe { glib::ffi::g_free(str_ptr as *mut c_void) };
             }
 
-            Ok(string.into_unknown(env)?)
+            Ok(bytes?)
         }
     }
 }

@@ -6,7 +6,7 @@ import type { DeployArtifact, DeployManifest, DeployPayload, DeploySettings, Dep
 import { runCliTool } from "../../internal/run-cli-tool.js";
 import { APPSTREAMCLI, DESKTOP_FILE_VALIDATE, FLATPAK, FLATPAK_BUILDER } from "../tools.js";
 import { branchFor, renderFlatpakManifest } from "./flatpak-manifest.js";
-import { detectPackageManager, generateNodeSources, pnpmPinFor } from "./flatpak-sources.js";
+import { detectPackageManager, generateNodeSources, pnpmPinFor, yarnPinFor } from "./flatpak-sources.js";
 
 type BuilderInvocation = {
     tool: string;
@@ -17,12 +17,15 @@ const PREFIX = "/app";
 const TARGET_DIR = "flatpak";
 const FLATHUB_REPO = "https://dl.flathub.org/repo/flathub.flatpakrepo";
 const BUILDER_REF = "org.flatpak.Builder";
+const GPG_COMMAND = "gpg";
+const SIGNING_KEY_FILENAME = "signing-key.gpg";
 
 const flatpakTarget: DeployTarget = {
     name: "flatpak",
     prefix: PREFIX,
+    isHostOnly: true,
     tools: [FLATPAK, FLATPAK_BUILDER, DESKTOP_FILE_VALIDATE, APPSTREAMCLI],
-    render: (payload) => renderManifests(payload),
+    render: renderManifests,
     pack: (payload) => Promise.try(() => packFlatpak(payload)),
 };
 
@@ -41,18 +44,35 @@ const resolveBuilder = (): BuilderInvocation => {
 
 const isSourceMode = (settings: DeploySettings): boolean => settings.deploy.flatpak?.mode === "source";
 
-const renderManifests = (payload: DeployPayload): DeployManifest[] => {
+async function renderManifests(payload: DeployPayload): Promise<DeployManifest[]> {
     const settings = payload.settings;
 
     if (isSourceMode(settings)) {
         const manager = detectPackageManager(settings);
-        generateNodeSources(settings, manager, pnpmPinFor(settings, manager));
+        const pnpmPin = pnpmPinFor(settings, manager);
+        yarnPinFor(settings, manager);
+        generateNodeSources(settings, manager, pnpmPin);
     }
 
-    return [{
-        path: manifestPathFor(settings),
-        contents: stringify(renderFlatpakManifest(payload), { lineWidth: 0 }),
-    }];
+    return [
+        {
+            path: manifestPathFor(settings),
+            contents: stringify(await renderFlatpakManifest(payload), { lineWidth: 0 }),
+        },
+    ];
+}
+
+const signingArgsFor = (settings: DeploySettings): string[] => {
+    const signing = settings.deploy.signing?.flatpak;
+
+    if (signing === undefined) {
+        return [];
+    }
+
+    return [
+        `--gpg-sign=${signing.gpgKeyId}`,
+        ...(signing.gpgHomeDir === undefined ? [] : [`--gpg-homedir=${signing.gpgHomeDir}`]),
+    ];
 };
 
 const builderArgsFor = (settings: DeploySettings, dir: string): string[] => [
@@ -63,6 +83,7 @@ const builderArgsFor = (settings: DeploySettings, dir: string): string[] => [
     ...(settings.deploy.flatpak?.shouldUseRofilesFuse === false ? ["--disable-rofiles-fuse"] : []),
     `--state-dir=${join(dir, "state")}`,
     `--repo=${join(dir, "repo")}`,
+    ...signingArgsFor(settings),
     join(dir, "build"),
     manifestPathFor(settings),
 ];
@@ -82,15 +103,44 @@ const buildFlatpak = (settings: DeploySettings): void => {
     } catch (error) {
         throw new Error(
             `${errorMessage(error)}\n\nIf it stopped at "Failure spawning rofiles-fuse", the build is running ` +
-            "somewhere FUSE is unavailable, such as a container. Set `deploy.flatpak.shouldUseRofilesFuse: false` " +
-            "to build without it.",
+                "somewhere FUSE is unavailable, such as a container. Set `deploy.flatpak.shouldUseRofilesFuse: false` " +
+                "to build without it.",
             { cause: error },
         );
     }
 };
 
-const bundleArgsFor = (settings: DeploySettings, target: string): string[] => {
+const exportSigningKey = (settings: DeploySettings): string | null => {
     const signing = settings.deploy.signing?.flatpak;
+
+    if (signing === undefined) {
+        return null;
+    }
+
+    const path = join(flatpakDir(settings), SIGNING_KEY_FILENAME);
+    runCliTool({
+        tool: GPG_COMMAND,
+        args: [
+            ...(signing.gpgHomeDir === undefined ? [] : ["--homedir", signing.gpgHomeDir]),
+            "--batch",
+            "--yes",
+            "--output",
+            path,
+            "--export",
+            signing.gpgKeyId,
+        ],
+        target: "the flatpak bundle's signing key",
+    });
+
+    if (!existsSync(path)) {
+        throw new Error(`gpg exported no public key for ${signing.gpgKeyId}, so the flatpak bundle cannot be verified`);
+    }
+
+    return path;
+};
+
+const bundleArgsFor = (settings: DeploySettings, target: string): string[] => {
+    const signingKey = exportSigningKey(settings);
     const runtimeRepo = settings.deploy.flatpak?.runtimeRepo ?? FLATHUB_REPO;
 
     return [
@@ -101,8 +151,7 @@ const bundleArgsFor = (settings: DeploySettings, target: string): string[] => {
         branchFor(settings),
         `--arch=${settings.arch.flatpak}`,
         `--runtime-repo=${runtimeRepo}`,
-        ...(signing === undefined ? [] : [`--gpg-sign=${signing.gpgKeyId}`]),
-        ...(signing?.gpgHomeDir === undefined ? [] : [`--gpg-homedir=${signing.gpgHomeDir}`]),
+        ...(signingKey === null ? [] : [`--gpg-keys=${signingKey}`]),
     ];
 };
 
@@ -123,8 +172,14 @@ const bundleFlatpak = (settings: DeploySettings): DeployArtifact => {
 const installFlatpak = (settings: DeploySettings): void => {
     runCliTool({
         tool: FLATPAK.command,
-        args: ["install", "--user", "--noninteractive", "--reinstall", join(flatpakDir(settings), "repo"),
-            settings.applicationId],
+        args: [
+            "install",
+            "--user",
+            "--noninteractive",
+            "--reinstall",
+            join(flatpakDir(settings), "repo"),
+            `app/${settings.applicationId}/${settings.arch.flatpak}/${branchFor(settings)}`,
+        ],
         target: "the flatpak",
         shouldStream: true,
     });

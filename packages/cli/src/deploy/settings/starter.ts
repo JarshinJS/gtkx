@@ -1,7 +1,7 @@
 import type { PackageManifest } from "./package-manifest.js";
 
 const INDENT = " ".repeat(4);
-const DOCS_URL = "https://gtkx.dev/guide/deploying";
+const DOCS_URL = "https://gtkx.dev/v2/guide/deploying";
 
 const quoted = (value: string): string => JSON.stringify(value);
 
@@ -33,9 +33,9 @@ const starterBlock = (applicationId: string, manifest: PackageManifest): string 
 const missingDeployError = (applicationId: string, manifest: PackageManifest): Error =>
     new Error(
         "gtkx.config.ts: no `deploy` section, so there is nothing to package.\n" +
-        "Add this to gtkx.config.ts and adjust it:\n\n" +
-        `${starterBlock(applicationId, manifest)}\n\n` +
-        `Every value above was derived from package.json; see ${DOCS_URL}.`,
+            "Add this to gtkx.config.ts and adjust it:\n\n" +
+            `${starterBlock(applicationId, manifest)}\n\n` +
+            `Every value above was derived from package.json; see ${DOCS_URL}.`,
     );
 
 export { missingDeployError };

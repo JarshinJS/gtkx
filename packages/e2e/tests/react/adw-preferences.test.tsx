@@ -1,10 +1,11 @@
 import type { ReactElement, RefObject } from "react";
-import type { Mock } from "vitest";
 import * as Adw from "@gtkx/gi/adw";
+import * as GObject from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
 import {
     AdwActionRow,
     AdwComboRow,
+    AdwEnumListModel,
     AdwPreferencesGroup,
     AdwPreferencesPage,
     AdwSpinRow,
@@ -12,15 +13,16 @@ import {
     AdwToggle,
     AdwToggleGroup,
 } from "@gtkx/jsx/adw";
-import { GtkStringList } from "@gtkx/jsx/gtk";
+import { GtkAdjustment, GtkStringList } from "@gtkx/jsx/gtk";
 import { act, render, screen, userEvent, waitFor } from "@gtkx/testing";
 import { renderChildren } from "@gtkx/testing/internal";
 import { createRef } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
+
+type Listener = () => void;
 
 type ListenerClearedCase<Widget> = {
-    renderRow: (ref: RefObject<Widget | null>, handler: Mock | null) => ReactElement;
-    afterMount?: (row: Widget) => void;
+    renderRow: (ref: RefObject<Widget | null>, handler: Listener | null) => ReactElement;
     fireFirst: (row: Widget) => void | Promise<void>;
     fireSecond: (row: Widget) => void | Promise<void>;
 };
@@ -51,13 +53,15 @@ const THREE_VIEW_GROUP = (
 
 const expectListenerClearedWhenHandlerNull = async <Widget,>({
     renderRow,
-    afterMount,
     fireFirst,
     fireSecond,
 }: ListenerClearedCase<Widget>) => {
-    const handler = vi.fn();
+    let callCount = 0;
+    const handler = (): void => {
+        callCount += 1;
+    };
     const ref = createRef<Widget>();
-    const Harness = ({ active }: { active: Mock | null }) => renderRow(ref, active);
+    const Harness = ({ active }: { active: Listener | null }) => renderRow(ref, active);
     const { rerender } = await render(<Harness active={handler} />);
     const row = ref.current;
 
@@ -65,13 +69,12 @@ const expectListenerClearedWhenHandlerNull = async <Widget,>({
         throw new Error("expected ref");
     }
 
-    afterMount?.(row);
-    handler.mockClear();
+    callCount = 0;
     await act(() => fireFirst(row));
-    expect(handler).toHaveBeenCalledTimes(1);
+    expect(callCount).toBe(1);
     await rerender(<Harness active={null} />);
     await act(() => fireSecond(row));
-    expect(handler).toHaveBeenCalledTimes(1);
+    expect(callCount).toBe(1);
 };
 
 function App({ shouldShowBehavior }: { shouldShowBehavior: boolean }) {
@@ -88,13 +91,6 @@ function App({ shouldShowBehavior }: { shouldShowBehavior: boolean }) {
         </AdwPreferencesPage>
     );
 }
-
-const installAdjustment = (row: Adw.SpinRow, lower: number, upper: number, value: number) => {
-    const adjustment = Gtk.Adjustment.new(value, lower, upper, 1, 10, 0);
-    row.setAdjustment(adjustment);
-
-    return adjustment;
-};
 
 const getSwitch = (isChecked: boolean): Gtk.Widget =>
     screen.getByRole(Gtk.AccessibleRole.SWITCH, { checked: isChecked, as: Gtk.Switch });
@@ -146,6 +142,17 @@ describe("render - PreferencesPage", () => {
             </AdwPreferencesPage>,
         );
 
+        const darkMode = await screen.findByRole(Gtk.AccessibleRole.LIST_ITEM, {
+            name: "Dark Mode",
+            as: Adw.ActionRow,
+        });
+        const autosave = screen.getByRole(Gtk.AccessibleRole.LIST_ITEM, {
+            name: "Autosave",
+            as: Adw.ActionRow,
+        });
+        expect(darkMode).toContainElement(darkMode);
+        expect(darkMode).toAppearBefore(autosave);
+        expect(autosave).toAppearAfter(darkMode);
         expect(await screen.findByText("Appearance")).toAppearBefore(screen.getByText("Dark Mode"));
         expect(screen.getByText("Dark Mode")).toAppearBefore(screen.getByText("Autosave"));
     });
@@ -159,26 +166,36 @@ describe("render - PreferencesPage", () => {
     });
 });
 
-describe("render - SpinRow (1)", () => {
+describe("render - SpinRow", () => {
     it("creates a SpinRow with a value", async () => {
-        const adjustment = Gtk.Adjustment.new(5, 0, 100, 1, 10, 0);
-
         await render(
             <AdwPreferencesGroup>
-                <AdwSpinRow title="Quantity" adjustment={adjustment} />
+                <AdwSpinRow
+                    title="Quantity"
+                    adjustment={<GtkAdjustment value={5} lower={0} upper={100} stepIncrement={1} pageIncrement={10} />}
+                />
             </AdwPreferencesGroup>,
         );
 
-        expect(screen.getByRole(Gtk.AccessibleRole.SPIN_BUTTON)).toHaveValue(5);
+        const row = screen.getByRole(Gtk.AccessibleRole.PRESENTATION, { as: Adw.SpinRow });
+        expect(row.getValue()).toBe(5);
     });
 
     it("invokes onValueChanged when the value is updated programmatically", async () => {
-        const onValueChanged = vi.fn();
+        const values: (number | null)[] = [];
+        const onValueChanged = (value: number | null): void => {
+            values.push(value);
+        };
         const ref = createRef<Adw.SpinRow>();
 
         await render(
             <AdwPreferencesGroup>
-                <AdwSpinRow ref={ref} title="Q" value={1} onNotifyValue={onValueChanged} />
+                <AdwSpinRow
+                    ref={ref}
+                    title="Q"
+                    adjustment={<GtkAdjustment value={1} lower={0} upper={10} stepIncrement={1} pageIncrement={10} />}
+                    onNotifyValue={onValueChanged}
+                />
             </AdwPreferencesGroup>,
         );
 
@@ -188,38 +205,39 @@ describe("render - SpinRow (1)", () => {
             throw new Error("expected ref");
         }
 
-        installAdjustment(row, 0, 10, 1);
-
         await act(() => {
             row.setValue(7);
         });
 
-        expect(onValueChanged).toHaveBeenCalled();
-        const lastCall = onValueChanged.mock.calls.at(-1);
-        expect(lastCall?.[0]).toBe(7);
+        expect(values.at(-1)).toBe(7);
     });
-});
 
-describe("render - SpinRow (2)", () => {
     it("removes the listener when onValueChanged is set to null", async () => {
         await expectListenerClearedWhenHandlerNull<Adw.SpinRow>({
             renderRow: (ref, handler) => (
                 <AdwPreferencesGroup>
-                    <AdwSpinRow ref={ref} title="Q" value={1} onNotifyValue={handler} />
+                    <AdwSpinRow
+                        ref={ref}
+                        title="Q"
+                        adjustment={
+                            <GtkAdjustment value={1} lower={0} upper={10} stepIncrement={1} pageIncrement={10} />
+                        }
+                        onNotifyValue={handler}
+                    />
                 </AdwPreferencesGroup>
             ),
-            afterMount: (row) => installAdjustment(row, 0, 10, 1),
             fireFirst: (row) => {
                 row.setValue(2);
             },
             fireSecond: (row) => {
                 row.setValue(5);
+                expect(row.getValue()).toBe(5);
             },
         });
     });
 });
 
-describe("render - SwitchRow (1)", () => {
+describe("render - SwitchRow", () => {
     it("creates a SwitchRow", async () => {
         await render(
             <AdwPreferencesGroup>
@@ -246,7 +264,10 @@ describe("render - SwitchRow (1)", () => {
     });
 
     it("invokes onActiveChanged when toggled", async () => {
-        const onActiveChanged = vi.fn();
+        const activeValues: (boolean | null)[] = [];
+        const onActiveChanged = (isActive: boolean | null): void => {
+            activeValues.push(isActive);
+        };
 
         await render(
             <AdwPreferencesGroup>
@@ -255,13 +276,9 @@ describe("render - SwitchRow (1)", () => {
         );
 
         await userEvent.click(getSwitch(false));
-        expect(onActiveChanged).toHaveBeenCalled();
-        const lastCall = onActiveChanged.mock.calls.at(-1);
-        expect(lastCall?.[0]).toBe(true);
+        expect(activeValues.at(-1)).toBe(true);
     });
-});
 
-describe("render - SwitchRow (2)", () => {
     it("clears the listener when onActiveChanged becomes null", async () => {
         await expectListenerClearedWhenHandlerNull<Adw.SwitchRow>({
             renderRow: (ref, handler) => (
@@ -288,10 +305,33 @@ describe("userEvent selection - AdwComboRow", () => {
         await userEvent.selectOptions(ref.current as Adw.ComboRow, 2);
         expect(ref.current).toHaveObjectProperty("selected", 2);
     });
+
+    it("lists an enumeration from its GType and refuses a GType the model cannot hold", async () => {
+        const ref = createRef<Adw.EnumListModel>();
+        const nick = Gtk.PropertyExpression.new(Adw.EnumListItem, null, "nick");
+        const comboRow = (enumType: GObject.Type) => (
+            <AdwPreferencesGroup>
+                <AdwComboRow
+                    title="Order"
+                    expression={nick}
+                    model={<AdwEnumListModel ref={ref} enumType={enumType} />}
+                />
+            </AdwPreferencesGroup>
+        );
+
+        const { unmount } = await render(comboRow(Gtk.SortType.__type__));
+        expect(ref.current?.getNItems()).toBe(2);
+        await unmount();
+
+        await expect(render(comboRow(GObject.typeFromName("GtkxUnregisteredEnum")))).rejects.toThrow(
+            /cannot set property 'enum-type'/,
+        );
+        await expect(render(comboRow(0x1000_0000n))).rejects.toThrow();
+    });
 });
 
-describe("render - ToggleGroup (1)", () => {
-    describe("AdwToggleGroup (1)", () => {
+describe("render - ToggleGroup", () => {
+    describe("AdwToggleGroup", () => {
         it("creates ToggleGroup widget without toggles", async () => {
             const ref = createRef<Adw.ToggleGroup>();
             await render(<AdwToggleGroup ref={ref} />);
@@ -328,11 +368,7 @@ describe("render - ToggleGroup (1)", () => {
             await renderActiveNameGroup(ref);
             expect(ref.current).toHaveObjectProperty("activeName", "done");
         });
-    });
-});
 
-describe("render - ToggleGroup (2)", () => {
-    describe("AdwToggleGroup (2)", () => {
         it("updates toggle props", async () => {
             const ref = createRef<Adw.ToggleGroup>();
             const { rerender } = await renderChildren([{ id: "test", label: "Initial" }], buildToggleGroup(ref));
@@ -368,11 +404,7 @@ describe("render - ToggleGroup (2)", () => {
             expect(screen.getByRole(Gtk.AccessibleRole.RADIO, { name: "Always" })).toBeRooted();
             expect(screen.queryByRole(Gtk.AccessibleRole.RADIO, { name: "Extra" })).toBeNull();
         });
-    });
-});
 
-describe("render - ToggleGroup (3)", () => {
-    describe("AdwToggleGroup (3)", () => {
         it("handles inserting toggles dynamically", async () => {
             const ref = createRef<Adw.ToggleGroup>();
 
@@ -401,10 +433,8 @@ describe("render - ToggleGroup (3)", () => {
             expect(middle).toAppearBefore(screen.getByRole(Gtk.AccessibleRole.RADIO, { name: "Last" }));
         });
     });
-});
 
-describe("render - ToggleGroup (4)", () => {
-    describe("user interactions (1)", () => {
+    describe("user interactions", () => {
         it("clicks toggle to activate it", async () => {
             await render(<AdwToggleGroup>{LIST_GRID_TOGGLES}</AdwToggleGroup>);
             await expectToggleActiveAfterClick("List");
@@ -415,9 +445,7 @@ describe("render - ToggleGroup (4)", () => {
             await expectToggleActiveAfterClick("Grid");
         });
     });
-});
 
-describe("render - ToggleGroup (6)", () => {
     describe("uncontrolled selection", () => {
         it("preserves the clicked selection across an unrelated re-render", async () => {
             const { rerender } = await render(<AdwToggleGroup>{LIST_GRID_TOGGLES}</AdwToggleGroup>);
@@ -425,11 +453,7 @@ describe("render - ToggleGroup (6)", () => {
             await rerender(<AdwToggleGroup cssClasses={["flat"]}>{LIST_GRID_TOGGLES}</AdwToggleGroup>);
             expect(await screen.findByRole(Gtk.AccessibleRole.RADIO, { name: "Grid" })).toBePressed();
         });
-    });
-});
 
-describe("render - ToggleGroup (5)", () => {
-    describe("user interactions (2)", () => {
         it("finds all toggles by role in a toggle group", async () => {
             await render(THREE_VIEW_GROUP);
             const toggles = await screen.findAllByRole(Gtk.AccessibleRole.RADIO);

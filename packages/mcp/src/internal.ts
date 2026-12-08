@@ -1,21 +1,21 @@
 export {
-    ErrorCode,
     invalidRequestError,
+    isConnectionClosedError,
     methodNotFoundError,
-    ProtocolError,
     propertyNotFoundError,
     widgetNotFoundError,
 } from "./protocol/errors.js";
 export {
-    DEFAULT_SOCKET_PATH,
     DEFAULT_SUBTREE_DEPTH,
     MAX_SUBTREE_WIDGETS,
     type ParamsSchema,
-    type Request,
+    RECONNECT_DELAY_MS,
     type SerializedProperty,
     type SerializedWidget,
     type ServerInitiatedMethod,
     type ServerRequestParams,
     ServerRequestParamsSchemas,
 } from "./protocol/schemas.js";
+export { resolveMcpSocketPath } from "./socket-path.js";
 export { ProtocolConnection } from "./transport.js";
+export type { JSONRPCRequest, Result } from "@modelcontextprotocol/sdk/types.js";

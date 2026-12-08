@@ -1,172 +1,119 @@
 ---
 title: "OpenGL"
-description: "Draw with OpenGL in a GTKX app using @gtkx/gl: generated OpenGL 4.6 core bindings, override helpers, and the GtkGLArea realize, resize, render, and unrealize flow."
+description: "Use GTKX's OpenGL bindings inside a GtkGLArea."
 ---
 
 # OpenGL
 
-`@gtkx/gl` draws OpenGL from TypeScript against a `Gtk.GLArea` that mounts like any other widget. It installs separately:
+`@gtkx/gl` provides OpenGL bindings for drawing inside a `GtkGLArea`. `create-gtkx` projects don't include it; install it:
 
 ```bash
 npm install @gtkx/gl
 ```
 
-## What the package contains
+<span id="use-the-bindings"></span>Use the [Khronos OpenGL reference](https://registry.khronos.org/OpenGL-Refpages/gl4/) for the rendering API and the [GTKX GL reference](/reference/@gtkx/gl/) for how its names and types map to the bindings, as in `gl.compileShader` and `gl.TRIANGLES`.
 
-The OpenGL 4.6 core profile, behind one namespaced import:
+## Draw in a widget
 
-```ts
-import * as gl from "@gtkx/gl";
-```
+Place a `GtkGLArea` inside your application's JSX tree. Its `onRender` handler runs with the area's GL context and framebuffer ready for drawing:
 
-Commands drop the `gl` prefix and lowercase the first letter (`glCompileShader` becomes `compileShader`); enums drop `GL_` and keep their case (`GL_TRIANGLES` becomes `TRIANGLES`).
+<<< @/figures/guide/opengl-color-area.tsx [src/color-area.tsx]
 
-The generic state queries (`getIntegerv` and its siblings) are not exported: use the typed getters `getShaderiv`, `getProgramiv`, and `getBufferParameteriv`.
+<figure class="result">
+    <img class="result-light" src="/figures/guide-opengl-color-area-light.png" width="360" height="260" loading="lazy" alt="A window titled OpenGL whose content area is filled with a flat mid gray." />
+    <img class="result-dark" src="/figures/guide-opengl-color-area-dark.png" width="360" height="260" loading="lazy" alt="A window titled OpenGL whose content area is filled with a flat mid gray." />
+    <figcaption>Captured from the sample above. The handler clears the framebuffer to gray, and GTK draws it below the header bar.</figcaption>
+</figure>
 
-Every object family has a singular helper next to the plural one: `genBuffer()` returns one name where `genBuffers(n)` returns an array, and `deleteBuffer(name)` deletes one.
+Like every signal handler, `onRender` also receives the area as its last argument (see [Props, signals and notifications](/guide/jsx-elements#props-signals-and-notifications)).
 
-`getShaderInfoLog` and `getProgramInfoLog` return the driver's diagnostics as a string. The [@gtkx/gl reference](/reference/@gtkx/gl/) lists every command, enum, and type, including the `debugMessageCallback` and `clientWaitSyncLoop` overrides.
+For complete shader and geometry setup, see the [GLArea, Gears and Shadertoy examples](https://github.com/gtkx-org/gtkx/tree/v2.1.0/examples/gtk-demo/src/demos/opengl).
 
-## The GtkGLArea signal flow
+## Manage context resources
 
-`GtkGLArea` is the element you draw into. GTK4 gives it a `Gdk.GLContext` and a framebuffer, then emits these signals:
-
-- `onRealize` fires when the area gets its context: compile shaders and upload geometry.
-- `onResize` receives the framebuffer width and height: set `viewport`.
-- `onRender` receives the `Gdk.GLContext`, draws, and returns `true` to stop the signal.
-- `onUnrealize` fires when the area loses its context: delete every GL object created.
-
-Like every JSX `on*` prop, these handlers receive the area that emitted the signal as their final argument.
-
-`onRender` and `onResize` already run with the context current. Everywhere else, including `onRealize`, `onUnrealize`, and a handler that recompiles a shader, call `area.makeCurrent()` first. Skipping it fails silently or corrupts another context. In `onRealize`, stop when `area.getError()` reports a context that failed to initialize.
-
-Realization follows when the widget is shown, not when the component mounts, so props that configure the context apply before realize: `allowedApis` restricts which APIs may be chosen, so `allowedApis={Gdk.GLAPI.GLES}` asks for an OpenGL ES context, and `hasDepthBuffer` and `hasStencilBuffer` add those attachments to the framebuffer. `area.getApi()` reports which API was granted.
-
-## A simple example
-
-Compiling a shader uses the naming rules, a typed getter, and an info log override at once:
-
-```ts
-const compileShader = (type: number, source: string, name: string): number => {
-    const shader = gl.createShader(type);
-    gl.shaderSource(shader, 1, [source], [-1]);
-    gl.compileShader(shader);
-    if (!gl.getShaderiv(shader, gl.COMPILE_STATUS)) {
-        const log = gl.getShaderInfoLog(shader);
-        gl.deleteShader(shader);
-        throw new Error(`${name} shader compilation failed: ${log}`);
-    }
-    return shader;
-};
-```
-
-Geometry uploads pass the byte length next to the typed-array view:
-
-```ts
-const createVertexBuffer = (data: number[]): { vao: number; vbo: number } => {
-    const vao = gl.genVertexArray();
-    gl.bindVertexArray(vao);
-    const vbo = gl.genBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    const view = new Float32Array(data);
-    gl.bufferData(gl.ARRAY_BUFFER, view.byteLength, view, gl.STATIC_DRAW);
-
-    return { vao, vbo };
-};
-```
-
-`initGL` picks the GL or the GLES shader sources from the API it is handed, compiles both, and links them into a program. It then calls `createVertexBuffer`, declares the attribute layout with `vertexAttribPointer` and `enableVertexAttribArray`, and reads the uniform with `gl.getUniformLocation(program, "mvp")`.
-
-The component keeps the area and the GL state in refs:
+Create GL objects in `onRealize` and delete them in `onUnrealize`, making the area's context current first in both. Realization follows the native widget's lifecycle, so it can happen after the React component mounts. Keep the object names in refs:
 
 ```tsx
-import * as Gdk from "@gtkx/gi/gdk";
-import * as Gtk from "@gtkx/gi/gtk";
 import * as gl from "@gtkx/gl";
 import { GtkGLArea } from "@gtkx/jsx/gtk";
-import { useRef, useState } from "react";
+import { useRef } from "react";
 
-type GLState = { program: number; vao: number; vbo: number; mvpLocation: number };
-
-const GLAreaDemo = () => {
-    const glAreaRef = useRef<Gtk.GLArea | null>(null);
-    const glStateRef = useRef<GLState | null>(null);
-    const [rotationX, setRotationX] = useState(0);
-
-    const handleRealize = (area: Gtk.GLArea) => {
-        area.makeCurrent();
-        if (area.getError()) return;
-        glStateRef.current = initGL(area.getApi());
-    };
-
-    const handleUnrealize = (area: Gtk.GLArea) => {
-        area.makeCurrent();
-        const state = glStateRef.current;
-        if (!state) return;
-        gl.deleteBuffer(state.vbo);
-        gl.deleteVertexArray(state.vao);
-        gl.deleteProgram(state.program);
-        glStateRef.current = null;
-    };
-
-    const handleRender = () => {
-        const state = glStateRef.current;
-        if (!state) return Gdk.EVENT_STOP;
-        gl.clearColor(0.5, 0.5, 0.5, 1);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.useProgram(state.program);
-        gl.uniformMatrix4fv(state.mvpLocation, 1, false, createRotationMatrix(rotationX, 0, 0));
-        gl.bindVertexArray(state.vao);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        gl.flush();
-        return Gdk.EVENT_STOP;
-    };
+export const BufferArea = () => {
+    const buffer = useRef<number | null>(null);
 
     return (
         <GtkGLArea
-            ref={glAreaRef}
             hexpand
             vexpand
-            onRealize={handleRealize}
-            onUnrealize={handleUnrealize}
-            onRender={handleRender}
-            onResize={(width, height) => gl.viewport(0, 0, width, height)}
+            onRealize={(area) => {
+                area.makeCurrent();
+                if (area.getError()) {
+                    return;
+                }
+                buffer.current = gl.genBuffer();
+            }}
+            onUnrealize={(area) => {
+                area.makeCurrent();
+                if (buffer.current !== null) {
+                    gl.deleteBuffer(buffer.current);
+                    buffer.current = null;
+                }
+            }}
         />
     );
 };
 ```
 
-The GLSL sources, `initGL`, and `createRotationMatrix`, along with the Gears demo and a Shadertoy player, live in `examples/gtk-demo/src/demos/opengl`.
+`onRender` and `onResize` already run with the context current. Call `makeCurrent()` before issuing GL commands from other handlers. GTK sets the viewport when the area resizes; use `onResize` for other size-dependent state, such as a camera's aspect ratio. GTK calls `onRender` right after `onResize`, before React commits, so keep that state in a ref or set it inside [`flushSync`](/reference/@gtkx/react/index/functions/flushSync).
 
-## The context and React state
+Configure the context through JSX before realization. Use `area.getApi()` to choose rendering code compatible with the context that was created. A realized area keeps its context: GTK rejects a later `allowedApis` change with a critical, including one made by editing the prop while `gtkx dev` runs. To switch APIs, give the area a React `key` that changes with `allowedApis`, so React replaces it with a new area. See [GTK's GLArea documentation](https://docs.gtk.org/gtk4/class.GLArea.html) for the native lifecycle and context options.
 
-GL object names belong in refs, not state. A re-render does not repaint the area; `area.queueRender()` does, so a control that changes the scene sets its state and queues a render:
+## Request another frame
 
-```ts
-const handleAxisChanged = (value: number) => {
-    setRotationX((value * Math.PI) / 180);
-    glAreaRef.current?.queueRender();
+Changing `onRender` requests a new frame, including when a render supplies a new handler. Do not update React state from `onRender`: the update supplies a new handler, which requests another frame. If the scene changes without replacing the handler, for example through a ref, call `queueRender()` on the area obtained through its `ref`.
+
+For continuous animation, advance the scene and call `queueRender()` from a [tick callback](https://docs.gtk.org/gtk4/method.Widget.add_tick_callback.html), registered while the area is mounted:
+
+```tsx
+import * as Gdk from "@gtkx/gi/gdk";
+import * as GLib from "@gtkx/gi/glib";
+import type * as Gtk from "@gtkx/gi/gtk";
+import * as gl from "@gtkx/gl";
+import { GtkGLArea } from "@gtkx/jsx/gtk";
+import { useLayoutEffect, useRef, useState } from "react";
+
+export const PulsingArea = () => {
+    const [area, setArea] = useState<Gtk.GLArea | null>(null);
+    const seconds = useRef(0);
+
+    useLayoutEffect(() => {
+        if (area === null) {
+            return;
+        }
+        const id = area.addTickCallback((_widget, clock) => {
+            seconds.current = Number(clock.getFrameTime()) / 1_000_000;
+            area.queueRender();
+            return GLib.SOURCE_CONTINUE;
+        });
+        return () => area.removeTickCallback(id);
+    }, [area]);
+
+    return (
+        <GtkGLArea
+            ref={setArea}
+            hexpand
+            vexpand
+            onRender={() => {
+                const red = 0.5 + 0.5 * Math.sin(seconds.current);
+                gl.clearColor(red, 0.5, 0.5, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                return Gdk.EVENT_STOP;
+            }}
+        />
+    );
 };
 ```
 
-`autoRender` is on by default, so the render signal is emitted every time the widget draws. `autoRender={false}` preserves the previous frame until `queueRender()` is called.
+## Show an error
 
-Continuous animation runs off a tick callback registered with `Gtk.Widget.addTickCallback` that calls `queueRender()`, not off React state.
-
-`area.setError()` makes the widget render an error state of its own instead of drawing:
-
-```ts
-import * as GLib from "@gtkx/gi/glib";
-
-const SHADER_ERROR = GLib.quarkFromString("my-app-shader-error-quark");
-
-area.setError(GLib.Error.newLiteral(SHADER_ERROR, 0, `Fragment shader compile error:\n${log}`));
-```
-
-`GLib.Error.newLiteral(domain, code, message)` builds a GError, and `GLib.quarkFromString` registers (or looks up) a quark for an error domain of your own: pick a unique, descriptive string, conventionally ending in `-quark`. Pass `null` to `setError` to clear it once the shader compiles.
-
-[Error Handling](/guide/error-handling) covers matching the GErrors bindings throw.
-
-## Next
-
-Continue with [Testing](/guide/testing) to see how the reconciler renders and asserts on widgets.
+Pass a `GLib.Error` to `area.setError()` to display an error inside the widget, and pass `null` to clear it after recovery. Context initialization failures are available through `area.getError()`. See [Error Handling](/guide/error-handling) for errors raised by binding calls.

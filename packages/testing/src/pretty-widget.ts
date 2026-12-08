@@ -1,3 +1,4 @@
+import * as Adw from "@gtkx/gi/adw";
 import * as Gtk from "@gtkx/gi/gtk";
 import { sortStringsBy } from "@gtkx/utils";
 import { type Config, format, type NewPlugin, type PrettyFormatOptions } from "@vitest/pretty-format";
@@ -74,10 +75,6 @@ const buildAttrs = (widget: Gtk.Widget, getId: WidgetIdResolver | undefined): [s
 };
 
 const isHighlightSupported = (): boolean => {
-    if (typeof process === "undefined") {
-        return false;
-    }
-
     if (process.env.COLORS === "false" || process.env.NO_COLOR) {
         return false;
     }
@@ -180,21 +177,35 @@ const formatBody = (widget: Gtk.Widget, indentation: string, depth: number, ctx:
     return formatCollapsedChildrenLine(widget, indentation, ctx.config, collapseReason);
 };
 
+const isPasswordWidget = (widget: Gtk.Widget): boolean =>
+    widget instanceof Gtk.PasswordEntry ||
+    widget instanceof Adw.PasswordEntryRow ||
+    (widget instanceof Gtk.Entry && !widget.getVisibility()) ||
+    (widget instanceof Gtk.Text && !widget.getVisibility());
+
+const printableText = (widget: Gtk.Widget): string | null => {
+    if (widget instanceof Adw.PasswordEntryRow) {
+        return widget.getTitle() || null;
+    }
+
+    return isPasswordWidget(widget) ? null : getWidgetText(widget);
+};
+
 const formatWidget = (widget: Gtk.Widget, indentation: string, depth: number, ctx: FormatContext): string => {
     const { config } = ctx;
     const tag = getTypeTag(widget);
     const attrs = formatAttrs(buildAttrs(widget, ctx.getId), config.colors);
-    const openTag = `${paint(config.colors.tag, "<" + tag)}${attrs}${paint(config.colors.tag, ">")}`;
-    const closeTag = paint(config.colors.tag, `</${tag}>`);
-    const text = getWidgetText(widget);
-    const openLine = `${indentation}${openTag}${config.spacingOuter}`;
+    const text = printableText(widget);
 
     if (!text && !widget.getFirstChild()) {
-        return openLine;
+        return `${indentation}${paint(config.colors.tag, "<" + tag)}${attrs}${paint(config.colors.tag, " />")}${config.spacingOuter}`;
     }
 
+    const openTag = `${paint(config.colors.tag, "<" + tag)}${attrs}${paint(config.colors.tag, ">")}`;
+    const closeTag = paint(config.colors.tag, `</${tag}>`);
+    const openLine = `${indentation}${openTag}${config.spacingOuter}`;
     const textLine = text ? `${indentation}${config.indent}${text}${config.spacingOuter}` : "";
-    const body = formatBody(widget, indentation, depth, ctx);
+    const body = isPasswordWidget(widget) ? "" : formatBody(widget, indentation, depth, ctx);
 
     return `${openLine}${textLine}${body}${indentation}${closeTag}${config.spacingOuter}`;
 };
@@ -204,6 +215,9 @@ const createWidgetPlugin = (options: PrettyWidgetOptions): NewPlugin => ({
     serialize: (widget: Gtk.Widget, config: Config, indentation: string): string =>
         formatWidget(widget, indentation, 0, { getId: options.getId, config, maxDepth: options.maxDepth }),
 });
+
+/** Prints widgets in snapshots as their widget tree, in the format of {@link prettyWidget}. */
+const widgetSnapshotSerializer: NewPlugin = createWidgetPlugin({});
 
 const resolveMaxLength = (options: PrettyWidgetOptions): number => {
     const envLimit = process.env.DEBUG_PRINT_LIMIT ? Number(process.env.DEBUG_PRINT_LIMIT) : DEFAULT_MAX_LENGTH;
@@ -264,4 +278,4 @@ const logWidget = (container: Container | Container[], options?: PrettyWidgetOpt
     }
 };
 
-export { logWidget, prettyWidget, type PrettyWidgetOptions };
+export { logWidget, prettyWidget, widgetSnapshotSerializer, type PrettyWidgetOptions };

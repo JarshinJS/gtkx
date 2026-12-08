@@ -1,20 +1,41 @@
-import { createCss, type Css } from "./create-css.js";
+import type { Css } from "./create-css.js";
+import { instance } from "./instance.js";
 
-const instance = createCss();
 /**
- * Serializes the given style interpolations, inserts the resulting rules into
- * the default stylesheet, and returns the generated GTK4 CSS class name.
+ * Serializes and inserts GTK4 styles, returning their generated class. Interpolating a generated class includes its
+ * declarations. Keyframe names are global, so give them an application or component prefix.
  */
 const css: Css["css"] = instance.css;
 /**
- * Filters out falsy tokens and returns the remaining class names, collapsing two or
- * more GTKX-generated classes into one merged class where later styles win.
+ * Combines class names and merges generated styles. Keeps non-empty class names and drops boolean, `null` and
+ * `undefined` arguments, so `canSave && "suggested-action"` adds the class only while `canSave` holds. When several
+ * generated classes are combined, their declarations merge into one class, and later arguments win on conflicting
+ * declarations. As within one `css` call, nested selectors and `@media` blocks follow all plain declarations, so an
+ * earlier argument's `@media` rule still overrides a later argument's plain declaration while its query matches. Give
+ * the later class its own `@media` rule when it must win there too:
+ *
+ * ```ts
+ * import { css, cx } from "@gtkx/css";
+ *
+ * const chip = css`
+ *     background: alpha(var(--accent-bg-color), 0.15);
+ *     @media (prefers-color-scheme: dark) {
+ *         background: alpha(var(--accent-bg-color), 0.35);
+ *     }
+ * `;
+ *
+ * const warning = css`
+ *     background: alpha(var(--warning-bg-color), 0.2);
+ *     @media (prefers-color-scheme: dark) {
+ *         background: alpha(var(--warning-bg-color), 0.35);
+ *     }
+ * `;
+ *
+ * const unsaved = cx(chip, warning);
+ * ```
  */
 const cx: Css["cx"] = instance.cx;
-/**
- * Serializes and inserts the given styles into the default stylesheet globally,
- * without scoping them to a generated class.
- */
+/** Inserts unscoped GTK4 styles. */
 const injectGlobal: Css["injectGlobal"] = instance.injectGlobal;
 
 export { css, cx, injectGlobal };

@@ -1,35 +1,66 @@
 import {
     type ExternalObject,
-    getFundamentalWrapper,
+    getFundamentalIdentity,
     getType,
     getTypeClass,
     getWrapper,
     type Handle,
-    type RegisterClassVfunc as NativeRegisterClassVfunc,
-    setFundamentalWrapper,
+    retainWrapper,
     setWrapper,
-} from "@gtkx/native";
+} from "./native.js";
 import { type AnyClass, walkClassChain } from "@gtkx/utils";
-import { copyLayerMembers, type Mixin, type MixinReceiver } from "./mixin.js";
+import { markAsUncloneable } from "node:worker_threads";
+import type { Descriptor } from "./descriptor-types.js";
+import { reportDroppedClass } from "./dropped-classes.js";
+import { forgetFundamentalWrapper, getFundamentalWrapper, setFundamentalWrapper } from "./fundamental-cache.js";
+import { copyLayerMembers, createMixinLayer, installMixins, type Mixin, type MixinReceiver } from "./mixin.js";
 import {
     TYPE_INVALID,
     TYPE_OBJECT,
+    isTypedEnum,
     type TypedClass,
+    typeFundamental,
     typeInterfaces,
     typeIsA,
     typeName,
     typeParent,
+    valueIsA,
 } from "./type.js";
+import { initializeWrapper } from "./wrapper-brand.js";
 
 /**
- * Static side of class `C` with its construct signature preserved but the members named `K`
- * removed. A generated class lists every static it declares itself, so a static it narrows never
- * has to stay assignable to the one it shadows. The signature is kept abstract so an abstract `C`
- * survives it: a subclass extends the result, and only the subclass's own declarations decide
- * which statics reach it.
+ * Static side of `C` without members named `K`, preserving its abstract construct signature.
+ * Generated subclasses redeclare their own statics, allowing narrower types than the parent.
+ * Keeping the signature abstract also supports abstract base classes.
  */
 type StaticBase<C, K extends PropertyKey> = Omit<C, K> &
     (C extends abstract new (...args: infer A) => infer R ? abstract new (...args: A) => R : never);
+
+/**
+ * Static side of `C` whose constructor produces `I`. Generated wrappers export a registered
+ * constant and a separate instance interface for declaration merging and module augmentation;
+ * this type makes constructing the constant return that interface.
+ */
+type WrapperClass<C, I> = Omit<C, "prototype"> & {
+    /** Prototype retyped to the exported instance interface, so `instanceof` narrows to it. */
+    prototype: I;
+} & (C extends new (...args: infer A) => unknown
+        ? new (...args: A) => I
+        : C extends abstract new (...args: infer A) => unknown
+          ? abstract new (...args: A) => I
+          : never);
+
+type NativeIdentity = { readonly type: unique symbol };
+
+type NativeIdentityKeys<T> = {
+    [K in Extract<keyof T, symbol>]: T[K] extends NativeIdentity ? K : never;
+}[Extract<keyof T, symbol>];
+
+type NativeInstance<T> = Pick<T, NativeIdentityKeys<T>>;
+
+type InterfaceClass<C, I> = C & {
+    [Symbol.hasInstance](value: unknown): value is I;
+};
 
 /** One overridable vtable slot: where it sits in the vtable struct and how it is marshalled. */
 type VfuncDescriptor = {
@@ -45,10 +76,12 @@ type VfuncDescriptor = {
      * one carries no size of its own.
      */
     vtableSize?: number;
-    /** Descriptor for each argument the slot receives, starting with the instance. */
-    argDescriptors: NativeRegisterClassVfunc["argDescriptors"];
+    /** Whether the slot receives an instance argument; omitted for ordinary instance vfuncs. */
+    hasInstanceArg?: boolean;
+    /** Descriptor for each argument the slot receives. */
+    argDescriptors: Descriptor[];
     /** Descriptor for the value the slot returns. */
-    returnDescriptor: NativeRegisterClassVfunc["returnDescriptor"];
+    returnDescriptor: Descriptor;
     /**
      * GIR marks the slot's return value as one the bindings do not surface, so a call through the
      * slot drops it and an implementation of the slot reports success in its place, while
@@ -61,6 +94,7 @@ type VfuncDescriptor = {
      * or it passes one argument fewer than the implementation reads.
      */
     canThrow?: boolean;
+    canCall?: boolean;
 };
 
 /**
@@ -68,6 +102,7 @@ type VfuncDescriptor = {
  * overrides each one.
  */
 type VfuncRegistry = Record<string, VfuncDescriptor>;
+type RecordDescriptor = Extract<Descriptor, { kind: "boxed" }>;
 type WrapperBinding = (handle: ExternalObject<Handle>, instance: object) => void;
 /**
  * Picks the wrapper class for one handle of a registered type, such as a subclass keyed on a tag the
@@ -113,8 +148,11 @@ const vfuncRegistry: WeakMap<object, VfuncRegistry> = new WeakMap();
 const interfaceLayoutRegistry: Map<bigint, InterfaceLayout> = new Map();
 const wrapperClasses: WeakSet<AnyClass> = new WeakSet();
 const derivedClasses: WeakSet<AnyClass> = new WeakSet();
+const callScopedWrappers: WeakSet<object> = new WeakSet();
 const typeClassHandles: Map<bigint, ExternalObject<Handle>> = new Map();
 const wrapperClassResolvers: WeakMap<AnyClass, WrapperClassResolver> = new WeakMap();
+const recordDescriptors: Map<bigint, RecordDescriptor> = new Map();
+const wrapperCollection = { isEnabled: false };
 
 function setClassType(cls: AnyClass, type: bigint): void {
     (cls.prototype as { [K in keyof TypedClass]: TypedClass[K] }).__type__ = type;
@@ -148,6 +186,10 @@ function getInstanceType(instance: object): bigint {
 }
 
 function coerceGType(value: unknown): unknown {
+    if (isTypedEnum(value)) {
+        return value.__type__;
+    }
+
     if (typeof value !== "function") {
         return value;
     }
@@ -166,41 +208,54 @@ function registerClassType(cls: AnyClass, type: bigint): void {
     setClassType(cls, type);
 }
 
+const isRecordDescriptor = (layout: VfuncRegistry | RecordDescriptor): layout is RecordDescriptor =>
+    layout.kind === "boxed";
+
 /**
- * Registers a wrapper class as the JS representation of a GType, optionally
- * installing a registry of virtual functions.
+ * Registers a wrapper class as the JS representation of a GType, with the layout its kind needs.
  * @param cls Wrapper class to associate with the type.
  * @param type GType the class wraps.
- * @param vfuncs Vtable slots the class exposes, so `registerClass` can bind the ones a subclass
- * overrides.
+ * @param layout For a class, the vtable slots it exposes, so `registerClass` can bind the ones a
+ * subclass overrides. For a boxed record, its descriptor, which decodes a value of the type converted
+ * from a `GValue` with the record's size.
  */
-function registerWrapperClass(cls: AnyClass, type: bigint, vfuncs?: VfuncRegistry): void {
+function registerWrapperClass(cls: AnyClass, type: bigint, layout?: VfuncRegistry | RecordDescriptor): void {
     registerClassType(cls, type);
 
     if (type !== TYPE_INVALID) {
         wrapperClasses.add(cls);
     }
 
-    if (vfuncs) {
-        registerVfuncRegistry(cls, vfuncs);
+    if (layout === undefined) {
+        return;
+    }
+
+    if (isRecordDescriptor(layout)) {
+        recordDescriptors.set(type, layout);
+    } else {
+        registerVfuncRegistry(cls, layout);
     }
 }
 
+/** The descriptor a boxed record's wrapper class was registered with for `type`, if any. */
+const getRecordDescriptor = (type: bigint): RecordDescriptor | undefined => recordDescriptors.get(type);
+
 /**
- * Lets a class registered with `registerWrapperClass` pick a subclass for each handle it wraps, for
- * types whose one GType covers several C-level subtypes, the way a cairo surface reports image or
- * recording through `cairo_surface_get_type`. The resolver runs when a handle is wrapped as that class
- * explicitly, the way a boxed value a binding hands back is; a wrapper resolved from a handle's runtime
- * GType never consults it, and a subclass passed to `wrapHandle` directly is used as given.
- * @param cls Registered wrapper class whose handles the resolver classifies.
- * @param resolver Returns the class to instantiate for one handle, `cls` itself included.
- * @throws If `cls` is not a registered wrapper class.
+ * Registers a resolver for native subtypes sharing one GType, such as Cairo surface types.
+ *
+ * The resolver runs when wrapping a handle with `cls` explicitly. It does not run when the
+ * wrapper is selected from the handle's runtime GType or when a subclass is passed directly to
+ * `wrapHandle`.
+ *
+ * @param cls Registered wrapper class whose handles need classification.
+ * @param resolver Selects the wrapper class for a handle, including `cls` itself.
+ * @throws If `cls` is not registered.
  */
 function registerWrapperClassResolver(cls: AnyClass, resolver: WrapperClassResolver): void {
     if (!wrapperClasses.has(cls)) {
         throw new Error(
             `Cannot register a wrapper class resolver for ${cls.name}: ` +
-            "register the class with registerWrapperClass first",
+                "register the class with registerWrapperClass first",
         );
     }
 
@@ -287,30 +342,21 @@ function peekedTypeLabel(type: bigint | AnyClass, gtype: bigint): string {
 }
 
 function getTypeClassHandle(gtype: bigint): ExternalObject<Handle> {
-    const cached = typeClassHandles.get(gtype);
-
-    if (cached !== undefined) {
-        return cached;
-    }
-
-    const handle = getTypeClass(gtype);
-    typeClassHandles.set(gtype, handle);
-
-    return handle;
+    return typeClassHandles.getOrInsertComputed(gtype, getTypeClass);
 }
 
 /**
- * Returns a GObject type's class struct, wrapped in the class-struct wrapper classes registered
- * for the type's ancestry, such as `Gtk.WidgetClass` composed with `GObject.ObjectClass` for a
- * widget type. The class is referenced so it exists even before the type's first instance, and
- * the reference is deliberately never released: once created, a class struct lives for the rest
- * of the process. Backs the `peek` statics of generated GTypeStruct wrappers, such as
- * `GObject.ObjectClass.peek` and `Gtk.WidgetClass.peek`.
+ * Returns a GObject class struct, composing the wrappers registered for its ancestry.
+ * Backs generated statics such as `GObject.ObjectClass.peek` and `Gtk.WidgetClass.peek`.
  *
- * @param type GType to peek the class struct of, or a registered wrapper class of the type.
- * @param base When given, wrapper class of the type the peeked type must derive from; the peek
- * throws for a type outside that lineage. Without it any GObject type is accepted.
+ * @remarks
+ * The class is referenced even before its first instance exists. That reference is never
+ * released: class structs live for the rest of the process.
+ *
+ * @param type GType or registered wrapper class.
+ * @param base Optional wrapper class the requested type must derive from.
  * @returns The wrapped class struct.
+ * @throws If the type is not a GObject type or does not derive from `base`.
  */
 function peekTypeClass(type: bigint | AnyClass, base?: AnyClass): object {
     const gtype = typeof type === "bigint" ? type : getClassType(type);
@@ -349,7 +395,7 @@ function resolveWrapperType(instance: object): bigint {
         return TYPE_INVALID;
     }
 
-    return walkClassChain(cls, (ancestor) => resolveAncestorType(ancestor)) ?? TYPE_INVALID;
+    return walkClassChain(cls, resolveAncestorType) ?? TYPE_INVALID;
 }
 
 /**
@@ -362,6 +408,12 @@ function resolveWrapperType(instance: object): bigint {
  * implementing class overrides and take over the ones it leaves alone.
  */
 function registerInterface(cls: AnyClass, type: bigint, mixin: Mixin, layout?: InterfaceLayout): void {
+    Object.defineProperty(cls, Symbol.hasInstance, {
+        value: (value: unknown) => valueIsA(value, type),
+        configurable: true,
+        writable: true,
+    });
+
     if (type === TYPE_INVALID) {
         return;
     }
@@ -375,22 +427,42 @@ function registerInterface(cls: AnyClass, type: bigint, mixin: Mixin, layout?: I
 }
 
 /**
- * Wraps a native handle in a JS wrapper instance. With no class, resolves and
- * reuses the wrapper for the handle's runtime GType (composing interface mixins),
- * and hands back an instance that already carries a handle unchanged; with an
- * explicit class, creates a bare instance backed by the handle, of the subclass the
- * class's `registerWrapperClassResolver` resolver picks when it has one. Returns null
- * for a null or undefined handle.
+ * Copies registered interface mixins onto a wrapper class, in the supplied order.
+ * Interfaces must already be registered through `registerInterface`; generated code declares
+ * them before their implementing classes.
+ *
+ * @param cls Wrapper class adopting the interfaces.
+ * @param interfaces Registered interface classes to adopt.
+ * @throws If an entry is not a registered interface.
+ */
+function installInterfaces(cls: AnyClass, interfaces: AnyClass[], inheritedOverrides: string[] = []): void {
+    const mixins = interfaces.map((iface) => {
+        const mixin = getInterfaceMixin(getClassType(iface));
+
+        if (mixin === undefined) {
+            throw new Error(`installInterfaces: ${iface.name} is not a registered interface`);
+        }
+
+        return mixin;
+    });
+
+    installMixins(cls, mixins, inheritedOverrides);
+}
+
+/**
+ * Wraps a native handle, returning null for a null or undefined handle.
+ *
+ * Without `cls`, resolves the runtime GType's wrapper, composes interface mixins, and reuses an
+ * existing wrapper. An instance that already carries a handle is returned unchanged. With `cls`,
+ * creates a bare instance, using its `registerWrapperClassResolver` to select a subclass if registered.
+ *
  * @param handle Native handle to wrap.
- * @param cls Wrapper class to instantiate, or omitted to resolve it from the runtime type.
+ * @param cls Wrapper class, or omitted to resolve it from the runtime GType.
  */
 function wrapHandle(handle: null | undefined, cls?: AnyClass): null;
 function wrapHandle<T extends object>(handle: ExternalObject<Handle>, cls: AnyClass<T>): T;
 
-function wrapHandle<T extends object>(
-    handle: ExternalObject<Handle> | null | undefined,
-    cls: AnyClass<T>,
-): T | null;
+function wrapHandle<T extends object>(handle: ExternalObject<Handle> | null | undefined, cls: AnyClass<T>): T | null;
 
 function wrapHandle(handle: ExternalObject<Handle>, cls?: AnyClass): TypedClass;
 function wrapHandle(handle: ExternalObject<Handle> | null | undefined, cls?: AnyClass): TypedClass | null;
@@ -416,15 +488,28 @@ function wrapFundamentalHandle(handle: ExternalObject<Handle> | null | undefined
         return null;
     }
 
-    const existing = getFundamentalWrapper(handle);
+    const identity = getFundamentalIdentity(handle);
 
-    if (existing) {
-        return existing;
+    if (identity !== null) {
+        const existing = getFundamentalWrapper(identity.key);
+
+        if (existing !== undefined) {
+            const existingHandle = handleMap.get(existing);
+            const current = existingHandle === undefined ? null : getFundamentalIdentity(existingHandle);
+
+            if (current?.owned === true && current.key === identity.key) {
+                return existing;
+            }
+
+            forgetFundamentalWrapper(existing);
+        }
     }
 
     const instance: object = Object.create(cls.prototype) as object;
     setHandle(instance, handle);
-    setFundamentalWrapper(handle, instance);
+    if (identity?.owned === true) {
+        setFundamentalWrapper(identity.key, instance);
+    }
 
     return instance;
 }
@@ -441,6 +526,27 @@ function getWrapperClass(type: bigint): AnyClass {
     }
 
     return cls;
+}
+
+function getExactWrapperClass(type: bigint, label?: string): AnyClass {
+    if (type === TYPE_INVALID) {
+        throw new Error(`No GType is registered under '${label ?? String(type)}'`);
+    }
+
+    const cls = classRegistry.get(type);
+
+    if (cls === undefined) {
+        throw new Error(
+            `No wrapper class is registered for '${label ?? typeName(type) ?? String(type)}': ` +
+                "its module was dropped from the bundle or never imported",
+        );
+    }
+
+    return cls;
+}
+
+function isRegisteredType(type: bigint): boolean {
+    return classRegistry.has(type);
 }
 
 function resolveWrapperClass(type: bigint): AnyClass | null {
@@ -476,7 +582,7 @@ function applyInterfaceMixin(cls: AnyClass, type: bigint, baseType: bigint, appl
 
     applied.add(type);
 
-    return mixin(cls as AnyClass<MixinReceiver>);
+    return createMixinLayer(cls as AnyClass<MixinReceiver>, mixin, new Set());
 }
 
 function createComposedClass(base: AnyClass, runtimeType: bigint): AnyClass {
@@ -491,7 +597,35 @@ function createComposedClass(base: AnyClass, runtimeType: bigint): AnyClass {
     return applied.size === 0 ? base : cls;
 }
 
-function resolveComposedClass(runtimeType: bigint): AnyClass | null {
+function isWrappableBase(fallbackType: bigint): boolean {
+    return fallbackType === TYPE_INVALID || typeFundamental(fallbackType) === TYPE_OBJECT;
+}
+
+function isBetweenWalkAndRuntime(fallbackType: bigint, walkedType: bigint, runtimeType: bigint): boolean {
+    return fallbackType !== walkedType && typeIsA(fallbackType, walkedType) && typeIsA(runtimeType, fallbackType);
+}
+
+function chooseWrapBase(walked: AnyClass | null, fallback: AnyClass | undefined, runtimeType: bigint): AnyClass | null {
+    if (fallback === undefined || !isWrappableBase(getClassType(fallback))) {
+        return walked;
+    }
+
+    if (walked === null || isBetweenWalkAndRuntime(getClassType(fallback), getClassType(walked), runtimeType)) {
+        return fallback;
+    }
+
+    return walked;
+}
+
+function stampComposedClass(composed: AnyClass, runtimeType: bigint): AnyClass {
+    setClassType(composed, runtimeType);
+    wrapperClasses.add(composed);
+    composedClassRegistry.set(runtimeType, composed);
+
+    return composed;
+}
+
+function resolveComposedClass(runtimeType: bigint, fallbackClass?: () => AnyClass): AnyClass | null {
     const exact = classRegistry.get(runtimeType);
 
     if (exact) {
@@ -504,7 +638,8 @@ function resolveComposedClass(runtimeType: bigint): AnyClass | null {
         return cached;
     }
 
-    const base = resolveWrapperClass(runtimeType);
+    const walked = resolveWrapperClass(runtimeType);
+    const base = chooseWrapBase(walked, fallbackClass?.(), runtimeType);
 
     if (base === null) {
         return null;
@@ -512,37 +647,41 @@ function resolveComposedClass(runtimeType: bigint): AnyClass | null {
 
     const composed = createComposedClass(base, runtimeType);
 
-    if (composed === base) {
+    if (composed !== base) {
+        return stampComposedClass(composed, runtimeType);
+    }
+
+    if (base === walked) {
         return base;
     }
 
-    setClassType(composed, runtimeType);
-    wrapperClasses.add(composed);
-    composedClassRegistry.set(runtimeType, composed);
-
-    return composed;
+    return stampComposedClass(class extends base {}, runtimeType);
 }
 
-function wrapObject(value: unknown): object | null {
-    return value == null ? null : getOrCreateWrapper(value as ExternalObject<Handle>);
+function wrapObject(value: unknown, fallbackClass?: () => AnyClass): object | null {
+    return value == null ? null : getOrCreateWrapper(value as ExternalObject<Handle>, fallbackClass);
 }
 
-function wrapCallScopedObject(value: unknown): object | null {
-    return value == null ? null : wrapperFor(value as ExternalObject<Handle>, bindCallScopedWrapper);
+function wrapCallScopedObject(value: unknown, fallbackClass?: () => AnyClass): object | null {
+    return value == null ? null : wrapperFor(value as ExternalObject<Handle>, bindCallScopedWrapper, fallbackClass);
 }
 
 function existingWrapperFor(handle: ExternalObject<Handle>): object | null {
     return handleMap.has(handle) ? handle : getWrapper(handle);
 }
 
-function createWrapper(handle: ExternalObject<Handle>): object {
+function createWrapper(handle: ExternalObject<Handle>, fallbackClass?: () => AnyClass): object {
     const runtimeType: bigint = getType(handle);
 
     if (runtimeType === TYPE_INVALID) {
         throw new Error("Cannot resolve runtime GLib type from handle");
     }
 
-    const cls = resolveComposedClass(runtimeType);
+    const cls = resolveComposedClass(runtimeType, fallbackClass);
+
+    if (fallbackClass === undefined) {
+        reportDroppedClass(runtimeType, isRegisteredType);
+    }
 
     if (!cls) {
         throw new Error(`Expected registered GLib type, got type ${String(runtimeType)}`);
@@ -551,21 +690,21 @@ function createWrapper(handle: ExternalObject<Handle>): object {
     return Object.create(cls.prototype) as object;
 }
 
-function wrapperFor(handle: ExternalObject<Handle>, bind: WrapperBinding): object {
+function wrapperFor(handle: ExternalObject<Handle>, bind: WrapperBinding, fallbackClass?: () => AnyClass): object {
     const existing = existingWrapperFor(handle);
 
     if (existing) {
         return existing;
     }
 
-    const instance = createWrapper(handle);
+    const instance = createWrapper(handle, fallbackClass);
     bind(handle, instance);
 
     return instance;
 }
 
-function getOrCreateWrapper(handle: ExternalObject<Handle>): object {
-    return wrapperFor(handle, registerWrapper);
+function getOrCreateWrapper(handle: ExternalObject<Handle>, fallbackClass?: () => AnyClass): object {
+    return wrapperFor(handle, registerWrapper, fallbackClass);
 }
 
 function instanceClassName(instance: object): string {
@@ -584,29 +723,99 @@ function describeValueKind(value: unknown): string {
     return instanceClassName(value);
 }
 
-/** Returns the native handle bound to a wrapper instance, throwing if none is set. */
+/**
+ * Returns the native handle bound to a wrapper instance.
+ *
+ * @throws {TypeError} When no handle is bound to the value, such as a function passed where a widget is expected.
+ */
 function getHandle(instance: object): ExternalObject<Handle> {
     const handle = handleMap.get(instance);
 
     if (handle === undefined) {
-        throw new Error(`No native handle associated with ${instanceClassName(instance)}`);
+        throw new TypeError(
+            typeof instance === "object"
+                ? `No native handle associated with ${instanceClassName(instance)}`
+                : `Expected a native instance, got ${describeValueKind(instance)}`,
+        );
     }
 
     return handle;
 }
 
-/** Associates a native handle with a wrapper instance. */
+/**
+ * Associates a native handle with a wrapper instance. The instance can no longer be posted to a worker or
+ * structured-cloned: `postMessage` throws a `DataCloneError` for it, as it does for other objects that wrap native
+ * resources.
+ */
 function setHandle(instance: object, handle: ExternalObject<Handle>): void {
+    if (handleMap.get(instance) !== handle) {
+        forgetFundamentalWrapper(instance);
+        markAsUncloneable(instance);
+    }
     handleMap.set(instance, handle);
 }
 
 function bindCallScopedWrapper(handle: ExternalObject<Handle>, instance: object): void {
     setHandle(instance, handle);
+    callScopedWrappers.add(instance);
 }
+
+/**
+ * Whether a wrapper was created for a single call-scoped argument because its object had no live
+ * wrapper, so it carries none of the instance's JavaScript state.
+ */
+function isCallScopedWrapper(instance: object): boolean {
+    return callScopedWrappers.has(instance);
+}
+
+const isRetainedWrapper = (instance: object): boolean =>
+    !wrapperCollection.isEnabled || !wrapperClasses.has(instance.constructor as AnyClass);
 
 function registerWrapper(handle: ExternalObject<Handle>, instance: object): void {
     setHandle(instance, handle);
-    setWrapper(handle, instance);
+    setWrapper(handle, instance, isRetainedWrapper(instance));
+    (instance as { [initializeWrapper]?: () => void })[initializeWrapper]?.();
+}
+
+/**
+ * Keeps the instance's JavaScript object alive for as long as native code holds its GObject, as JavaScript state
+ * stored on it requires. Every JavaScript object stays that long unless `collectWrappers` was called.
+ */
+function keepWrapper(instance: object): void {
+    retainWrapper(getHandle(instance));
+}
+
+const retainOnAssignment: ProxyHandler<object> = {
+    set(target, key, value, receiver: object): boolean {
+        const handle = handleMap.get(receiver);
+
+        if (handle !== undefined && !callScopedWrappers.has(receiver)) {
+            retainWrapper(handle);
+        }
+
+        return Reflect.set(target, key, value, receiver);
+    },
+};
+
+/**
+ * Lets the garbage collector free the JavaScript object of a GObject that native code still holds, once JavaScript no
+ * longer references it and no JavaScript state is stored on it, as GJS does and as `future.v3CollectWrappers` asks.
+ * Assigning a property the object's class does not define, connecting a signal handler through it, and `keepWrapper`
+ * store state; the instance of a JavaScript class always carries some. The GObject gets a new JavaScript object when
+ * it reaches JavaScript again.
+ *
+ * @throws When `GObject.Object` has no registered wrapper class, because no GObject bindings were imported.
+ */
+function collectWrappers(): void {
+    if (wrapperCollection.isEnabled) {
+        return;
+    }
+
+    const root: object = getExactWrapperClass(TYPE_OBJECT).prototype;
+    const link = {};
+    Reflect.setPrototypeOf(link, Reflect.getPrototypeOf(root));
+    Reflect.setPrototypeOf(root, new Proxy(link, retainOnAssignment));
+    wrapperCollection.isEnabled = true;
 }
 
 function registerVfuncRegistry(cls: object, registry: VfuncRegistry): void {
@@ -627,10 +836,12 @@ function getInterfaceProperties(type: bigint): Record<string, InterfaceProperty>
 
 export {
     coerceGType,
+    collectWrappers,
     describeValueKind,
     getClassStructClass,
     getClassType,
     getInstanceType,
+    getRecordDescriptor,
     getTypeClassHandle,
     markDerivedClass,
     peekTypeClass,
@@ -639,8 +850,10 @@ export {
     registerWrapperClass,
     registerWrapperClassResolver,
     registerInterface,
+    installInterfaces,
     wrapFundamentalHandle,
     wrapHandle,
+    getExactWrapperClass,
     getWrapperClass,
     resolveWrapperClass,
     getHandle,
@@ -650,12 +863,18 @@ export {
     getInterfaceProperties,
     getInterfaceVfuncRegistry,
     instanceClassName,
+    isCallScopedWrapper,
+    keepWrapper,
     registerWrapper,
     resolveWrapperType,
     wrapCallScopedObject,
     wrapObject,
+    type InterfaceClass,
     type InterfaceProperty,
     type StaticBase,
     type VfuncDescriptor,
+    type WrapperClass,
+    type NativeIdentity,
+    type NativeInstance,
     type WrapperClassResolver,
 };

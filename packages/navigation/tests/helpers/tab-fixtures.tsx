@@ -1,5 +1,4 @@
 import type { ReactElement, ReactNode } from "react";
-import type { Mock } from "vitest";
 import * as Adw from "@gtkx/gi/adw";
 import * as Gtk from "@gtkx/gi/gtk";
 import { GtkBox, GtkButton, GtkLabel } from "@gtkx/jsx/gtk";
@@ -16,19 +15,18 @@ import {
     type TabNavigationState,
     type TabNavigatorProps,
     type TabScreenProps,
-    useRoute,
 } from "@gtkx/navigation";
 import { screen } from "@gtkx/testing";
 import { useEffect } from "react";
 import { expect } from "vitest";
 
+import { getAncestor } from "./widget-ancestors.js";
+
 type TabName = "First" | "Second" | "Third";
 type NestedParams = { Home: undefined; Details: undefined };
 type TabListeners = ScreenListeners<TabNavigationState<ParamListBase>, TabNavigationEventMap>;
 type TabRenderer = () => ReactNode;
-type StateSpy = Mock<(state: NavigationState | undefined) => void>;
-type WidgetClass<T> = abstract new (...args: never[]) => T;
-type TabPressSpy = Mock<(event: { target?: string }) => void>;
+type StateHistory = (NavigationState | undefined)[];
 
 type TabsAppProps = {
     navigator?: Omit<TabNavigatorProps, "children">;
@@ -36,7 +34,7 @@ type TabsAppProps = {
     listeners?: Partial<Record<TabName, TabListeners>>;
     renderers?: Partial<Record<TabName, TabRenderer>>;
     names?: TabName[];
-    onStateChange?: StateSpy;
+    onStateChange?: (state: NavigationState | undefined) => void;
 };
 
 type TabScreenConfig = {
@@ -46,7 +44,7 @@ type TabScreenConfig = {
     renderer: TabRenderer | undefined;
 };
 
-type SpyPageProps = {
+type MountProbeProps = {
     text: string;
     onMount: () => void;
 };
@@ -79,9 +77,7 @@ const TabPage = ({ route, navigation }: TabScreenProps<ParamListBase>): ReactNod
     </GtkBox>
 );
 
-const RoutePage = (): ReactNode => <GtkLabel>{`${useRoute().name} Content`}</GtkLabel>;
-
-const SpyPage = ({ text, onMount }: SpyPageProps): ReactNode => {
+const MountProbe = ({ text, onMount }: MountProbeProps): ReactNode => {
     useEffect(() => {
         onMount();
     }, [onMount]);
@@ -141,20 +137,6 @@ const TabsApp = ({ navigator, options, listeners, renderers, names, onStateChang
 
 const findTab = (title: string): Promise<Gtk.Widget> => screen.findByRole(Gtk.AccessibleRole.TAB, { name: title });
 
-const getAncestor = <T,>(widget: Gtk.Widget, type: WidgetClass<T>): T => {
-    let current: Gtk.Widget | null = widget;
-
-    while (current !== null) {
-        if (current instanceof type) {
-            return current;
-        }
-
-        current = current.getParent();
-    }
-
-    throw new Error("The widget has no ancestor of the requested type");
-};
-
 const getViewStack = (text: string): Adw.ViewStack => getAncestor(screen.getByText(text), Adw.ViewStack);
 
 const getStackPage = (text: string, title: string): Adw.ViewStackPage => {
@@ -172,16 +154,16 @@ const getStackPage = (text: string, title: string): Adw.ViewStackPage => {
     throw new Error(`The view stack has no page titled ${title}`);
 };
 
-const lastState = (onStateChange: StateSpy): NavigationState | undefined => onStateChange.mock.lastCall?.[0];
+const lastState = (states: readonly (NavigationState | undefined)[]): NavigationState | undefined => states.at(-1);
 
-const focusedRouteName = (onStateChange: StateSpy): string | undefined => {
-    const state = lastState(onStateChange);
+const focusedRouteName = (states: readonly (NavigationState | undefined)[]): string | undefined => {
+    const state = lastState(states);
 
     return state === undefined ? undefined : state.routes[state.index]?.name;
 };
 
-const focusedRouteKey = (onStateChange: StateSpy): string | undefined => {
-    const state = lastState(onStateChange);
+const focusedRouteKey = (states: readonly (NavigationState | undefined)[]): string | undefined => {
+    const state = lastState(states);
 
     return state === undefined ? undefined : state.routes[state.index]?.key;
 };
@@ -202,7 +184,6 @@ const expectUnselectedTab = (title: string): void => {
 
 export {
     expectSelectedTab,
-    getAncestor,
     getStackPage,
     expectUnselectedTab,
     findTab,
@@ -210,10 +191,9 @@ export {
     focusedRouteName,
     lastState,
     NestedStackScreen,
-    RoutePage,
-    SpyPage,
-    type StateSpy,
-    type TabPressSpy,
-    Tabs,
+    MountProbe,
+    type StateHistory,
     TabsApp,
 };
+
+export { getAncestor } from "./widget-ancestors.js";

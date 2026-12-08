@@ -1,8 +1,15 @@
+import * as Gdk from "@gtkx/gi/gdk";
 import * as GObject from "@gtkx/gi/gobject";
+import * as Graphene from "@gtkx/gi/graphene";
 import * as Gtk from "@gtkx/gi/gtk";
-import { getAllControllers } from "./controller.js";
+import { t, toValueHandle, wrapHandle } from "@gtkx/runtime";
+import { toValue } from "@gtkx/runtime/internal";
+import { runInAct } from "../act.js";
+import { findControllerOwner } from "./controller.js";
 import { dispatchOnControllers, dispatchOnOrCreateControllers } from "./dispatch.js";
-import { wrapEvent } from "./event-wrapper.js";
+import { wrapPointerEvent } from "./event-wrapper.js";
+import { usageError } from "../usage-error.js";
+import { emitTabViewExtraDrop, isTabViewTab } from "./tab-view-click.js";
 
 /** The value delivered to a drop target: a primitive (converted to a GObject.Value) or an explicit GObject.Value. */
 type DropContent = string | number | boolean | GObject.Value;
@@ -45,6 +52,10 @@ type DragInstancePatch = {
     getOffset?: Gtk.GestureDrag["getOffset"] | undefined;
 };
 
+type ZoomInstancePatch = {
+    getBoundingBoxCenter?: Gtk.GestureZoom["getBoundingBoxCenter"] | undefined;
+};
+
 type SavedDragState = {
     instance: DragInstancePatch;
     hasOwnStartPoint: boolean;
@@ -53,89 +64,75 @@ type SavedDragState = {
     previousOffset: DragInstancePatch["getOffset"];
 };
 
-const initValue = (gtype: GObject.Type, populate: (value: GObject.Value) => void): GObject.Value => {
-    const value = new GObject.Value();
-    value.init(gtype);
-    populate(value);
-
-    return value;
-};
-
 const buildDropValue = (content: DropContent): GObject.Value => {
     if (content instanceof GObject.Value) {
         return content;
     }
 
-    if (typeof content === "string") {
-        return initValue(GObject.TYPE_STRING, (v) => {
-            v.setString(content);
-        });
-    }
+    const handle = typeof content === "number" ? toValue(t.float64, content) : toValueHandle(content);
 
-    if (typeof content === "boolean") {
-        return initValue(GObject.TYPE_BOOLEAN, (v) => {
-            v.setBoolean(content);
-        });
-    }
-
-    return initValue(GObject.TYPE_DOUBLE, (v) => {
-        v.setDouble(content);
-    });
+    return wrapHandle(handle, GObject.Value);
 };
 
-/** Emits `enter` at the widget's origin on its motion controllers, adding one when it has none. */
+const toOwnerPoint = (widget: Gtk.Widget, owner: Gtk.Widget, x: number, y: number): DragOffset => {
+    if (widget === owner) {
+        return { x, y };
+    }
+
+    const [isComputed, translated] = widget.computePoint(owner, new Graphene.Point({ x, y }));
+
+    return isComputed ? { x: translated.x, y: translated.y } : { x, y };
+};
+
+/** Enters a widget. */
 const hover = (widget: Gtk.Widget): Promise<void> =>
     dispatchOnOrCreateControllers(widget, Gtk.EventControllerMotion, (controller) => {
         controller.emit("enter", 0, 0);
     });
 
-/** Emits `leave` on the widget's motion controllers, adding one when it has none. */
+/** Leaves a widget. */
 const unhover = (widget: Gtk.Widget): Promise<void> =>
     dispatchOnOrCreateControllers(widget, Gtk.EventControllerMotion, (controller) => {
         controller.emit("leave");
     });
 
-/**
- * Emits `angle-changed` on the widget's rotate gestures.
- *
- * @param angle Current angle, in radians.
- * @param deltaAngle Difference from the angle the gesture started at; defaults to `angle`.
- * @throws When the widget has no Gtk.GestureRotate.
- */
+/** Rotates a widget's gestures. */
 const rotate = (widget: Gtk.Widget, angle: number, deltaAngle: number = angle): Promise<void> =>
     dispatchOnControllers(widget, Gtk.GestureRotate, (controller) => {
         controller.emit("angle-changed", angle, deltaAngle);
-    },
-    );
-
-/**
- * Emits `scale-changed` with the given scale delta on the widget's zoom gestures.
- *
- * @throws When the widget has no Gtk.GestureZoom.
- */
-const zoom = (widget: Gtk.Widget, scale: number): Promise<void> =>
-    dispatchOnControllers(widget, Gtk.GestureZoom, (controller) => {
-        controller.emit("scale-changed", scale);
     });
 
-/**
- * Emits `swipe` with the given per-axis velocity, in pixels per second, on the widget's swipe gestures.
- *
- * @throws When the widget has no Gtk.GestureSwipe.
- */
+/** Zooms a widget's gestures. */
+const zoom = (widget: Gtk.Widget, scale: number): Promise<void> =>
+    dispatchOnControllers(widget, Gtk.GestureZoom, (controller, owner) => {
+        const instance: ZoomInstancePatch = controller;
+        const hasOwnCenter = Object.hasOwn(instance, "getBoundingBoxCenter");
+        const previousCenter = instance.getBoundingBoxCenter;
+        const center = toOwnerPoint(widget, owner, widget.getWidth() / 2, widget.getHeight() / 2);
+        instance.getBoundingBoxCenter = () => [true, center.x, center.y];
+
+        try {
+            controller.emit("scale-changed", scale);
+        } finally {
+            if (hasOwnCenter) {
+                instance.getBoundingBoxCenter = previousCenter;
+            } else {
+                delete instance.getBoundingBoxCenter;
+            }
+        }
+    });
+
+/** Swipes a widget's gestures. */
 const swipe = (widget: Gtk.Widget, velocityX: number, velocityY: number): Promise<void> =>
     dispatchOnControllers(widget, Gtk.GestureSwipe, (controller) => {
         controller.emit("swipe", velocityX, velocityY);
     });
 
-/**
- * Emits `pressed` at the given point in widget coordinates on the widget's long-press gestures.
- *
- * @throws When the widget has no Gtk.GestureLongPress.
- */
+/** Long-presses a widget. */
 const longPress = (widget: Gtk.Widget, x = 0, y = 0): Promise<void> =>
-    dispatchOnControllers(widget, Gtk.GestureLongPress, (controller) => {
-        controller.emit("pressed", x, y);
+    dispatchOnControllers(widget, Gtk.GestureLongPress, (controller, owner) => {
+        const point = toOwnerPoint(widget, owner, x, y);
+        controller.emit("pressed", point.x, point.y);
     });
 
 const restoreDragState = (saved: SavedDragState): void => {
@@ -219,68 +216,216 @@ const resolveDragUpdates = (dx: number, dy: number, options: DragOptions): DragO
     return updates;
 };
 
-/**
- * Runs a `drag-begin`, `drag-update`, `drag-end` sequence ending at the offset `dx`, `dy` on the
- * widget's drag gestures, overriding each gesture's start point and offset for the duration so
- * handlers read the simulated values back.
- *
- * @throws When the widget is a Gtk.Range, whose slider reads pointer coordinates from the display,
- * or when it has no Gtk.GestureDrag.
- */
+/** Drags a widget by an offset. */
 const drag = async (widget: Gtk.Widget, dx: number, dy: number, options: DragOptions = {}): Promise<void> => {
     if (widget instanceof Gtk.Range) {
-        throw new TypeError(
-            "userEvent.drag cannot drive a Gtk.Range's built-in slider " +
-            "(its drag reads pointer coordinates from the display); " +
-            "use userEvent.slide(range, value) or userEvent.keyboard for sliders",
+        throw usageError(
+            new TypeError(
+                "userEvent.drag cannot drive a Gtk.Range's built-in slider " +
+                    "(its drag reads pointer coordinates from the display); " +
+                    "use userEvent.slide(range, value) or userEvent.keyboard for sliders",
+            ),
         );
     }
 
-    const start = { x: options.startX ?? 0, y: options.startY ?? 0 };
     const updates = resolveDragUpdates(dx, dy, options);
 
-    await wrapEvent(widget, () => {
-        runDragSequence(getAllControllers(widget, Gtk.GestureDrag), start, updates);
+    await wrapPointerEvent(widget, () => {
+        const owner = findControllerOwner(widget, Gtk.GestureDrag);
+        const start = toOwnerPoint(widget, owner.widget, options.startX ?? 0, options.startY ?? 0);
+        runDragSequence(owner.controllers, start, updates);
     });
 };
 
-const emitDrop = (target: Gtk.Widget, content: DropContent, options: DropOptions): void => {
-    const dropTargets = getAllControllers(target, Gtk.DropTarget);
+type DropSite = {
+    owner: Gtk.Widget;
+    targets: Gtk.DropTarget[];
+    point: DragOffset;
+};
 
-    for (const dropTarget of dropTargets) {
-        dropTarget.emit("drop", buildDropValue(content), options.x ?? 0, options.y ?? 0);
+const PREFERRED_DROP_ACTIONS = [Gdk.DragAction.COPY, Gdk.DragAction.MOVE, Gdk.DragAction.LINK];
+
+const resolveDropSite = (target: Gtk.Widget, options: DropOptions): DropSite => {
+    const owner = findControllerOwner(target, Gtk.DropTarget);
+
+    return {
+        owner: owner.widget,
+        targets: owner.controllers,
+        point: toOwnerPoint(target, owner.widget, options.x ?? 0, options.y ?? 0),
+    };
+};
+
+const preferredDropAction = (actions: Gdk.DragAction): Gdk.DragAction =>
+    PREFERRED_DROP_ACTIONS.find((action) => (actions & action) !== 0) ?? Gdk.DragAction.NONE;
+
+/** Drops `value` with the actions both sides support; with none in common, GDK never offers the drop to the target. */
+const emitDrop = (
+    site: DropSite,
+    dropTarget: Gtk.DropTarget,
+    value: GObject.Value,
+    offeredActions: Gdk.DragAction,
+): boolean => {
+    const actions = dropTarget.getActions() & offeredActions;
+
+    if (actions === 0) {
+        return false;
+    }
+
+    if (isTabViewTab(site.owner)) {
+        return emitTabViewExtraDrop(site.owner, value, preferredDropAction(actions));
+    }
+
+    return dropTarget.emit("drop", value, site.point.x, site.point.y);
+};
+
+/** Drops `content` on each drop target of `target`, offering `offeredActions`, or every action a target accepts. */
+const didEmitAcceptedDrop = (
+    target: Gtk.Widget,
+    content: DropContent,
+    options: DropOptions,
+    offeredActions?: Gdk.DragAction,
+): boolean => {
+    const site = resolveDropSite(target, options);
+    let isAccepted = false;
+
+    for (const dropTarget of site.targets) {
+        isAccepted =
+            emitDrop(site, dropTarget, buildDropValue(content), offeredActions ?? dropTarget.getActions()) ||
+            isAccepted;
+    }
+
+    return isAccepted;
+};
+
+type ActiveDrag = {
+    source: Gtk.DragSource;
+    drag: Gdk.Drag;
+};
+
+type DragEnvironment = {
+    surface: Gdk.Surface;
+    device: Gdk.Device;
+    fallback: Gdk.ContentProvider | undefined;
+};
+
+const resolveDragEnvironment = (widget: Gtk.Widget, content: DropContent | undefined): DragEnvironment => {
+    const surface = widget.getNative()?.getSurface() ?? null;
+    const device = widget.getDisplay().getDefaultSeat()?.getPointer() ?? null;
+
+    if (surface === null || device === null) {
+        throw usageError(new Error("The drag source has no surface or pointer device"));
+    }
+
+    return {
+        surface,
+        device,
+        fallback: content === undefined ? undefined : Gdk.ContentProvider.newForValue(buildDropValue(content)),
+    };
+};
+
+const beginDragSource = (source: Gtk.DragSource, environment: DragEnvironment): ActiveDrag => {
+    const provider = source.emit("prepare", 0, 0) ?? source.getContent() ?? environment.fallback;
+
+    if (provider === undefined) {
+        throw usageError(new Error("The drag source did not provide content"));
+    }
+
+    const drag = Gdk.Drag.begin(environment.surface, environment.device, provider, source.getActions(), 0, 0);
+
+    if (drag === null) {
+        throw usageError(new Error("The display refused to begin the drag"));
+    }
+
+    return { source, drag };
+};
+
+const offeredActionsOf = (activeDrags: ActiveDrag[]): Gdk.DragAction =>
+    activeDrags.reduce((actions, { drag }) => actions | drag.getActions(), Gdk.DragAction.NONE);
+
+const endDragSources = (activeDrags: ActiveDrag[], isAccepted: boolean): void => {
+    for (const { source, drag } of activeDrags) {
+        drag.dropDone(isAccepted);
+        source.emit("drag-end", drag, false);
     }
 };
 
-/**
- * Emits `drop` with the given content on every drop target attached to the widget.
- *
- * @throws When the widget has no Gtk.DropTarget.
- */
+const beginDragSources = (
+    widget: Gtk.Widget,
+    sources: Gtk.DragSource[],
+    content: DropContent | undefined,
+): ActiveDrag[] => {
+    const environment = resolveDragEnvironment(widget, content);
+    const activeDrags: ActiveDrag[] = [];
+
+    try {
+        for (const source of sources) {
+            const active = beginDragSource(source, environment);
+            activeDrags.push(active);
+            source.emit("drag-begin", active.drag);
+        }
+    } catch (error) {
+        endDragSources(activeDrags, false);
+        throw error;
+    }
+
+    return activeDrags;
+};
+
+const didEmitProviderValue = (drag: Gdk.Drag, target: Gtk.DropTarget, site: DropSite): boolean => {
+    const provider = drag.getContent();
+    const formats = target.getFormats();
+    const type = formats === null ? GObject.TYPE_INVALID : formats.matchGtype(provider.refFormats());
+
+    if (type === GObject.TYPE_INVALID) {
+        return false;
+    }
+
+    const value = new GObject.Value();
+    value.init(type);
+    provider.getValue(value);
+
+    return emitDrop(site, target, value, drag.getActions());
+};
+
+const didEmitProviderDrop = (target: Gtk.Widget, drags: ActiveDrag[], options: DropOptions): boolean => {
+    const site = resolveDropSite(target, options);
+
+    return drags.some(({ drag }) => site.targets.some((dropTarget) => didEmitProviderValue(drag, dropTarget, site)));
+};
+
+/** Drops content on a widget. */
 const drop = (widget: Gtk.Widget, content: DropContent, options: DropOptions = {}): Promise<void> =>
-    wrapEvent(widget, () => {
-        emitDrop(widget, content, options);
+    wrapPointerEvent(widget, () => {
+        didEmitAcceptedDrop(widget, content, options);
     });
 
-/**
- * Emits `drop` with the given content on the target's drop targets, after checking that the source
- * carries a drag source.
- *
- * @throws When the source has no Gtk.DragSource, or the target no Gtk.DropTarget.
- */
+/** Drags content from one widget and drops it on another. */
 const dragAndDrop = async (
     source: Gtk.Widget,
     target: Gtk.Widget,
-    content: DropContent,
+    content?: DropContent,
     options: DropOptions = {},
 ): Promise<void> => {
-    await wrapEvent(source, () => {
-        getAllControllers(source, Gtk.DragSource);
-    });
+    let activeDrags: ActiveDrag[] = [];
+    let isAccepted = false;
 
-    await wrapEvent(target, () => {
-        emitDrop(target, content, options);
-    });
+    try {
+        await wrapPointerEvent(source, () => {
+            const owner = findControllerOwner(source, Gtk.DragSource);
+            activeDrags = beginDragSources(owner.widget, owner.controllers, content);
+        });
+
+        await wrapPointerEvent(target, () => {
+            isAccepted =
+                content === undefined
+                    ? didEmitProviderDrop(target, activeDrags, options)
+                    : didEmitAcceptedDrop(target, content, options, offeredActionsOf(activeDrags));
+        });
+    } finally {
+        await runInAct(() => {
+            endDragSources(activeDrags, isAccepted);
+        });
+    }
 };
 
 export {

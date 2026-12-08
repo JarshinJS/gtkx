@@ -1,24 +1,27 @@
 import type { GirField } from "../../gir/field.js";
+import type { GirFunction } from "../../gir/function.js";
 import type { PrimitiveCategory } from "../../gir/primitives.js";
-import type { GirRecord } from "../../gir/record.js";
 import type { TypeId } from "../../gir/type-id.js";
 import type { GirType } from "../../gir/type.js";
 import type { ModuleContext } from "../../writer/context.js";
+import { type GirRecord, isBoxedRecord } from "../../gir/record.js";
 
-type Scope = { context: ModuleContext; seen: Set<string> };
+type ValueMarshalContext = Pick<ModuleContext, "library">;
+type Scope = { context: ValueMarshalContext; seen: Set<string>; requiresWritableFields: boolean };
 
 const POINTER_CATEGORIES: Set<PrimitiveCategory> = new Set<PrimitiveCategory>(["string", "pointer"]);
 
 const recordKey = (namespaceName: string, record: GirRecord): string => `${namespaceName}.${record.name}`;
 
 const hasOwnCopySemantics = (record: GirRecord): boolean =>
-    record.glibGetType !== undefined ||
-    ((record.glibRefFunc ?? record.copyFunc) !== undefined && (record.glibUnrefFunc ?? record.freeFunc) !== undefined);
+    isBoxedRecord(record) || (record.copyFunc !== undefined && record.freeFunc !== undefined);
 
 const isOpaqueRecord = (record: GirRecord): boolean => record.opaque || record.disguised;
 
 const isValueSafeArray = (scope: Scope, type: Extract<GirType, { kind: "carray" }>): boolean =>
-    type.fixedSize !== undefined && isValueSafeRef(scope, type.element, type.elementCType);
+    type.fixedSize !== undefined &&
+    type.arrayCType?.endsWith("*") !== true &&
+    isValueSafeRef(scope, type.element, type.elementCType);
 
 const isValueSafeAlias = (scope: Scope, type: Extract<GirType, { kind: "alias" }>): boolean =>
     isValueSafeRef(scope, type.value.target, type.value.targetCType);
@@ -58,13 +61,13 @@ function isValueSafeRef(scope: Scope, ref: TypeId | undefined, cType: string | u
 
     const type = scope.context.library.typeFor(ref);
 
-    return type === undefined ? false : isValueSafeType(scope, type);
+    return type !== undefined && isValueSafeType(scope, type);
 }
 
 const isValueSafeField = (scope: Scope, field: GirField): boolean =>
-    field.inlineMembers === undefined
-        ? isValueSafeRef(scope, field.type, field.cType)
-        : field.inlineMembers.every((member) => isValueSafeField(scope, member));
+    field.inlineMembers?.every((member) => isValueSafeField(scope, member)) ??
+    ((!scope.requiresWritableFields || (field.introspectable && !field.private && field.writable)) &&
+        isValueSafeRef(scope, field.type, field.cType));
 
 function isValueSafeRecord(scope: Scope, namespaceName: string, record: GirRecord): boolean {
     const key = recordKey(namespaceName, record);
@@ -80,10 +83,50 @@ function isValueSafeRecord(scope: Scope, namespaceName: string, record: GirRecor
     return isSafe;
 }
 
-const isValueMarshalable = (context: ModuleContext, namespaceName: string, record: GirRecord): boolean =>
-    isValueSafeRecord({ context, seen: new Set<string>() }, namespaceName, record);
+const isValueMarshalable = (context: ValueMarshalContext, namespaceName: string, record: GirRecord): boolean =>
+    isValueSafeRecord({ context, seen: new Set<string>(), requiresWritableFields: false }, namespaceName, record);
 
-const isConstructibleRecord = (context: ModuleContext, namespaceName: string, record: GirRecord): boolean =>
-    !isOpaqueRecord(record) && (hasOwnCopySemantics(record) || isValueMarshalable(context, namespaceName, record));
+const isFieldInitializable = (context: ValueMarshalContext, namespaceName: string, record: GirRecord): boolean =>
+    isValueSafeRecord({ context, seen: new Set<string>(), requiresWritableFields: true }, namespaceName, record);
 
-export { isConstructibleRecord, isValueMarshalable };
+const hasBoxedZeroInitialization = (namespaceName: string, record: GirRecord): boolean =>
+    namespaceName === "GObject" && record.name === "Value" && isBoxedRecord(record);
+
+const defaultRecordConstructor = (
+    context: ValueMarshalContext,
+    namespaceName: string,
+    record: GirRecord,
+): GirFunction | undefined =>
+    record.constructors.find((constructor) => {
+        const result = constructor.returnValue;
+        const name = result.type === undefined ? undefined : context.library.nameFor(result.type);
+
+        return (
+            constructor.name === "new" &&
+            constructor.introspectable &&
+            constructor.cIdentifier !== undefined &&
+            constructor.movedTo === undefined &&
+            constructor.shadowedBy === undefined &&
+            !constructor.throws &&
+            constructor.parameters.length === 0 &&
+            result.transferOwnership === "full" &&
+            !result.nullable &&
+            !result.skip &&
+            name?.namespaceName === namespaceName &&
+            name.typeName === record.name
+        );
+    });
+
+const isConstructibleRecord = (context: ValueMarshalContext, namespaceName: string, record: GirRecord): boolean =>
+    !isOpaqueRecord(record) &&
+    (isFieldInitializable(context, namespaceName, record) ||
+        hasBoxedZeroInitialization(namespaceName, record) ||
+        (hasOwnCopySemantics(record) && defaultRecordConstructor(context, namespaceName, record) !== undefined));
+
+export {
+    defaultRecordConstructor,
+    hasBoxedZeroInitialization,
+    hasOwnCopySemantics,
+    isConstructibleRecord,
+    isValueMarshalable,
+};

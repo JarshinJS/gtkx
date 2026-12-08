@@ -3,7 +3,14 @@ import type { GirFunction } from "../gir/function.js";
 import type { Library } from "../gir/library.js";
 import type { TypeId } from "../gir/type-id.js";
 import type { JsDocParam } from "../writer/doc-tags.js";
-import { type GirCallable, type GirParameter, isCallerAllocatedOut, isOutParameter } from "../gir/parameter.js";
+import {
+    type GirCallable,
+    type GirParameter,
+    isCallerAllocatedOut,
+    isOutParameter,
+    type ParameterTransfer,
+} from "../gir/parameter.js";
+import { isValueTypeName } from "../store/gi/param-marshal.js";
 import { isCellInout, isVoidPrimaryReturn } from "./descriptor-render.js";
 
 type InputParameter = {
@@ -11,10 +18,17 @@ type InputParameter = {
     index: number;
 };
 
+type RenderHandlerType = (
+    ref: TypeId | undefined,
+    isNullable: boolean,
+    transfer: ParameterTransfer,
+    parameter: GirParameter,
+) => string;
+
 type HandlerResultOptions = {
     library: Library;
     signal: GirCallable;
-    renderType: (ref: TypeId | undefined, isNullable: boolean) => string;
+    renderType: (ref: TypeId | undefined, isNullable: boolean, transfer: ParameterTransfer) => string;
     shouldIncludeCallerAllocated: boolean;
     isOptOut: boolean;
     shouldExcludeOut?: (parameter: GirParameter) => boolean;
@@ -110,14 +124,14 @@ const carrayLengthIndex = (library: Library, ref: TypeId | undefined): number | 
     return type.lengthParameterIndex;
 };
 
-const arrayLengthSources = (library: Library, fn: GirCallable): Map<number, number> => {
-    const map: Map<number, number> = new Map();
+const arrayLengthSources = (library: Library, fn: GirCallable): Map<number, number[]> => {
+    const map: Map<number, number[]> = new Map();
 
     for (const [index, parameter] of fn.parameters.entries()) {
         const lengthIndex = carrayLengthIndex(library, parameter.type);
 
-        if (lengthIndex !== undefined) {
-            map.set(lengthIndex, index);
+        if (lengthIndex !== undefined && !isCallerAllocatedOut(parameter)) {
+            map.set(lengthIndex, [...(map.get(lengthIndex) ?? []), index]);
         }
     }
 
@@ -176,9 +190,7 @@ const handlerParameters = (
     parameters: GirParameter[],
     shouldExclude: (parameter: GirParameter) => boolean = () => false,
 ): GirParameter[] =>
-    parameters.filter(
-        (parameter) => !parameter.isVarargs && !isOutParameter(parameter) && !shouldExclude(parameter),
-    );
+    parameters.filter((parameter) => !parameter.isVarargs && !isOutParameter(parameter) && !shouldExclude(parameter));
 
 const documentedParameters = (
     library: Library,
@@ -221,12 +233,52 @@ const renamesWithInstance = (parameters: GirParameter[], instance: GirParameter 
 
 const renderHandlerParameters = (
     parameters: GirParameter[],
-    renderType: (ref: TypeId | undefined, isNullable: boolean) => string,
+    renderType: RenderHandlerType,
     shouldExclude: (parameter: GirParameter) => boolean = () => false,
 ): string[] =>
     handlerParameters(parameters, shouldExclude).map(
         (parameter, index) =>
-            `${parameterIdentifier(parameter, index)}: ${renderType(parameter.type, parameter.nullable)}`,
+            `${parameterIdentifier(parameter, index)}: ${renderType(
+                parameter.type,
+                parameter.nullable,
+                parameter.transferOwnership,
+                parameter,
+            )}`,
+    );
+
+/** The signal as its handlers see it: without the lengths of its arrays when the library unpacks signal arguments. */
+const signalHandlerCallable = (library: Library, signal: GirCallable): GirCallable => {
+    if (!library.future.v3SignalHandlerArguments) {
+        return signal;
+    }
+
+    const folded = foldedLengthParameters(library, signal);
+
+    return { ...signal, parameters: signal.parameters.filter((parameter) => !folded.has(parameter)) };
+};
+
+const isUnpackedSignalValue = (library: Library, parameter: GirParameter): boolean => {
+    const name = parameter.type === undefined ? undefined : library.nameFor(parameter.type);
+
+    return (
+        library.future.v3SignalHandlerArguments &&
+        parameter.direction === "in" &&
+        name !== undefined &&
+        isValueTypeName(name)
+    );
+};
+
+/**
+ * Renders the parameters of a handler {@link signalHandlerCallable} describes, typing a `GValue` the library unpacks
+ * as `unknown`.
+ */
+const renderSignalHandlerParameters = (
+    library: Library,
+    handler: GirCallable,
+    renderType: RenderHandlerType,
+): string[] =>
+    renderHandlerParameters(handler.parameters, (ref, isNullable, transfer, parameter) =>
+        isUnpackedSignalValue(library, parameter) ? "unknown" : renderType(ref, isNullable, transfer, parameter),
     );
 
 const foldOutParamShape = (primary: string | undefined, outTypes: string[]): string => {
@@ -279,7 +331,7 @@ const renderHandlerResultType = (options: HandlerResultOptions): string => {
 
     const primary = isVoidPrimaryReturn(library, signal.returnValue)
         ? undefined
-        : renderType(signal.returnValue.type, signal.returnValue.nullable);
+        : renderType(signal.returnValue.type, signal.returnValue.nullable, signal.returnValue.transferOwnership);
 
     const outTypes = signal.parameters
         .filter(
@@ -287,13 +339,13 @@ const renderHandlerResultType = (options: HandlerResultOptions): string => {
                 isHandlerOutParameter({ library, parameter, shouldIncludeCallerAllocated }) &&
                 !shouldExcludeOut(parameter),
         )
-        .map((parameter) => renderType(parameter.type, parameter.nullable));
+        .map((parameter) => renderType(parameter.type, parameter.nullable, parameter.transferOwnership));
 
     if (outTypes.length === 0) {
         return scalarResultType(primary, isOptOut);
     }
 
-    return foldOutParamShape(primary, outTypes);
+    return scalarResultType(foldOutParamShape(primary, outTypes), isOptOut);
 };
 
 export {
@@ -310,6 +362,8 @@ export {
     renamesWithInstance,
     handlerParameters,
     renderHandlerParameters,
+    renderSignalHandlerParameters,
+    signalHandlerCallable,
     foldOutParamShape,
     renderHandlerResultType,
     type InputParameter,

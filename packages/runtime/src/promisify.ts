@@ -1,3 +1,5 @@
+import { normalizeError } from "@gtkx/utils";
+import { holdEventLoop } from "./keep-alive.js";
 import { getHandle } from "./registry.js";
 
 /**
@@ -17,15 +19,11 @@ type Settlement<R extends object, T> = {
 type TrimmedFinish<T> = T extends readonly [boolean, infer Only]
     ? Only
     : T extends readonly [boolean, ...infer Rest]
-        ? Rest
-        : never;
+      ? Rest
+      : never;
 
-const attachCreationStack = (error: unknown, creationStack: Error | undefined): void => {
-    if (creationStack === undefined || !(error instanceof Error)) {
-        return;
-    }
-
-    if (error.cause !== undefined || !Object.isExtensible(error)) {
+const attachCreationStack = (error: Error, creationStack: Error | undefined): void => {
+    if (creationStack === undefined || error.cause !== undefined || !Object.isExtensible(error)) {
         return;
     }
 
@@ -38,8 +36,9 @@ const settle = <R extends object, T>(settlement: Settlement<R, T>, asyncResult: 
     try {
         resolve(finish(asyncResult as R));
     } catch (error) {
-        attachCreationStack(error, creationStack);
-        reject(error instanceof Error ? error : new Error(String(error)));
+        const failure = normalizeError(error);
+        attachCreationStack(failure, creationStack);
+        reject(failure);
     }
 };
 
@@ -56,16 +55,19 @@ const trimFinish =
     <R extends object, T extends readonly [boolean, unknown, ...unknown[]]>(
         finish: FinishResult<R, T>,
     ): FinishResult<R, TrimmedFinish<T>> =>
-        (result: R): TrimmedFinish<T> => {
-            const [, ...rest] = finish(result);
+    (result: R): TrimmedFinish<T> => {
+        const [, ...rest] = finish(result);
 
-            return (rest.length === 1 ? rest[0] : rest) as TrimmedFinish<T>;
-        };
+        return (rest.length === 1 ? rest[0] : rest) as TrimmedFinish<T>;
+    };
 
 /**
  * Wraps a GIO-style asynchronous function that takes a completion callback into a
  * promise, invoking the finish function to extract the result. Outside production,
  * the call site's stack is captured and attached as the rejection error's cause.
+ *
+ * The pending promise holds the Node event loop open, as Node's own promise APIs do, until it
+ * settles or {@link quit} runs.
  *
  * @param asyncFn The async function, called with the leading arguments, the cancellable, and a completion callback.
  * @param finish Extracts the result from the async result passed to the completion callback.
@@ -84,10 +86,18 @@ const promisify = <R extends object, T>(
             process.env.NODE_ENV === "production" ? undefined : new Error("GTKX async operation started here");
 
         const cancellableHandle = cancellable == null ? null : getHandle(cancellable);
-
-        asyncFn(...leading, cancellableHandle, (_source: object | null, asyncResult: object) => {
+        const release = holdEventLoop();
+        const complete = (_source: object | null, asyncResult: object): void => {
+            release();
             settle({ finish, creationStack, resolve, reject }, asyncResult);
-        });
+        };
+
+        try {
+            asyncFn(...leading, cancellableHandle, complete);
+        } catch (error) {
+            release();
+            throw error;
+        }
     });
 
 export { promisify, trimFinish };

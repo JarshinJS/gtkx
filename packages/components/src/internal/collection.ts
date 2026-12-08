@@ -1,17 +1,20 @@
+import type * as Gtk from "@gtkx/gi/gtk";
 import type { ListItem } from "../types.js";
 import type { CollectionIndex } from "./collection-index.js";
 import type { CollectionModel, SlotRef } from "./collection-model.js";
 import type { MatchedRows } from "./tree-order.js";
-import { slotPathAt, slotRefFor } from "./collection-model.js";
+import { rowAt, slotPathAt, slotRefFor } from "./collection-model.js";
+import { orderFor } from "./tree-expansion.js";
 import { findIds, findRows } from "./tree-order.js";
 
-type Collection = Pick<CollectionModel, "model" | "expansion" | "rowAt"> & {
+type Collection = Pick<CollectionModel, "expansion" | "subscribe" | "getVersion"> & {
     isTree: boolean;
+    rowAt: (position: number) => Gtk.TreeListRow | null;
     itemAt: (ref: SlotRef) => ListItem | undefined;
-    sectionFor: (levelPath: string) => unknown;
     idAt: (position: number) => string | null;
     idsAt: (positions: number[]) => string[];
     pathAt: (position: number) => string | null;
+    isPending: () => boolean;
     positionFor: (id: string) => number;
     rowsFor: (ids: string[]) => MatchedRows;
 };
@@ -19,42 +22,40 @@ type Collection = Pick<CollectionModel, "model" | "expansion" | "rowAt"> & {
 const NO_ROWS: MatchedRows = { positions: [], ids: [] };
 const NO_IDS: string[] = [];
 
-function rowsFor(collectionModel: CollectionModel, ids: string[]): MatchedRows {
+function rowsFor(gtkModel: CollectionModel, ids: string[]): MatchedRows {
     if (ids.length === 0) {
         return NO_ROWS;
     }
 
-    const { expansion } = collectionModel;
+    const { expansion } = gtkModel;
 
     return findRows(expansion.index, expansion.slots, new Set(ids));
 }
 
-function positionFor(collectionModel: CollectionModel, id: string): number {
-    const [first = -1] = rowsFor(collectionModel, [id]).positions;
-
-    return first;
+function positionFor(gtkModel: CollectionModel, id: string): number {
+    return orderFor(gtkModel.expansion).positions.get(id) ?? -1;
 }
 
-function refAt(collectionModel: CollectionModel, position: number): SlotRef | null {
+function refAt(model: Gtk.FlattenListModel | null, position: number): SlotRef | null {
     if (position < 0) {
         return null;
     }
 
-    return slotRefFor(collectionModel.model.getItem(position));
+    return slotRefFor(model?.getItem(position) ?? null);
 }
 
-function itemAt(index: CollectionIndex, ref: SlotRef): ListItem | undefined {
-    return index.itemAt(ref.store.level.path, ref.slot);
+function itemAt(ref: SlotRef): ListItem | undefined {
+    return ref.store.level.items[ref.slot];
 }
 
-function idAt(collectionModel: CollectionModel, index: CollectionIndex, position: number): string | null {
-    const ref = refAt(collectionModel, position);
+function idAt(model: Gtk.FlattenListModel | null, position: number): string | null {
+    const ref = refAt(model, position);
 
-    return ref === null ? null : (itemAt(index, ref)?.id ?? null);
+    return ref === null ? null : (itemAt(ref)?.id ?? null);
 }
 
-function pathAt(collectionModel: CollectionModel, position: number): string | null {
-    const ref = refAt(collectionModel, position);
+function pathAt(model: Gtk.FlattenListModel | null, position: number): string | null {
+    const ref = refAt(model, position);
 
     if (ref === null) {
         return null;
@@ -63,12 +64,12 @@ function pathAt(collectionModel: CollectionModel, position: number): string | nu
     return slotPathAt(ref.store, ref.slot);
 }
 
-function idsAt(collectionModel: CollectionModel, positions: number[]): string[] {
+function idsAt(gtkModel: CollectionModel, positions: number[]): string[] {
     if (positions.length === 0) {
         return NO_IDS;
     }
 
-    const { expansion } = collectionModel;
+    const { expansion } = gtkModel;
 
     return findIds(expansion.index, expansion.slots, new Set(positions));
 }
@@ -79,19 +80,24 @@ function isCollectionIdle(collection: Collection): boolean {
     return !expansion.isApplying && !expansion.isSyncing;
 }
 
-function createCollection(collectionModel: CollectionModel, index: CollectionIndex): Collection {
+function createCollection(
+    gtkModel: CollectionModel,
+    index: CollectionIndex,
+    model: Gtk.FlattenListModel | null,
+): Collection {
     return {
-        model: collectionModel.model,
-        expansion: collectionModel.expansion,
+        expansion: gtkModel.expansion,
         isTree: index.isTree,
-        rowAt: collectionModel.rowAt,
-        itemAt: (ref) => itemAt(index, ref),
-        sectionFor: index.sectionFor,
-        idAt: (position) => idAt(collectionModel, index, position),
-        idsAt: (positions) => idsAt(collectionModel, positions),
-        pathAt: (position) => pathAt(collectionModel, position),
-        positionFor: (id) => positionFor(collectionModel, id),
-        rowsFor: (ids) => rowsFor(collectionModel, ids),
+        rowAt: (position) => rowAt(model, position),
+        subscribe: gtkModel.subscribe,
+        getVersion: gtkModel.getVersion,
+        itemAt,
+        idAt: (position) => idAt(model, position),
+        idsAt: (positions) => idsAt(gtkModel, positions),
+        pathAt: (position) => pathAt(model, position),
+        isPending: () => gtkModel.isPending(index),
+        positionFor: (id) => positionFor(gtkModel, id),
+        rowsFor: (ids) => rowsFor(gtkModel, ids),
     };
 }
 

@@ -77,10 +77,12 @@ impl std::fmt::Display for ViewKind {
 
 #[derive(Debug, Clone, Copy)]
 pub struct TypedView {
+    value: sys::napi_value,
     ptr: *mut c_void,
     byte_length: usize,
     length: usize,
     kind: ViewKind,
+    shared: bool,
 }
 
 impl TypedView {
@@ -94,6 +96,12 @@ impl TypedView {
         }
     }
 
+    /// The JavaScript view this describes, valid for as long as the handle scope it was read in.
+    #[must_use]
+    pub fn value(&self) -> sys::napi_value {
+        self.value
+    }
+
     #[must_use]
     pub fn ptr(&self) -> *mut c_void {
         self.ptr
@@ -102,6 +110,13 @@ impl TypedView {
     #[must_use]
     pub fn byte_length(&self) -> usize {
         self.byte_length
+    }
+
+    /// Whether the view's memory belongs to a `SharedArrayBuffer`, which JavaScript can grow but never
+    /// detach or shrink.
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        self.shared
     }
 
     #[must_use]
@@ -145,12 +160,14 @@ impl TypedView {
         };
         check_status!(status, "Failed to read typed-array info")?;
         let kind = ViewKind::try_from(raw_kind)?;
-        Self::reject_if_shared(env, array_buffer)?;
+        let shared = Self::shared_backing(env, array_buffer)?;
         Ok(Self {
+            value: value.raw(),
             ptr: data,
             byte_length: length * kind.element_size(),
             length,
             kind,
+            shared,
         })
     }
 
@@ -170,26 +187,36 @@ impl TypedView {
             )
         };
         check_status!(status, "Failed to read DataView info")?;
-        Self::reject_if_shared(env, array_buffer)?;
+        let shared = Self::shared_backing(env, array_buffer)?;
         Ok(Self {
+            value: value.raw(),
             ptr: data,
             byte_length,
             length: byte_length,
             kind: ViewKind::DataView,
+            shared,
         })
     }
 
-    fn reject_if_shared(env: &Env, buffer: sys::napi_value) -> Result<()> {
+    /// Tells whether a view's buffer is a `SharedArrayBuffer`, refusing a detached `ArrayBuffer`.
+    fn shared_backing(env: &Env, buffer: sys::napi_value) -> Result<bool> {
         let mut is_array_buffer = false;
         let status =
             unsafe { sys::napi_is_arraybuffer(env.raw(), buffer, &raw mut is_array_buffer) };
         check_status!(status, "Failed to inspect a view's backing buffer")?;
         if !is_array_buffer {
+            return Ok(true);
+        }
+        let mut detached = false;
+        let status =
+            unsafe { sys::napi_is_detached_arraybuffer(env.raw(), buffer, &raw mut detached) };
+        check_status!(status, "Failed to inspect a view's backing buffer")?;
+        if detached {
             return Err(Error::new(
                 Status::InvalidArg,
-                "SharedArrayBuffer-backed views cannot cross the FFI boundary",
+                "Detached ArrayBuffer views cannot cross the FFI boundary",
             ));
         }
-        Ok(())
+        Ok(false)
     }
 }

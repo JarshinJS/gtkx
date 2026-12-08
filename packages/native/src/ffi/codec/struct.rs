@@ -1,10 +1,21 @@
 use anyhow::bail;
 
+use super::Codec;
 use super::prelude::*;
-use crate::handle::Handle;
-use crate::host::error_reporter::ReportErr as _;
+use crate::ffi::lifecycle::{FunctionResolver, RecordConverter};
+use crate::handle::{BoxedFreeFn, Handle};
 
-const LENT_ONLY: &str = "a plain struct is not registered as a boxed type, so nothing names the function that would free it: it can only be lent (transfer none), never handed over";
+const LENT_ONLY: &str = "a plain struct declares no free function and cannot be copied byte for byte, so nothing names the function that would release it: it can only be lent (transfer none), never handed over";
+
+const CALL_LENT_ONLY: &str = "a plain struct lent for the duration of a call is read in place, so it cannot also be handed over";
+
+const CALLER_ALLOCATED_LENT_ONLY: &str = "a caller-allocated plain struct is filled into storage this side already owns, so it cannot also be handed over";
+
+const SLOT_LENT_ONLY: &str = "a plain struct written into a pointer slot is stored in place, and nothing would release what the slot held, so it cannot be handed over";
+
+/// A struct's declared copy function, which duplicates an instance. A refcounted record spells the
+/// same slot as its ref function, which returns the very pointer it was handed.
+type StructCopyFn = unsafe extern "C" fn(*const c_void) -> *mut c_void;
 
 #[derive(Debug, Clone)]
 pub struct StructCodec {
@@ -12,36 +23,138 @@ pub struct StructCodec {
     pub size: Option<usize>,
     pub caller_allocated: bool,
     pub inline: bool,
+    pub copy_resolver: Option<FunctionResolver>,
+    pub free_resolver: Option<FunctionResolver>,
+    pub copy_converter: Option<RecordConverter>,
+    pub value_safe: bool,
+    pub abi_fields: Option<Vec<Codec>>,
 }
 
 impl Encoder for StructCodec {
+    fn value_layout(&self) -> Option<(&[Codec], usize)> {
+        self.abi_fields.as_deref().zip(self.size)
+    }
+
+    fn owned_release(&self) -> anyhow::Result<Option<ffi::ReleaseKind>> {
+        if self.ownership.is_borrowed() {
+            return Ok(None);
+        }
+        self.ensure_transfer(self.ownership)?;
+        Ok(Some(self.free_fn()?.map_or(
+            ffi::ReleaseKind::GFree,
+            ffi::ReleaseKind::Function,
+        )))
+    }
+
     fn object_ptr_context(&self) -> &'static str {
         "Struct object"
     }
 
     unsafe fn ref_for_transfer(&self, ptr: *mut c_void) -> anyhow::Result<*mut c_void> {
-        self.ensure_lent()?;
-
-        Ok(ptr)
+        ref_for_full_transfer(self.ownership, ptr, |ptr| self.duplicate(ptr))
     }
 }
 
 impl StructCodec {
-    fn ensure_lent(&self) -> anyhow::Result<()> {
-        Self::ensure_lent_transfer(self.ownership)
+    /// The declared copy and free functions, resolved together: a copy is only usable when
+    /// something also names how to release what it returns.
+    fn lifecycle_fns(&self) -> anyhow::Result<Option<(StructCopyFn, BoxedFreeFn)>> {
+        let (Some(copy), Some(free)) = (self.copy_resolver.as_ref(), self.free_resolver.as_ref())
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(unsafe {
+            (copy.get::<StructCopyFn>()?, free.get::<BoxedFreeFn>()?)
+        }))
     }
 
-    fn ensure_lent_transfer(transfer: Ownership) -> anyhow::Result<()> {
-        anyhow::ensure!(transfer.is_borrowed(), "{LENT_ONLY}");
+    fn free_fn(&self) -> anyhow::Result<Option<BoxedFreeFn>> {
+        self.free_resolver
+            .as_ref()
+            .map(|resolver| unsafe { resolver.get::<BoxedFreeFn>() })
+            .transpose()
+    }
+
+    /// Paths that store or read a pointer in place never release what was there before, so they
+    /// take a struct only on loan however well its own lifecycle is described.
+    fn ensure_lent(transfer: Ownership, context: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(transfer.is_borrowed(), "{context}");
 
         Ok(())
     }
 
-    fn borrow_or_copy(&self, ptr: *mut c_void) -> Handle {
-        self.size.map_or_else(
+    /// A full transfer is only accepted when the struct can be released: either it names its own
+    /// free function, or it is a pointer-free block of known size this side can own outright.
+    fn ensure_transfer(&self, transfer: Ownership) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            transfer.is_borrowed() || self.free_resolver.is_some() || self.copy_size().is_some(),
+            "{LENT_ONLY}"
+        );
+
+        Ok(())
+    }
+
+    /// The bytes a copy duplicates. Only a record whose layout holds no pointers is copied byte for
+    /// byte, since a copy of a pointer would alias what the original owns.
+    fn copy_size(&self) -> Option<usize> {
+        self.size.filter(|_| self.value_safe)
+    }
+
+    /// Hands back a pointer this side no longer owns: the declared copy function when there is
+    /// one, a byte copy when the size makes that sound, and an error when neither is available.
+    fn duplicate(&self, ptr: *mut c_void) -> anyhow::Result<*mut c_void> {
+        if let Some(converter) = &self.copy_converter {
+            let free = self.free_fn()?.ok_or_else(|| {
+                anyhow::anyhow!("A foreign record conversion requires a free function")
+            })?;
+            return converter.copy(ptr, free);
+        }
+        if let Some((copy_fn, _)) = self.lifecycle_fns()? {
+            return Ok(unsafe { copy_fn(ptr.cast_const()) });
+        }
+
+        match self.copy_size() {
+            Some(size) => Ok(unsafe { glib::ffi::g_memdup2(ptr.cast_const(), size) }),
+            None => bail!("{LENT_ONLY}"),
+        }
+    }
+
+    /// Wraps a pointer the callee handed over, owning it through the declared free function when
+    /// there is one and through `g_free` when only the size vouches for the allocation.
+    fn take_ownership(&self, ptr: *mut c_void) -> anyhow::Result<Handle> {
+        Ok(Handle::owned_struct_with_free_fn(ptr, self.free_fn()?))
+    }
+
+    /// Wraps a pointer the callee keeps owning: copied through the declared copy function, else
+    /// through a byte copy when the layout makes one sound, else borrowed for the call's duration.
+    fn borrow_or_copy(&self, ptr: *mut c_void) -> anyhow::Result<Handle> {
+        if self.copy_converter.is_some() {
+            return self.take_ownership(self.duplicate(ptr)?);
+        }
+        if let Some((copy_fn, free_fn)) = self.lifecycle_fns()? {
+            return Ok(Handle::owned_struct_with_free_fn(
+                unsafe { copy_fn(ptr.cast_const()) },
+                Some(free_fn),
+            ));
+        }
+
+        Ok(self.copy_size().map_or_else(
             || Handle::from_glib_borrow(ptr),
             |size| Handle::owned_struct(unsafe { glib::ffi::g_memdup2(ptr.cast_const(), size) }),
-        )
+        ))
+    }
+
+    fn acquire(&self, ptr: *mut c_void, transfer: Ownership) -> anyhow::Result<Handle> {
+        self.ensure_transfer(transfer)?;
+
+        let handle = if transfer.is_full() {
+            self.take_ownership(ptr)?
+        } else {
+            self.borrow_or_copy(ptr)?
+        };
+
+        Ok(handle.with_declared_bytes(self.size))
     }
 
     fn write_inline(
@@ -52,7 +165,9 @@ impl StructCodec {
         let Some(size) = self.size else {
             bail!("Cannot write an inline struct field whose size is unknown")
         };
-        let src_ptr = value::handle_ptr(value, "Struct field write")?;
+        let src_ptr = value::handle_ptr_checked(value, "Struct field write", |handle| {
+            handle.check_range(0, size)
+        })?;
         if src_ptr.is_null() {
             bail!("Cannot write null into an inline struct field")
         }
@@ -69,7 +184,9 @@ impl StructCodec {
         init: SlotInit,
         size: usize,
     ) -> anyhow::Result<Option<ffi::PendingTransfer>> {
-        let src_ptr = value::handle_ptr(value, "Struct field write")?;
+        let src_ptr = value::handle_ptr_checked(value, "Struct field write", |handle| {
+            handle.check_range(0, size)
+        })?;
         if src_ptr.is_null() {
             unsafe { slot.store(std::ptr::null_mut()) };
             return Ok(None);
@@ -83,7 +200,7 @@ impl StructCodec {
             bail!("Struct field write into null pointer slot")
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(src_ptr.cast::<u8>(), dest_ptr.cast::<u8>(), size);
+            std::ptr::copy(src_ptr.cast::<u8>(), dest_ptr.cast::<u8>(), size);
         }
         Ok(None)
     }
@@ -95,23 +212,21 @@ impl Decoder for StructCodec {
     }
 
     fn decode_call<'e>(&self, env: &'e Env, stash: &ffi::Stash) -> anyhow::Result<Unknown<'e>> {
-        self.ensure_lent()?;
-
         self.decode_call_non_null(env, stash, "Struct", |struct_ptr| {
             Ok(value::handle_to_unknown(
                 env,
-                self.borrow_or_copy(struct_ptr),
+                self.acquire(struct_ptr, self.ownership)?,
             )?)
         })
     }
 
     read_value_non_null!(|self, env, ptr, transfer| {
-        Self::ensure_lent_transfer(transfer)?;
-
         let handle = if self.caller_allocated {
-            Handle::from_glib_borrow(ptr)
+            Self::ensure_lent(transfer, CALLER_ALLOCATED_LENT_ONLY)?;
+
+            Handle::from_glib_borrow(ptr).with_declared_bytes(self.size)
         } else {
-            self.borrow_or_copy(ptr)
+            self.acquire(ptr, transfer)?
         };
 
         Ok(value::handle_to_unknown(env, handle)?)
@@ -124,12 +239,12 @@ impl Decoder for StructCodec {
         _context: &str,
         transfer: Ownership,
     ) -> anyhow::Result<Unknown<'e>> {
-        Self::ensure_lent_transfer(transfer)?;
+        Self::ensure_lent(transfer, CALL_LENT_ONLY)?;
 
         self.decode_non_null(env, ptr, |ptr| {
             Ok(value::handle_to_unknown(
                 env,
-                Handle::from_glib_borrow(ptr),
+                Handle::from_glib_borrow(ptr).with_declared_bytes(self.size),
             )?)
         })
     }
@@ -142,12 +257,10 @@ impl PtrWriter for StructCodec {
         ret: ffi::Slot,
         value: &std::result::Result<Unknown<'_>, ()>,
     ) {
-        if self.ensure_lent().report_err("Struct return").is_none() {
-            unsafe { ret.store(std::ptr::null_mut()) };
-            return;
-        }
-
-        write_return_object_ptr(ret, value, |ptr| ptr);
+        write_return_object_ptr(ret, value, |ptr| {
+            callback_acquisition(unsafe { self.ref_for_transfer(ptr) }, "Struct return")
+                .unwrap_or(std::ptr::null_mut())
+        });
     }
 
     fn write_value_to_ptr(
@@ -161,11 +274,13 @@ impl PtrWriter for StructCodec {
             return self.write_inline(slot, value);
         }
 
-        self.ensure_lent()?;
+        Self::ensure_lent(self.ownership, SLOT_LENT_ONLY)?;
 
-        match self.size {
+        match self.copy_size() {
             Some(size) => Self::write_pointer_slot(slot, value, init, size),
-            None => write_object_ptr(slot, value, "Struct field write"),
+            None => write_object_ptr(slot, value, "Struct field write", |handle| {
+                Encoder::check_instance(self, handle)
+            }),
         }
     }
 }

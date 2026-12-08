@@ -1,11 +1,11 @@
 ---
 title: "Components"
-description: "A map of the high-level components in @gtkx/components."
+description: "Render lists, tables and dropdowns from React state, and show toast notifications."
 ---
 
 # Components
 
-GTK4's collection widgets take a model plus factories. The components in `@gtkx/components` drop those `model`, `factory`, and `headerFactory` props and take data plus renderers instead.
+`@gtkx/components` renders native collections from data and render functions, managing their GTK models and factories, and shares toasts through a provider. Its `StatefulAction` declares an [action with state](/guide/actions#parameters-and-state) from a plain value.
 
 `@gtkx/components` is a separate install:
 
@@ -13,109 +13,108 @@ GTK4's collection widgets take a model plus factories. The components in `@gtkx/
 npm install @gtkx/components
 ```
 
-Full prop lists are in the [@gtkx/components reference](/reference/@gtkx/components/), and the hooks that bridge GObject state into React ship with `@gtkx/react`, whose signatures are in the [@gtkx/react reference](/reference/@gtkx/react/).
+See the [component reference](/reference/@gtkx/components/) for props.
+
+<span id="tabs"></span><span id="native-tab-configuration"></span><span id="grid-cells"></span><span id="stack-pages"></span><span id="widgets-in-menus"></span>Tabs are on [Tab View Navigator](/guide/tab-view-navigator#tabs-without-the-navigator), grid cells and stack pages on [JSX Elements](/guide/jsx-elements#child-objects), and widgets in menus on [Actions and Shortcuts](/guide/actions#widgets-in-menus).
 
 ## List components
 
 ### ListView
 
-`ListView<T, S>` wraps `Gtk.ListView`. Pass `items` as `{ id, value }` pairs plus a `renderItem`. Selection is controlled: nothing stays selected unless `selectedIds` is fed back from `onSelectionChanged`.
+`ListView<T, S>` wraps `Gtk.ListView`. Pass `items` as `{ id, value }` pairs plus a `renderItem`. Selection is controlled: update `selectedIds` from `onSelectionChanged` to retain the selection.
 
-```tsx
-import { ListView } from "@gtkx/components";
-import * as Gtk from "@gtkx/gi/gtk";
-import { GtkLabel } from "@gtkx/jsx/gtk";
+<<< @/figures/guide/components-list-view.tsx [src/task-list.tsx]
 
-<ListView<Task>
-    items={tasks.map((task) => ({ id: task.id, value: task }))}
-    selectionMode={Gtk.SelectionMode.MULTIPLE}
-    selectedIds={selectedIds}
-    onSelectionChanged={setSelectedIds}
-    estimatedItemHeight={56}
-    renderItem={({ item }) => <GtkLabel halign={Gtk.Align.START}>{item.title}</GtkLabel>}
-/>
-```
+<figure class="result">
+    <img class="result-light" src="/figures/guide-components-list-view-light.png" width="360" height="260" loading="lazy" alt="A window titled ListView with four task rows; Buy oat milk and Book the dentist are selected." />
+    <img class="result-dark" src="/figures/guide-components-list-view-dark.png" width="360" height="260" loading="lazy" alt="A window titled ListView with four task rows; Buy oat milk and Book the dentist are selected." />
+    <figcaption>Captured from the <a href="#listview"><code>ListView</code> sample</a> above, with two tasks selected.</figcaption>
+</figure>
 
-Nesting `ListItem.children` turns the same component into a tree, with `expandedIds` and `onExpandedChange` driving expansion.
+Nesting [`ListItem.children`](/reference/@gtkx/components/type-aliases/ListItem#children) turns the same component into an acyclic tree, with `expandedIds` and `onExpandedChange` driving expansion the same way.
 
-To group rows under headers, pass `sections` in place of `items`: each `ListSection` carries its own `data` array of items, and `renderHeader` draws the header above each group. `ColumnView` and `DropDown` accept the same pair.
+IDs also give rows their identity. When items are inserted, removed or reordered, GTK keeps every row whose ID stays among the same siblings bound, so its component state survives, and only new rows mount.
+
+To group rows under headers, pass `sections` in place of `items`: each `ListSection` carries its own `data` array of items, and `renderHeader` draws the header above each group.
 
 ### GridView
 
-`GridView<T>` gives `Gtk.GridView`, the icon-grid counterpart, the same `items`, `renderItem`, controlled selection, and size estimates, and adds `minColumns`, `maxColumns`, `singleClickActivate`, and `onActivate`.
+`GridView<T>` renders a grid with the same `items`, `renderItem`, and controlled selection as `ListView`.
 
 ### ColumnView
 
-`ColumnView<T, S>` renders a multi-column table. Columns come from the `columns` prop, each one requiring `id`, `title`, and `renderCell`. Sorting is controlled: `onSortChanged` reports the header click, and the caller sorts `items` before passing them in.
+`ColumnView<T, S>` renders a multi-column table. Columns come from the `columns` prop, each one requiring `id`, `title`, and `renderCell`. Sorting is controlled: `onSortChanged` reports the header click, and you sort `items` before passing them in.
 
-```tsx
-import { ColumnView, type ColumnViewColumn } from "@gtkx/components";
-import { GtkLabel } from "@gtkx/jsx/gtk";
+<<< @/figures/guide/components-column-view.tsx [src/employee-table.tsx]
 
-const columns: ColumnViewColumn<Employee>[] = [
-    { id: "name", title: "Name", isSortable: true, renderCell: ({ item }) => <GtkLabel>{item.name}</GtkLabel> },
-];
-
-<ColumnView
-    sortColumn={sortColumn}
-    sortOrder={sortOrder}
-    onSortChanged={handleSortChange}
-    items={sortedEmployees.map((emp) => ({ id: emp.id, value: emp }))}
-    columns={columns}
-/>
-```
-
-Nesting `ListItem.children` turns a `ColumnView` into a tree as well, driven by the same `expandedIds` and `onExpandedChange`. The first column draws the expander and the depth indentation, leaving the columns after it aligned at every depth; hiding it with `visible: false` hands the expander to the next column along.
+<figure class="result">
+    <img class="result-light" src="/figures/guide-components-column-view-light.png" width="360" height="260" loading="lazy" alt="A window titled ColumnView with a table of four employees in Name and Team columns, sorted by name in ascending order." />
+    <img class="result-dark" src="/figures/guide-components-column-view-dark.png" width="360" height="260" loading="lazy" alt="A window titled ColumnView with a table of four employees in Name and Team columns, sorted by name in ascending order." />
+    <figcaption>Captured from the <a href="#columnview"><code>ColumnView</code> sample</a> above, sorted by the Name column.</figcaption>
+</figure>
 
 ### DropDown
 
-`DropDown<T, S>` takes `items`, or `sections` plus `renderHeader`, with single controlled selection through `selectedId` and `onSelectionChanged`. `renderItem` is optional and draws both the button face and the popup rows, `renderListItem` overrides the popup rows on their own, and with neither given each value is shown as a label.
+`DropDown<T, S>` takes `items`, or `sections` plus `renderHeader`, with single controlled selection through `selectedId` and `onSelectionChanged`.
+
+<<< @/figures/guide/components-drop-down.tsx [src/source-type-picker.tsx]
+
+<figure class="result">
+    <img class="result-light" src="/figures/guide-components-drop-down-light.png" width="360" height="260" loading="lazy" alt="A window titled DropDown with a drop-down button reading Article and its popup open below, listing Book, Article with a check mark, and Podcast." />
+    <img class="result-dark" src="/figures/guide-components-drop-down-dark.png" width="360" height="260" loading="lazy" alt="A window titled DropDown with a drop-down button reading Article and its popup open below, listing Book, Article with a check mark, and Podcast." />
+    <figcaption>Captured from the sample above after clicking the drop-down.</figcaption>
+</figure>
+
+`ComboRow<T, S>` from `@gtkx/components` takes the same collection props and renders an `Adw.ComboRow`, the drop-down as a row for a preferences group. See the tutorial's [preferences chapter](/tutorial/preferences-and-theming) for an example.
+
+### Native models
+
+When a native `Gio.ListModel` already holds the data, such as a `Gtk.StringList` behind a `Gtk.FilterListModel`, keep the model and use `ListItemFactory` as the view's factory. Its `renderItem` receives each model object:
 
 ```tsx
-import { DropDown } from "@gtkx/components";
+import { ListItemFactory } from "@gtkx/components";
+import type * as Gtk from "@gtkx/gi/gtk";
+import { GtkInscription, GtkListView, GtkNoSelection } from "@gtkx/jsx/gtk";
 
-<DropDown
-    items={SOURCE_TYPES.map((type) => ({ id: type, value: type }))}
-    selectedId={sourceType}
-    onSelectionChanged={(id) => setSourceType(id)}
+<GtkListView
+    model={<GtkNoSelection model={words} />}
+    factory={
+        <ListItemFactory<Gtk.StringObject>
+            rowProps={({ item }) => ({ accessibleLabel: item.getString() })}
+            renderItem={({ item }) => (
+                <GtkInscription text={item.getString()} />
+            )}
+        />
+    }
 />
 ```
 
-`ComboRow<T, S>` from `@gtkx/components/adw` takes the same collection props and renders an `Adw.ComboRow`, presenting the choice as a row inside a preferences group, as the tutorial's [preferences chapter](/tutorial/preferences-and-theming) does.
-
 ### GtkListBox
 
-Not every list wants a model. `Gtk.ListBox` takes its rows as children, so it needs no component wrapper: `<GtkListBox>` from `@gtkx/jsx/gtk` is a plain JSX element, and a sidebar or a settings list is data mapped to `<AdwActionRow>` children. What it does add is `selectedIndex`, which makes the box's own selection a controlled prop:
+`GtkListBox` takes JSX rows directly, making it suitable for short lists such as a sidebar or settings group. Its `selectedIndex` prop controls the selected row:
 
-```tsx
-import { AdwActionRow } from "@gtkx/jsx/adw";
-import { GtkListBox } from "@gtkx/jsx/gtk";
+<<< @/figures/guide/components-list-box.tsx [src/sidebar.tsx]
 
-<GtkListBox
-    cssClasses={["navigation-sidebar"]}
-    selectedIndex={views.findIndex((view) => view.id === activeId)}
-    onRowSelected={(row) => {
-        if (!row) return;
-        const view = views[row.getIndex()];
-        if (view) setActiveId(view.id);
-    }}
->
-    {views.map((view) => (
-        <AdwActionRow key={view.id} title={view.title} />
-    ))}
-</GtkListBox>
-```
+<figure class="result">
+    <img class="result-light" src="/figures/guide-components-list-box-light.png" width="360" height="260" loading="lazy" alt="A window titled GtkListBox with a sidebar of four views; Today is selected." />
+    <img class="result-dark" src="/figures/guide-components-list-box-dark.png" width="360" height="260" loading="lazy" alt="A window titled GtkListBox with a sidebar of four views; Today is selected." />
+    <figcaption>Captured from the <a href="#gtklistbox"><code>GtkListBox</code> sample</a> above, with Today selected.</figcaption>
+</figure>
 
-The prop is optional: leave it off and the box keeps whatever the user selects, untouched. Pass it and it holds these guarantees.
+## Toasts
 
-- The row at that index is selected. `-1`, which is what `findIndex` answers for a value that is not in the list, and `null` both mean no row.
-- An index whose row is not mounted yet is remembered rather than dropped: the box holds the selection it has, and the write lands as soon as that row is added.
-- gtkx performs the write itself and suppresses the `row-selected` its own write causes, so `onRowSelected` reports a selection the user made and nothing else. Handlers need no guard against their own echo.
-- The prop is drift-correcting, not a one-shot write per render. If the box's selection moves away from the index you passed, which is what happens when the user clicks a row and your handler declines to act on it, gtkx puts it back on the next microtask, without waiting for a re-render.
-- An index that is not a whole number throws.
+Render a `ToastProvider`, and wrap the window's content in `ToastOverlay` inside it. Any descendant of the provider can call `useToast()` to show a notification, including components outside the overlay, such as window actions:
 
-The tutorial's [sidebar](/tutorial/lists-and-the-sidebar#keeping-gtk4-and-the-route-in-agreement) drives one from the current route.
+<<< @/figures/guide/components-toasts.tsx [src/notifications.tsx]
 
-## Next
+<figure class="result">
+    <img class="result-light" src="/figures/guide-components-toasts-light.png" width="360" height="260" loading="lazy" alt="A window titled Toasts with a Show notification button and, at the bottom, a toast reading Task saved with a dismiss button." />
+    <img class="result-dark" src="/figures/guide-components-toasts-dark.png" width="360" height="260" loading="lazy" alt="A window titled Toasts with a Show notification button and, at the bottom, a toast reading Task saved with a dismiss button." />
+    <figcaption>Captured from the sample above after clicking the button.</figcaption>
+</figure>
 
-Continue with [Modals and Portals](/guide/modals-and-portals) for the mounting model behind these components: `createPortal`, the `rootElement` container, and extra windows. The worked dialog walkthrough lives in the tutorial's [Menus, Accelerators, and Shortcuts](/tutorial/actions-menus-shortcuts#mounting-dialogs) chapter.
+Render `Notifications` inside an application window.
+
+Give each window its own `ToastProvider`. A provider shows every toast in the `ToastOverlay` mounted last under it, so under one provider shared by two windows, every toast appears in the window whose overlay mounted last.
+
+`useToast()` and `ToastOverlay` require a provider. [Rename, Trash, and Undo](/tutorial/trash-and-toasts#undo-from-a-toast) adds an Undo button to a trash operation.

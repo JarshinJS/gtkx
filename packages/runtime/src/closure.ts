@@ -1,11 +1,21 @@
-import { type ExternalObject, type Handle, read } from "@gtkx/native";
+import { createFunction, type ExternalObject, type Handle } from "./native.js";
 import { type AnyClass } from "@gtkx/utils";
 import { bind } from "./bind.js";
-import { boxedT, callbackT, sizedArrayT, structT, uint32T, uint64T, voidT } from "./descriptors.js";
-import { CLOSURE_SIZE, LIB, VALUE_SIZE, VALUE_T } from "./library.js";
+import {
+    boxedT,
+    bufferT,
+    type CallbackDescriptor,
+    callbackT,
+    sizedArrayT,
+    structT,
+    uint32T,
+    voidT,
+} from "./descriptors.js";
+import { LIB, VALUE_SIZE, VALUE_T } from "./library.js";
 import { describeValueKind, getClassType, getHandle, getWrapperClass, wrapHandle } from "./registry.js";
 import { resolveBoxedType, typeIsA } from "./type.js";
 import { fromValue, getValueType, intoValue } from "./value.js";
+import { compileDescriptor } from "./scalar-plan.js";
 
 /**
  * Handler backing a `GClosure`. It receives the closure's parameters already converted from their
@@ -16,17 +26,12 @@ import { fromValue, getValueType, intoValue } from "./value.js";
  * handler produces that parameter's value. It stops being valid once the handler returns.
  */
 type ClosureCallback = (...args: never[]) => unknown;
+type ClosureRelease = () => void;
+type ClosureKind = "callback" | "signal";
 
-const CCLOSURE_CALLBACK_OFFSET = CLOSURE_SIZE;
 const N_PARAM_VALUES_INDEX = 2;
 const MARSHAL_DATA_INDEX = 5;
 const CLOSURE_T = boxedT("GClosure", { sharedLibrary: LIB, getTypeFnName: "g_closure_get_type" });
-
-const OWNED_CLOSURE_T = boxedT("GClosure", {
-    ownership: "full",
-    sharedLibrary: LIB,
-    getTypeFnName: "g_closure_get_type",
-});
 
 const MARSHAL_VALUE_T = boxedT("GValue", {
     sharedLibrary: LIB,
@@ -41,8 +46,8 @@ const MARSHAL_T = callbackT(
         MARSHAL_VALUE_T,
         uint32T,
         sizedArrayT(MARSHAL_VALUE_T, N_PARAM_VALUES_INDEX, "borrowed", { elementSize: VALUE_SIZE }),
-        uint64T,
-        uint64T,
+        structT("borrowed"),
+        bufferT,
     ],
     voidT,
     {
@@ -54,12 +59,14 @@ const MARSHAL_T = callbackT(
     },
 );
 
-const NESTED_VALUE_T = structT("borrowed");
-const gCclosureNew = bind(LIB, "g_cclosure_new", [MARSHAL_T], OWNED_CLOSURE_T);
+const NESTED_VALUE_T = structT("borrowed", { size: VALUE_SIZE });
+const marshalPlan = compileDescriptor(MARSHAL_T);
 const gValueGetBoxed = bind(LIB, "g_value_get_boxed", [VALUE_T], NESTED_VALUE_T);
-const gClosureRef = bind(LIB, "g_closure_ref", [CLOSURE_T], uint64T);
-const gClosureSink = bind(LIB, "g_closure_sink", [CLOSURE_T], voidT);
-const gClosureSetMarshal = bind(LIB, "g_closure_set_marshal", [CLOSURE_T, uint64T], voidT);
+const gValueReset = bind(LIB, "g_value_reset", [VALUE_T], voidT);
+const callbackPlans = new Map<string, ReturnType<typeof compileDescriptor>>();
+const closureReleaseRegistry: FinalizationRegistry<ClosureRelease> = new FinalizationRegistry((release) => {
+    release();
+});
 
 const isClosureInstance = (value: object): boolean =>
     typeIsA(getClassType(value.constructor as AnyClass), resolveBoxedType(CLOSURE_T));
@@ -70,24 +77,60 @@ const getNestedValue = (param: ExternalObject<Handle>): object | null =>
 const fromParamValue = (param: ExternalObject<Handle>): unknown =>
     getValueType(param) === resolveBoxedType(VALUE_T) ? getNestedValue(param) : fromValue(param);
 
-function marshalFor(callback: ClosureCallback): (...args: unknown[]) => void {
+function marshalFor(callback: ClosureCallback, kind: ClosureKind): (...args: unknown[]) => void {
     return (_closure: unknown, returnValue: unknown, _count: unknown, paramValues: unknown): void => {
         const values = paramValues as ExternalObject<Handle>[];
-        const args = values.map((value) => fromParamValue(value));
+        const args = values.map(fromParamValue);
         const result = (callback as (...values: unknown[]) => unknown)(...(args as never[]));
 
-        if (returnValue !== null) {
+        if (returnValue === null) {
+            return;
+        }
+
+        if (result === undefined && kind === "signal") {
+            gValueReset(returnValue);
+        } else {
             intoValue(returnValue as ExternalObject<Handle>, result);
         }
     };
 }
 
-function newClosure(callback: ClosureCallback): ExternalObject<Handle> {
-    const handle = gCclosureNew(marshalFor(callback)) as ExternalObject<Handle>;
-    const marshal = read(handle, uint64T, CCLOSURE_CALLBACK_OFFSET);
-    gClosureRef(handle);
-    gClosureSink(handle);
-    gClosureSetMarshal(handle, marshal);
+function createClosure(callback: ClosureCallback, kind: ClosureKind, release?: ClosureRelease): ExternalObject<Handle> {
+    const marshal = marshalFor(callback, kind);
+    if (marshalPlan.abi.kind !== "callback") throw new TypeError("A closure requires a callback signature");
+    const handle = createFunction(marshalPlan.abi.signature, marshalPlan.encode(marshal), {
+        kind: "closure",
+        genericMarshal: false,
+    });
+
+    if (release !== undefined) {
+        closureReleaseRegistry.register(marshal, release);
+    }
+
+    return handle;
+}
+
+function newClosure(callback: ClosureCallback, release?: ClosureRelease): ExternalObject<Handle> {
+    return createClosure(callback, "callback", release);
+}
+
+function newSignalClosure(callback: ClosureCallback, release?: ClosureRelease): ExternalObject<Handle> {
+    return createClosure(callback, "signal", release);
+}
+
+function newCCallbackClosure(
+    key: string,
+    callback: CallbackDescriptor,
+    fn: unknown,
+    release?: ClosureRelease,
+): ExternalObject<Handle> {
+    const plan = callbackPlans.getOrInsertComputed(key, () => compileDescriptor(callback));
+    if (plan.abi.kind !== "callback") throw new TypeError("A closure requires a callback signature");
+    const handle = createFunction(plan.abi.signature, plan.encode(fn), { kind: "closure", genericMarshal: true });
+
+    if (release !== undefined && typeof fn === "function") {
+        closureReleaseRegistry.register(fn, release);
+    }
 
     return handle;
 }
@@ -121,4 +164,4 @@ class ClosureMarshalError extends TypeError {
     public override name = "ClosureMarshalError";
 }
 
-export { type ClosureCallback, ClosureMarshalError, toClosure, tryToClosure };
+export { type ClosureCallback, ClosureMarshalError, newCCallbackClosure, newSignalClosure, toClosure, tryToClosure };

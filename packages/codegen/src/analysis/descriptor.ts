@@ -1,99 +1,40 @@
+import type { Ownership } from "@gtkx/native";
+import type { Descriptor, t } from "@gtkx/runtime";
 import { sourceStringLiteral } from "@gtkx/utils";
-import type { GirCursorBounds } from "../gir/parameter.js";
-import { joinArgs } from "../writer/emit.js";
+import { joinArgs, pure } from "../writer/emit.js";
 
-type Ownership = "borrowed" | "full";
+type RuntimeDescriptors = typeof t;
+type DescriptorName = keyof RuntimeDescriptors;
+type ScalarDescriptorName = {
+    [K in DescriptorName]: RuntimeDescriptors[K] extends Descriptor
+        ? keyof RuntimeDescriptors[K] extends "kind"
+            ? Exclude<K, "buffer" | "void">
+            : never
+        : never;
+}[DescriptorName];
 
-type DescriptorName =
-    | "bind" |
-    "int8" |
-    "uint8" |
-    "int16" |
-    "uint16" |
-    "int32" |
-    "uint32" |
-    "int64" |
-    "uint64" |
-    "bigint64" |
-    "biguint64" |
-    "gtype" |
-    "float32" |
-    "float64" |
-    "boolean" |
-    "void" |
-    "unichar" |
-    "buffer" |
-    "string" |
-    "object" |
-    "boxed" |
-    "struct" |
-    "fundamental" |
-    "ref" |
-    "hashTable" |
-    "enum" |
-    "flags" |
-    "array" |
-    "list" |
-    "slist" |
-    "ptrArray" |
-    "gArray" |
-    "byteArray" |
-    "sizedArray" |
-    "fixedArray" |
-    "cursorArray" |
-    "callback" |
-    "fn";
-
-type DescriptorNames = { [K in DescriptorName]: `t.${K}` };
-
-type ScalarDescriptorName =
-    | "boolean" |
-    "int8" |
-    "uint8" |
-    "int16" |
-    "uint16" |
-    "int32" |
-    "uint32" |
-    "int64" |
-    "uint64" |
-    "bigint64" |
-    "biguint64" |
-    "float32" |
-    "float64" |
-    "unichar";
-
-type BoxedOptions = {
-    ownership: Ownership;
-    sharedLibrary: string | undefined;
-    getTypeFnName: string;
-    freeFnName: string | undefined;
-    isCallerAllocated: boolean;
-    isInline?: boolean;
-    size: number | undefined;
+type SourceOptions<TOptions, TExpressions extends keyof TOptions = never> = {
+    [K in keyof TOptions]: (K extends TExpressions ? string : TOptions[K]) | undefined;
 };
 
-type StructOptions = {
-    size: number | string | undefined;
-    wrapperClass: string | undefined;
-    isCallerAllocated: boolean;
-    isInline?: boolean;
+type RuntimeBoxedOptions = NonNullable<Parameters<RuntimeDescriptors["boxed"]>[1]>;
+type BoxedOptions = SourceOptions<RuntimeBoxedOptions, "fallbackClass"> &
+    Required<Pick<RuntimeBoxedOptions, "ownership" | "getTypeFnName" | "isCallerAllocated">>;
+
+type RuntimeStructOptions = NonNullable<Parameters<RuntimeDescriptors["struct"]>[1]>;
+type StructOptions = SourceOptions<Omit<RuntimeStructOptions, "size">, "wrapperClass"> & {
+    size?: RuntimeStructOptions["size"] | string;
 };
 
-type FundamentalOptions = {
-    ownership: Ownership;
-    typeName: string | undefined;
-    wrapperClass: string | undefined;
-    isCallerAllocated?: boolean | undefined;
-    isInline?: boolean | undefined;
-};
+type RuntimeFundamentalOptions = NonNullable<Parameters<RuntimeDescriptors["fundamental"]>[3]>;
+type FundamentalOptions = SourceOptions<RuntimeFundamentalOptions, "wrapperClass" | "fallbackClass"> &
+    Required<Pick<RuntimeFundamentalOptions, "ownership">>;
 
-type ListDescriptorName = "list" | "slist" | "ptrArray" | "gArray";
+type ListDescriptorName = Extract<DescriptorName, "list" | "slist" | "ptrArray" | "gArray">;
 
-type ArrayLayout = {
-    elementSize?: number | undefined;
-    isBytes: boolean;
-    isCallerAllocated?: boolean | undefined;
-};
+type RuntimeArrayOptions = NonNullable<Parameters<RuntimeDescriptors["array"]>[3]>;
+type ArrayLayout = Pick<RuntimeArrayOptions, "elementSize" | "isCallerAllocated" | "isZeroTerminated"> &
+    Required<Pick<RuntimeArrayOptions, "isBytes">>;
 
 type BindArgs = {
     libExpr: string;
@@ -102,13 +43,11 @@ type BindArgs = {
     returnType: string;
 };
 
+type RuntimeFnSpec = Extract<Parameters<RuntimeDescriptors["fn"]>[2], { args: unknown }>;
 type FnSpecParts = {
     args: string;
     returns: string;
-    isReturnSkipped: boolean;
-    isReturnUnpacked: boolean;
-    canThrow: boolean;
-};
+} & Required<Pick<RuntimeFnSpec, "isReturnSkipped" | "isReturnUnpacked" | "canThrow" | "returnsCallbackOwner">>;
 
 type CallbackSpecParts = {
     argTypes: string[];
@@ -119,58 +58,18 @@ type CallbackSpecParts = {
 const SKIPPED_RETURN_ENTRY = "isReturnSkipped: true";
 const UNPACKED_RETURN_ENTRY = "isReturnUnpacked: true";
 
-const T: DescriptorNames = {
-    bind: "t.bind",
-    int8: "t.int8",
-    uint8: "t.uint8",
-    int16: "t.int16",
-    uint16: "t.uint16",
-    int32: "t.int32",
-    uint32: "t.uint32",
-    int64: "t.int64",
-    uint64: "t.uint64",
-    bigint64: "t.bigint64",
-    biguint64: "t.biguint64",
-    gtype: "t.gtype",
-    float32: "t.float32",
-    float64: "t.float64",
-    boolean: "t.boolean",
-    void: "t.void",
-    unichar: "t.unichar",
-    buffer: "t.buffer",
-    string: "t.string",
-    object: "t.object",
-    boxed: "t.boxed",
-    struct: "t.struct",
-    fundamental: "t.fundamental",
-    ref: "t.ref",
-    hashTable: "t.hashTable",
-    enum: "t.enum",
-    flags: "t.flags",
-    array: "t.array",
-    list: "t.list",
-    slist: "t.slist",
-    ptrArray: "t.ptrArray",
-    gArray: "t.gArray",
-    byteArray: "t.byteArray",
-    sizedArray: "t.sizedArray",
-    fixedArray: "t.fixedArray",
-    cursorArray: "t.cursorArray",
-    callback: "t.callback",
-    fn: "t.fn",
-};
+const descriptorName = <TName extends DescriptorName>(name: TName): `t.${TName}` => `t.${name}`;
 
-const tVoid: string = T.void;
-const tBoolean: string = T.boolean;
-const tUint8: string = T.uint8;
-const tUint32: string = T.uint32;
-const tInt32: string = T.int32;
-const tUint64: string = T.uint64;
-const tBiguint64: string = T.biguint64;
-const tGtype: string = T.gtype;
-const tBuffer: string = T.buffer;
+const tVoid: string = descriptorName("void");
+const tBoolean: string = descriptorName("boolean");
+const tUint8: string = descriptorName("uint8");
+const tUint64: string = descriptorName("uint64");
+const tGtype: string = descriptorName("gtype");
+const tBuffer: string = descriptorName("buffer");
+const tTransferredBuffer: string = descriptorName("transferredBuffer");
 
-const call = (name: DescriptorName, args: (string | undefined)[]): string => `${T[name]}(${joinArgs(args)})`;
+const call = (name: DescriptorName, args: (string | undefined)[]): string =>
+    `${descriptorName(name)}(${joinArgs(args)})`;
 
 const optionsObject = (parts: (string | undefined)[]): string | undefined => {
     const present = parts.filter((part): part is string => part !== undefined);
@@ -178,26 +77,49 @@ const optionsObject = (parts: (string | undefined)[]): string | undefined => {
     return present.length === 0 ? undefined : `{ ${present.join(", ")} }`;
 };
 
-const tScalar = (name: ScalarDescriptorName): string => T[name];
+const optionalLiteralEntry = (key: string, value: string | undefined): string | undefined =>
+    value === undefined ? undefined : `${key}: ${sourceStringLiteral(value)}`;
 
-const tString = (ownership: Ownership, length?: string): string =>
-    call("string", [sourceStringLiteral(ownership), length]);
+const optionalTrueEntry = (key: string, value: boolean | undefined): string | undefined =>
+    value === true ? `${key}: true` : undefined;
 
-const tObject = (ownership: Ownership): string => call("object", [sourceStringLiteral(ownership)]);
+const tScalar: (name: ScalarDescriptorName) => string = descriptorName;
+
+const tString = (ownership: Ownership, length?: string, hasOwnedStorage = false): string =>
+    call("string", [
+        sourceStringLiteral(ownership),
+        hasOwnedStorage ? (length ?? "undefined") : length,
+        hasOwnedStorage ? "true" : undefined,
+    ]);
+
+const tObject = (ownership: Ownership, fallbackClass?: string, typeName?: string): string =>
+    call("object", [
+        sourceStringLiteral(ownership),
+        typeName === undefined ? fallbackClass : (fallbackClass ?? "undefined"),
+        typeName === undefined ? undefined : sourceStringLiteral(typeName),
+    ]);
+
+const tMatchInfo = (ownership: Ownership, fallbackClass?: string): string =>
+    call("matchInfo", [
+        sourceStringLiteral(ownership),
+        fallbackClass === undefined ? undefined : "undefined",
+        fallbackClass,
+    ]);
 
 const tBoxed = (glibName: string, options: BoxedOptions): string =>
     call("boxed", [
         sourceStringLiteral(glibName),
         optionsObject([
             `ownership: ${sourceStringLiteral(options.ownership)}`,
-            options.sharedLibrary === undefined
-                ? undefined
-                : `sharedLibrary: ${sourceStringLiteral(options.sharedLibrary)}`,
+            optionalLiteralEntry("sharedLibrary", options.sharedLibrary),
             `getTypeFnName: ${sourceStringLiteral(options.getTypeFnName)}`,
-            options.freeFnName === undefined ? undefined : `freeFnName: ${sourceStringLiteral(options.freeFnName)}`,
+            optionalLiteralEntry("freeFnName", options.freeFnName),
             options.isCallerAllocated ? "isCallerAllocated: true" : undefined,
             options.isInline === true ? "isInline: true" : undefined,
+            optionalTrueEntry("isValueSafe", options.isValueSafe),
+            optionalTrueEntry("isRefCounted", options.isRefCounted),
             options.size === undefined ? undefined : `size: ${String(options.size)}`,
+            options.fallbackClass === undefined ? undefined : `fallbackClass: ${options.fallbackClass}`,
         ]),
     ]);
 
@@ -209,6 +131,11 @@ const tStruct = (ownership: Ownership, options: StructOptions): string =>
             options.wrapperClass === undefined ? undefined : `wrapperClass: ${options.wrapperClass}`,
             options.isCallerAllocated ? "isCallerAllocated: true" : undefined,
             options.isInline === true ? "isInline: true" : undefined,
+            optionalTrueEntry("isValueSafe", options.isValueSafe),
+            optionalLiteralEntry("sharedLibrary", options.sharedLibrary),
+            optionalLiteralEntry("copyFnName", options.copyFnName),
+            optionalLiteralEntry("copyStrategy", options.copyStrategy),
+            optionalLiteralEntry("freeFnName", options.freeFnName),
         ]),
     ]);
 
@@ -224,18 +151,29 @@ const tFundamental = (lib: string, refFunc: string, unrefFunc: string, options: 
             `ownership: ${sourceStringLiteral(options.ownership)}`,
             options.typeName === undefined ? undefined : `typeName: ${sourceStringLiteral(options.typeName)}`,
             options.wrapperClass === undefined ? undefined : `wrapperClass: ${options.wrapperClass}`,
+            options.fallbackClass === undefined ? undefined : `fallbackClass: ${options.fallbackClass}`,
             options.isCallerAllocated === true ? "isCallerAllocated: true" : undefined,
             options.isInline === true ? "isInline: true" : undefined,
+            optionalTrueEntry("isValueSafe", options.isValueSafe),
         ]),
     ]);
+
+const tIndirect = (inner: string, ownership: Ownership): string =>
+    call("indirect", [inner, sourceStringLiteral(ownership)]);
+const tPointerValue = (inner: string): string => call("pointerValue", [inner]);
 
 const tRef = (inner: string, isInout = false): string => call("ref", [inner, isInout ? "true" : undefined]);
 
 const tHashTable = (key: string, value: string, ownership: Ownership): string =>
     call("hashTable", [key, value, sourceStringLiteral(ownership)]);
 
-const tEnum = (lib: string, typeFnName: string, isSigned: boolean): string =>
-    call("enum", [sourceStringLiteral(lib), sourceStringLiteral(typeFnName), String(isSigned)]);
+const tEnum = (lib: string, typeFnName: string, isSigned: boolean, members?: number[]): string =>
+    call("enum", [
+        sourceStringLiteral(lib),
+        sourceStringLiteral(typeFnName),
+        String(isSigned),
+        members === undefined ? undefined : `[${members.join(", ")}]`,
+    ]);
 
 const tFlags = (lib: string, typeFnName: string, isSigned: boolean, mask?: number): string =>
     call("flags", [
@@ -247,29 +185,24 @@ const tFlags = (lib: string, typeFnName: string, isSigned: boolean, mask?: numbe
 
 const tByteArray = (ownership: Ownership): string => call("byteArray", [sourceStringLiteral(ownership)]);
 
-const tNumericByteArray = (ownership: Ownership): string =>
-    call("array", [
-        tUint8,
-        sourceStringLiteral("gbytearray"),
-        sourceStringLiteral(ownership),
-    ]);
-
-const tList = (name: ListDescriptorName, element: string, ownership: Ownership): string =>
-    call(name, [element, sourceStringLiteral(ownership)]);
+const ARRAY_LAYOUT_FLAGS = ["isBytes", "isCallerAllocated", "isZeroTerminated"] as const;
 
 const arrayLayoutArg = (ownership: Ownership | undefined, layout: ArrayLayout): string | undefined => {
     if (ownership === undefined) {
         return undefined;
     }
 
-    const entries = [
-        layout.elementSize === undefined ? undefined : `elementSize: ${String(layout.elementSize)}`,
-        layout.isBytes ? "isBytes: true" : undefined,
-        layout.isCallerAllocated === true ? "isCallerAllocated: true" : undefined,
-    ].filter((entry): entry is string => entry !== undefined);
+    const entries = ARRAY_LAYOUT_FLAGS.filter((flag) => layout[flag] === true).map((flag) => `${flag}: true`);
+
+    if (layout.elementSize !== undefined) {
+        entries.unshift(`elementSize: ${String(layout.elementSize)}`);
+    }
 
     return entries.length === 0 ? undefined : `{ ${entries.join(", ")} }`;
 };
+
+const tList = (name: ListDescriptorName, element: string, ownership: Ownership, layout: ArrayLayout): string =>
+    call(name, [element, sourceStringLiteral(ownership), arrayLayoutArg(ownership, layout)]);
 
 const tArray = (element: string, ownership: Ownership | undefined, layout: ArrayLayout): string =>
     call("array", [
@@ -292,19 +225,6 @@ const tSizedArray = (
         arrayLayoutArg(ownership, layout),
     ]);
 
-const tCursorArray = (
-    element: string,
-    bounds: GirCursorBounds,
-    ownership: Ownership | undefined,
-    layout: ArrayLayout,
-): string =>
-    call("cursorArray", [
-        element,
-        `{ baseParamIndex: ${String(bounds.baseIndex)}, sizeParamIndex: ${String(bounds.lengthIndex)} }`,
-        ownership === undefined ? undefined : sourceStringLiteral(ownership),
-        arrayLayoutArg(ownership, layout),
-    ]);
-
 const tFixedArray = (element: string, length: number, ownership: Ownership | undefined, layout: ArrayLayout): string =>
     call("fixedArray", [
         element,
@@ -319,54 +239,56 @@ const tCallback = (spec: CallbackSpecParts): string => {
     return call("callback", [`[${spec.argTypes.join(", ")}]`, spec.returns, optionsArg]);
 };
 
-const tBind = (args: BindArgs): string =>
-    call("bind", [args.libExpr, args.symbolExpr, args.argList, args.returnType]);
+const tBind = (args: BindArgs): string => call("bind", [args.libExpr, args.symbolExpr, args.argList, args.returnType]);
 
 const tFn = (lib: string, cIdentifier: string, spec: FnSpecParts): string => {
     const skipEntry = spec.isReturnSkipped ? `, ${SKIPPED_RETURN_ENTRY}` : "";
     const unpackEntry = spec.isReturnUnpacked ? `, ${UNPACKED_RETURN_ENTRY}` : "";
     const throwsEntry = spec.canThrow ? ", canThrow: true" : "";
+    const ownerEntry = spec.returnsCallbackOwner ? ", returnsCallbackOwner: true" : "";
 
-    return call("fn", [
-        sourceStringLiteral(lib),
-        sourceStringLiteral(cIdentifier),
-        `{ args: ${spec.args}, returns: ${spec.returns}${skipEntry}${unpackEntry}${throwsEntry} }`,
-    ]);
+    return pure(
+        call("fn", [
+            sourceStringLiteral(lib),
+            sourceStringLiteral(cIdentifier),
+            `() => ({ args: ${spec.args}, returns: ${spec.returns}${skipEntry}${unpackEntry}${throwsEntry}${ownerEntry} })`,
+        ]),
+    );
 };
 
 export {
     tVoid,
     tBoolean,
     tUint8,
-    tUint32,
-    tInt32,
     tUint64,
-    tBiguint64,
     tGtype,
     tBuffer,
+    tTransferredBuffer,
     tScalar,
     tString,
     tObject,
+    tMatchInfo,
     tBoxed,
     tStruct,
     tInlineStruct,
     tFundamental,
     tRef,
+    tIndirect,
+    tPointerValue,
     tHashTable,
     tEnum,
     tFlags,
     tByteArray,
-    tNumericByteArray,
     tList,
     tArray,
     tSizedArray,
     tFixedArray,
-    tCursorArray,
     tCallback,
     tBind,
     tFn,
     type ArrayLayout,
-    type Ownership,
     type ScalarDescriptorName,
     type ListDescriptorName,
 };
+
+export type { Ownership } from "@gtkx/native";

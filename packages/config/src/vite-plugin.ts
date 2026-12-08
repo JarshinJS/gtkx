@@ -1,52 +1,102 @@
+/**
+ * Vite plugin that serves the project's resolved `gtkx.config.ts` as `virtual:gtkx-config`, and the registration of
+ * the element behaviors it names as `virtual:gtkx-elements`.
+ *
+ * @packageDocumentation
+ */
 import type { Plugin, UserConfig } from "vite";
+import { resolve } from "node:path";
+import type { ResolvedConfig } from "./config.ts";
 import { type ConfigLoader, createConfigLoader } from "./loader.ts";
-import { GTKX_CONFIG_VIRTUAL_ID, renderConfigModule, RESOLVED_GTKX_CONFIG_VIRTUAL_ID } from "./virtual.ts";
+import {
+    GTKX_CONFIG_VIRTUAL_ID,
+    GTKX_ELEMENTS_VIRTUAL_ID,
+    renderConfigModule,
+    renderElementsModule,
+    RESOLVED_GTKX_CONFIG_VIRTUAL_ID,
+    RESOLVED_GTKX_ELEMENTS_VIRTUAL_ID,
+} from "./virtual.ts";
+import { viteProjectRoot } from "./vite-root.ts";
 
-/** State the plugin carries from Vite's `config` hook to the virtual module it serves. */
 type PluginState = {
-    /** Project root taken from Vite's `config` hook, undefined when the user config leaves it unset. */
-    root: string | undefined;
+    root: string;
 };
 
-const resolveVirtualId = (id: string): string | null =>
-    id === GTKX_CONFIG_VIRTUAL_ID ? RESOLVED_GTKX_CONFIG_VIRTUAL_ID : null;
+const VIRTUAL_IDS: Record<string, string> = {
+    [GTKX_CONFIG_VIRTUAL_ID]: RESOLVED_GTKX_CONFIG_VIRTUAL_ID,
+    [GTKX_ELEMENTS_VIRTUAL_ID]: RESOLVED_GTKX_ELEMENTS_VIRTUAL_ID,
+};
+const VIRTUAL_ID_RE = new RegExp(`^(${GTKX_CONFIG_VIRTUAL_ID}|${GTKX_ELEMENTS_VIRTUAL_ID})$`);
+const RESOLVED_VIRTUAL_ID_RE = new RegExp(
+    `^(${RESOLVED_GTKX_CONFIG_VIRTUAL_ID}|${RESOLVED_GTKX_ELEMENTS_VIRTUAL_ID})$`,
+);
+
+const resolveVirtualId = (id: string): string | null => VIRTUAL_IDS[id] ?? null;
 
 const loadVirtualModule = async (
     id: string,
     loadConfig: ConfigLoader,
     state: PluginState,
+    localeDir: string | null | undefined,
+    namespaceDomains: ((root: string, config: ResolvedConfig) => Record<string, string>) | undefined,
 ): Promise<string | undefined> => {
+    if (id === RESOLVED_GTKX_ELEMENTS_VIRTUAL_ID) {
+        return renderElementsModule(await loadConfig.resolve(state.root));
+    }
+
     if (id !== RESOLVED_GTKX_CONFIG_VIRTUAL_ID) {
         return undefined;
     }
 
-    return renderConfigModule(await loadConfig.resolve(state.root ?? process.cwd()));
+    const config = await loadConfig.resolve(state.root);
+
+    return renderConfigModule(
+        config,
+        localeDir == null ? null : resolve(state.root, localeDir),
+        namespaceDomains?.(state.root, config),
+    );
 };
 
 /**
  * Creates a Vite plugin serving `virtual:gtkx-config`, the module carrying the project's resolved
- * `gtkx.config.ts`.
+ * `gtkx.config.ts`, and `virtual:gtkx-elements`, which registers the element behaviors of the module that
+ * `elements.behaviors` names with `@gtkx/react`, and is empty when it names none. The code that starts an app or a
+ * test file imports `virtual:gtkx-elements` before any of the app's modules.
  */
 const createConfigPlugin = (options: {
     /** Name the plugin is registered under in Vite. */
     name: string;
     /** Loader the configuration is resolved through, defaulting to a fresh caching loader. */
     loadConfig?: ConfigLoader;
+    /** Catalog directory for development or tests, resolved relative to the project root. */
+    localeDir?: string | null | undefined;
+    /**
+     * Gives the gettext domain of each i18next namespace that has catalogs of its own, such as a component library's,
+     * for the project root and its resolved configuration. Without it, every namespace uses the project's domain.
+     */
+    namespaceDomains?: ((root: string, config: ResolvedConfig) => Record<string, string>) | undefined;
     /** Extra Vite configuration contributed from the plugin's `config` hook, given the user's own configuration. */
     config?: (config: UserConfig) => Omit<UserConfig, "plugins">;
 }): Plugin => {
     const loadConfig = options.loadConfig ?? createConfigLoader();
-    const state: PluginState = { root: undefined };
+    const state: PluginState = { root: process.cwd() };
 
     return {
         name: options.name,
         config(config: UserConfig) {
-            state.root = config.root ?? state.root;
+            state.root = viteProjectRoot(config);
 
             return options.config?.(config);
         },
-        resolveId: (id: string) => resolveVirtualId(id),
-        load: (id: string) => loadVirtualModule(id, loadConfig, state),
+        resolveId: {
+            filter: { id: VIRTUAL_ID_RE },
+            handler: resolveVirtualId,
+        },
+        load: {
+            filter: { id: RESOLVED_VIRTUAL_ID_RE },
+            handler: (id: string) =>
+                loadVirtualModule(id, loadConfig, state, options.localeDir, options.namespaceDomains),
+        },
     };
 };
 

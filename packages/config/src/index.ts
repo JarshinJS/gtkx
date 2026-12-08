@@ -1,4 +1,48 @@
-/** @public */
-export { type Config, defineConfig, mergeConfig, type ResolvedConfig } from "./config.ts";
-/** @public */
-export { type ConfigLoader, type LoadedConfig, loadConfig } from "./loader.ts";
+/**
+ * Defines and merges a project's `gtkx.config.ts`.
+ *
+ * @packageDocumentation
+ */
+export {
+    type AgentsOptions,
+    type ApplicationConfig,
+    type Config,
+    defineConfig,
+    type DeprecationsOptions,
+    type ElementConfigOptions,
+    type ElementPropsExport,
+    type ElementsOptions,
+    type FutureOptions,
+    type McpOptions,
+    mergeConfig,
+    type ModuleExport,
+    type ReactCompilerOptions,
+    type ResolvedConfig,
+} from "./config.ts";
+export {
+    type DeployAppImageOptions,
+    type DeployAppImageSigningOptions,
+    type DeployBrandingOptions,
+    type DeployDebOptions,
+    type DeployDebPackageRelationOptions,
+    type DeployDebSigningOptions,
+    type DeployDesktopActionOptions,
+    type DeployDeveloperOptions,
+    type DeployExtraFileOptions,
+    type DeployFileAssociationOptions,
+    type DeployFlatpakOptions,
+    type DeployFlatpakSigningOptions,
+    type DeployFlatpakSourceOptions,
+    type DeployNodeOptions,
+    type DeployOptions,
+    type DeployPackageRelationOptions,
+    type DeployRelationsOptions,
+    type DeployReleaseOptions,
+    type DeployRpmOptions,
+    type DeployRpmSigningOptions,
+    type DeployScreenshotOptions,
+    type DeployScriptsOptions,
+    type DeploySigningOptions,
+    type DeployToolsOptions,
+} from "./deploy.ts";
+export { type ConfigLoader, type LoadConfigOptions, type LoadedConfig, loadConfig } from "./loader.ts";

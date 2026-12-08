@@ -1,21 +1,15 @@
-import type { Plugin } from "vite";
-import { isRecord } from "@gtkx/utils";
+import type { Plugin, Rollup } from "vite";
+import { type NodePath, parseSync, traverse } from "@babel/core";
 import { isBuiltin } from "node:module";
-import { posix } from "node:path";
-import { parseSync } from "vite";
+import { posix, relative } from "node:path";
 
-type AstNode = Record<string, unknown>;
+type BindingKind = "factory" | "module" | "require";
 
-type Bindings = {
-    declarations: Map<string, number>;
-    factories: Set<string>;
-    requires: Set<string>;
-    urls: Set<string>;
-};
+type Scope = NodePath["scope"];
+
+type ResolvedBinding = NonNullable<ReturnType<Scope["getBinding"]>>;
 
 type Scan = {
-    bindings: Bindings;
-    calls: AstNode[];
     sources: string[];
 };
 
@@ -27,268 +21,227 @@ type Chunk = {
 const REQUIRE_FACTORY = "createRequire";
 const REQUIRE_BINDING = "require";
 const RESOLVE_PROPERTY = "resolve";
-const MODULE_BUILTIN = "node:module";
+const MODULE_BUILTINS = new Set(["module", "node:module"]);
 const OUTPUT_DIRECTORY = ".";
 const RELATIVE_SPECIFIER = /^\.\.?(?:\/|$)/;
-const DECLARATION_KEYS = ["id", "local", "param", "params"];
 
-const SOURCE_STATEMENTS = new Set([
-    "ExportAllDeclaration",
-    "ExportNamedDeclaration",
-    "ImportDeclaration",
-    "ImportExpression",
-]);
-
-const isAstNode = (value: unknown): value is AstNode => isRecord(value) && typeof value.type === "string";
-const nodeType = (node: AstNode): string => (typeof node.type === "string" ? node.type : "");
-
-const nodeName = (node: AstNode | null): string | null =>
-    node !== null && typeof node.name === "string" ? node.name : null;
-
-const childNode = (node: AstNode, key: string): AstNode | null => {
-    const value = node[key];
-
-    return isAstNode(value) ? value : null;
-};
-
-const childNodes = (node: AstNode, key: string): AstNode[] => {
-    const value = node[key];
-
-    if (!Array.isArray(value)) {
-        return [];
-    }
-
-    const entries: unknown[] = value;
-
-    return entries.filter(isAstNode);
-};
-
-const childValues = (value: unknown): unknown[] => {
-    if (Array.isArray(value)) {
-        const entries: unknown[] = value;
-
-        return entries;
-    }
-
-    if (!isAstNode(value)) {
-        return [];
-    }
-
-    return Object.values(value).filter((child) => typeof child === "object" && child !== null);
-};
-
-const visitNode = (value: unknown, visit: (node: AstNode) => void): void => {
-    if (isAstNode(value)) {
-        visit(value);
-    }
-};
-
-const walk = (root: unknown, visit: (node: AstNode) => void): void => {
-    const stack: unknown[] = [root];
-
-    while (stack.length > 0) {
-        const current = stack.pop();
-        visitNode(current, visit);
-
-        for (const value of childValues(current)) {
-            stack.push(value);
-        }
-    }
-};
-
-const countName = (declarations: Map<string, number>, node: AstNode): void => {
-    const name = nodeName(node);
-
-    if (name !== null) {
-        declarations.set(name, (declarations.get(name) ?? 0) + 1);
-    }
-};
-
-const countDeclarations = (node: AstNode, declarations: Map<string, number>): void => {
-    for (const key of DECLARATION_KEYS) {
-        walk(node[key], (declared) => {
-            countName(declarations, declared);
-        });
-    }
-};
-
-const isUnshadowed = (name: string, bindings: Bindings): boolean => (bindings.declarations.get(name) ?? 0) <= 1;
-
-const templateString = (node: AstNode): string | null => {
-    if (childNodes(node, "expressions").length > 0) {
+const importedName = (path: NodePath): string | null => {
+    if (!path.isImportSpecifier()) {
         return null;
     }
 
-    const [quasi] = childNodes(node, "quasis");
-    const value = quasi === undefined ? null : quasi.value;
+    const { imported } = path.node;
 
-    return isRecord(value) && typeof value.cooked === "string" ? value.cooked : null;
+    return imported.type === "Identifier" ? imported.name : imported.value;
 };
 
-const literalString = (node: AstNode | null): string | null => {
-    if (node === null) {
+const importKind = (path: NodePath): BindingKind | null => {
+    const declaration = path.parentPath;
+
+    if (!declaration?.isImportDeclaration() || !MODULE_BUILTINS.has(declaration.node.source.value)) {
         return null;
     }
 
-    if (nodeType(node) === "Literal") {
-        return typeof node.value === "string" ? node.value : null;
+    if (importedName(path) === REQUIRE_FACTORY) {
+        return "factory";
     }
 
-    return nodeType(node) === "TemplateLiteral" ? templateString(node) : null;
+    return path.isImportNamespaceSpecifier() || path.isImportDefaultSpecifier() ? "module" : null;
 };
 
-const isMetaUrl = (node: AstNode, bindings: Bindings): boolean => {
-    if (nodeType(node) === "MemberExpression") {
-        const object = childNode(node, "object");
-
-        return object !== null && nodeType(object) === "MetaProperty";
+const memberName = (path: NodePath): string | null => {
+    if (!path.isMemberExpression()) {
+        return null;
     }
 
-    const name = nodeName(node);
+    const property = path.get("property");
 
-    return name !== null && bindings.urls.has(name) && isUnshadowed(name, bindings);
+    if (path.node.computed) {
+        return property.isStringLiteral() ? property.node.value : null;
+    }
+
+    return property.isIdentifier() ? property.node.name : null;
 };
 
-const hasMetaUrl = (node: AstNode, bindings: Bindings): boolean =>
-    childNodes(node, "arguments").some((argument) => isMetaUrl(argument, bindings));
+const isImportMeta = (path: NodePath): boolean =>
+    path.isMetaProperty() && path.node.meta.name === "import" && path.node.property.name === "meta";
 
-const isRequireName = (name: string | null, bindings: Bindings): boolean =>
-    name !== null && (name === REQUIRE_BINDING || bindings.requires.has(name)) && isUnshadowed(name, bindings);
+const bindingKind = (binding: ResolvedBinding, seen: Set<ResolvedBinding>): BindingKind | null => {
+    if (seen.has(binding)) {
+        return null;
+    }
 
-const isFactoryName = (name: string | null, bindings: Bindings): boolean =>
-    name !== null && (name === REQUIRE_FACTORY || bindings.factories.has(name)) && isUnshadowed(name, bindings);
+    const next = new Set(seen).add(binding);
+    const imported = importKind(binding.path);
 
-const isRequireFactory = (node: AstNode, bindings: Bindings): boolean => {
-    if (nodeType(node) !== "CallExpression") {
+    if (imported !== null) {
+        return imported;
+    }
+
+    if (!binding.path.isVariableDeclarator()) {
+        return null;
+    }
+
+    const initializer = binding.path.get("init");
+
+    return initializer.isExpression() ? expressionKind(initializer, next) : null;
+};
+
+const nameKind = (scope: Scope, name: string, seen: Set<ResolvedBinding>): BindingKind | null => {
+    const binding = scope.getBinding(name);
+
+    if (binding !== undefined) {
+        return bindingKind(binding, seen);
+    }
+
+    if (name === REQUIRE_FACTORY) {
+        return "factory";
+    }
+
+    return name === REQUIRE_BINDING ? "require" : null;
+};
+
+const isModuleExpression = (path: NodePath, seen: Set<ResolvedBinding>): boolean => {
+    if (path.isIdentifier()) {
+        return nameKind(path.scope, path.node.name, seen) === "module";
+    }
+
+    if (!path.isCallExpression()) {
         return false;
     }
 
-    return isFactoryName(nodeName(childNode(node, "callee")), bindings) || hasMetaUrl(node, bindings);
+    const [source] = path.get("arguments");
+    const callee = path.get("callee");
+    const sourceName = source === undefined ? null : literalString(source);
+
+    return sourceName !== null && MODULE_BUILTINS.has(sourceName) && isRequireExpression(callee, seen);
 };
 
-const isResolveTarget = (object: AstNode, bindings: Bindings): boolean =>
-    nodeType(object) === "MetaProperty" ||
-    isRequireName(nodeName(object), bindings) ||
-    isRequireFactory(object, bindings);
+const isFactoryExpression = (path: NodePath, seen: Set<ResolvedBinding>): boolean => {
+    if (path.isIdentifier()) {
+        return nameKind(path.scope, path.node.name, seen) === "factory";
+    }
 
-const isResolveMember = (callee: AstNode, bindings: Bindings): boolean => {
-    if (nodeType(callee) !== "MemberExpression" || callee.computed === true) {
+    if (!path.isMemberExpression() || memberName(path) !== REQUIRE_FACTORY) {
         return false;
     }
 
-    if (nodeName(childNode(callee, "property")) !== RESOLVE_PROPERTY) {
+    return isModuleExpression(path.get("object"), seen);
+};
+
+const isRequireFactoryCall = (path: NodePath, seen: Set<ResolvedBinding>): boolean => {
+    if (!path.isCallExpression()) {
         return false;
     }
 
-    const object = childNode(callee, "object");
+    const callee = path.get("callee");
 
-    return object !== null && isResolveTarget(object, bindings);
+    return isFactoryExpression(callee, seen);
 };
 
-const isResolvingCall = (call: AstNode, bindings: Bindings): boolean => {
-    if (hasMetaUrl(call, bindings)) {
-        return true;
+const expressionKind = (path: NodePath, seen: Set<ResolvedBinding>): BindingKind | null => {
+    if (path.isIdentifier()) {
+        return nameKind(path.scope, path.node.name, seen);
     }
 
-    const callee = childNode(call, "callee");
+    if (isFactoryExpression(path, seen)) {
+        return "factory";
+    }
 
-    if (callee === null) {
+    if (isModuleExpression(path, seen)) {
+        return "module";
+    }
+
+    return isRequireFactoryCall(path, seen) ? "require" : null;
+};
+
+const isRequireExpression = (path: NodePath, seen: Set<ResolvedBinding> = new Set()): boolean =>
+    isRequireFactoryCall(path, seen) ||
+    (path.isIdentifier() && nameKind(path.scope, path.node.name, seen) === "require");
+
+const isResolveMember = (path: NodePath): boolean => {
+    if (!path.isMemberExpression() || memberName(path) !== RESOLVE_PROPERTY) {
         return false;
     }
 
-    return (
-        isRequireName(nodeName(callee), bindings) ||
-        isRequireFactory(callee, bindings) ||
-        isResolveMember(callee, bindings)
-    );
+    const object = path.get("object");
+
+    return isImportMeta(object) || isRequireExpression(object);
 };
 
-const collectFactories = (node: AstNode, bindings: Bindings): void => {
-    if (literalString(childNode(node, "source")) !== MODULE_BUILTIN) {
-        return;
+const isResolvingCall = (path: NodePath): boolean => {
+    if (!path.isCallExpression()) {
+        return false;
     }
 
-    for (const specifier of childNodes(node, "specifiers")) {
-        const local = nodeName(childNode(specifier, "local"));
+    const callee = path.get("callee");
 
-        if (local !== null && nodeName(childNode(specifier, "imported")) === REQUIRE_FACTORY) {
-            bindings.factories.add(local);
-        }
-    }
+    return isRequireExpression(callee) || isResolveMember(callee);
 };
 
-const collectBinding = (node: AstNode, bindings: Bindings): void => {
-    const name = nodeName(childNode(node, "id"));
-    const init = childNode(node, "init");
-
-    if (name === null || init === null) {
-        return;
+const literalString = (path: NodePath): string | null => {
+    if (path.isStringLiteral()) {
+        return path.node.value;
     }
 
-    if (isMetaUrl(init, bindings)) {
-        bindings.urls.add(name);
+    if (!path.isTemplateLiteral() || path.node.expressions.length > 0) {
+        return null;
     }
 
-    if (isRequireFactory(init, bindings)) {
-        bindings.requires.add(name);
-    }
+    return path.node.quasis[0]?.value.cooked ?? null;
 };
 
-const hasStringArgument = (call: AstNode): boolean =>
-    childNodes(call, "arguments").some((argument) => literalString(argument) !== null);
-
-const collectSource = (scan: Scan, node: AstNode, type: string): void => {
-    if (!SOURCE_STATEMENTS.has(type)) {
-        return;
-    }
-
-    const source = literalString(childNode(node, "source"));
-
+const collectSource = (scan: Scan, source: string | null): void => {
     if (source !== null) {
         scan.sources.push(source);
     }
 };
 
-const collectCall = (scan: Scan, node: AstNode, type: string): void => {
-    if (type === "CallExpression" && hasStringArgument(node)) {
-        scan.calls.push(node);
-    }
-};
-
-const scanNode = (scan: Scan, node: AstNode): void => {
-    const type = nodeType(node);
-    countDeclarations(node, scan.bindings.declarations);
-
-    if (type === "ImportDeclaration") {
-        collectFactories(node, scan.bindings);
-    } else if (type === "VariableDeclarator") {
-        collectBinding(node, scan.bindings);
+const collectCallSources = (scan: Scan, path: NodePath): void => {
+    if (!isResolvingCall(path) || !path.isCallExpression()) {
+        return;
     }
 
-    collectSource(scan, node, type);
-    collectCall(scan, node, type);
+    for (const argument of path.get("arguments")) {
+        collectSource(scan, literalString(argument));
+    }
 };
 
 const scanChunk = (chunk: Chunk): Scan => {
-    const scan: Scan = {
-        bindings: { declarations: new Map(), factories: new Set(), requires: new Set(), urls: new Set() },
-        calls: [],
-        sources: [],
-    };
+    const scan: Scan = { sources: [] };
+    const ast = parseSync(chunk.code, {
+        ast: true,
+        babelrc: false,
+        configFile: false,
+        filename: chunk.fileName,
+        parserOpts: { createImportExpressions: true },
+        sourceType: "module",
+    });
 
-    walk(parseSync(chunk.fileName, chunk.code).program, (node) => {
-        scanNode(scan, node);
+    if (ast === null) {
+        throw new Error(`Cannot inspect ${chunk.fileName}`);
+    }
+
+    traverse(ast, {
+        CallExpression: (path) => {
+            collectCallSources(scan, path);
+        },
+        ExportAllDeclaration: (path) => {
+            collectSource(scan, path.node.source.value);
+        },
+        ExportNamedDeclaration: (path) => {
+            collectSource(scan, path.node.source?.value ?? null);
+        },
+        ImportDeclaration: (path) => {
+            collectSource(scan, path.node.source.value);
+        },
+        ImportExpression: (path) => {
+            collectSource(scan, literalString(path.get("source")));
+        },
     });
 
     return scan;
 };
-
-const callSpecifiers = (scan: Scan): string[] =>
-    scan.calls
-        .filter((call) => isResolvingCall(call, scan.bindings))
-        .flatMap((call) => childNodes(call, "arguments"))
-        .map((argument) => literalString(argument))
-        .filter((specifier) => specifier !== null);
 
 const isReachable = (specifier: string, directory: string, emitted: Set<string>): boolean => {
     if (isBuiltin(specifier)) {
@@ -305,21 +258,57 @@ const isReachable = (specifier: string, directory: string, emitted: Set<string>)
 };
 
 const unreachableSpecifiers = (chunk: Chunk, emitted: Set<string>): string[] => {
-    const scan = scanChunk(chunk);
     const directory = posix.dirname(chunk.fileName);
 
-    return new Set([...scan.sources, ...callSpecifiers(scan)])
+    return new Set(scanChunk(chunk).sources)
         .values()
         .filter((specifier) => !isReachable(specifier, directory, emitted))
         .toArray()
         .toSorted((left, right) => left.localeCompare(right));
 };
 
-const assertSelfContained = (chunk: Chunk, emitted: Set<string>): void => {
+type UnresolvedImport = {
+    importer: string;
+    specifier: string;
+};
+
+const findUnresolvedImport = async (
+    ctx: Rollup.PluginContext,
+    moduleIds: string[],
+    specifiers: string[],
+): Promise<UnresolvedImport | null> => {
+    for (const importer of moduleIds) {
+        const info = ctx.getModuleInfo(importer);
+        const imported = [...(info?.importedIds ?? []), ...(info?.dynamicallyImportedIds ?? [])];
+
+        for (const specifier of imported.filter((id) => specifiers.includes(id))) {
+            if ((await ctx.resolve(specifier, importer)) === null) {
+                return { importer, specifier };
+            }
+        }
+    }
+
+    return null;
+};
+
+const assertSelfContained = async (
+    ctx: Rollup.PluginContext,
+    root: string,
+    chunk: Rollup.OutputChunk,
+    emitted: Set<string>,
+): Promise<void> => {
     const specifiers = unreachableSpecifiers(chunk, emitted);
 
     if (specifiers.length === 0) {
         return;
+    }
+
+    const unresolved = await findUnresolvedImport(ctx, chunk.moduleIds, specifiers);
+
+    if (unresolved !== null) {
+        throw new Error(
+            `${relative(root, unresolved.importer)} imports ${unresolved.specifier}, which cannot be resolved. Install the package that provides it or correct the import.`,
+        );
     }
 
     throw new Error(
@@ -332,17 +321,17 @@ const assertSelfContained = (chunk: Chunk, emitted: Set<string>): void => {
     );
 };
 
-function gtkxSelfContained(): Plugin {
+function gtkxSelfContained(root: string): Plugin {
     return {
         name: "gtkx:self-contained",
         apply: "build",
 
-        generateBundle(_options, bundle) {
+        async generateBundle(_options, bundle) {
             const emitted = new Set(Object.keys(bundle));
 
             for (const output of Object.values(bundle)) {
                 if (output.type === "chunk") {
-                    assertSelfContained({ fileName: output.fileName, code: output.code }, emitted);
+                    await assertSelfContained(this, root, output, emitted);
                 }
             }
         },

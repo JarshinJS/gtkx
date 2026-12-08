@@ -6,7 +6,7 @@ import * as GObject from "@gtkx/gi/gobject";
 import { ParamFlags, paramSpecInt } from "@gtkx/gi/gobject";
 import * as Gtk from "@gtkx/gi/gtk";
 import * as GtkSource from "@gtkx/gi/gtksource";
-import { AdwToggle, AdwToggleGroup } from "@gtkx/jsx/adw";
+import { AdwTabPage, AdwTabView, AdwToggle, AdwToggleGroup } from "@gtkx/jsx/adw";
 import {
     GtkAdjustment,
     GtkBox,
@@ -20,18 +20,20 @@ import {
     GtkShortcut,
     GtkShortcutController,
     GtkSpinButton,
+    GtkStack,
+    GtkStackPage,
     GtkSwitch,
     GtkText,
     GtkTextBuffer,
     GtkTextView,
 } from "@gtkx/jsx/gtk";
 import { GtkSourceView } from "@gtkx/jsx/gtksource";
-import { createPortal } from "@gtkx/react";
-import { createElementComponent } from "@gtkx/react/config";
+import { createElementComponent, createPortal } from "@gtkx/react";
 import { registerClass } from "@gtkx/runtime";
 import { act, render, screen, userEvent, waitFor } from "@gtkx/testing";
 import { createRef, useLayoutEffect, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
+import { recordCalls } from "../helpers/record-calls.js";
 
 type SnippetView = {
     view: GtkSource.View;
@@ -50,7 +52,7 @@ type BeaconProps = {
     ref?: Ref<InstanceType<typeof BeaconLabel>>;
     label?: string;
     onFlipped?: () => void;
-    onDataChanged?: (payload: string) => void;
+    onDataChanged?: (payload: string, self: InstanceType<typeof BeaconLabel>) => void;
     onActivateLink?: (uri: string) => boolean;
 };
 
@@ -87,6 +89,18 @@ type BufferProbeProps = {
     onNotifyCursorPosition?: ComponentProps<typeof GtkTextBuffer>["onNotifyCursorPosition"];
 };
 
+type TabsProbeProps = {
+    titles: string[];
+    viewRef?: Ref<Adw.TabView>;
+    onNotifySelectedPage?: ComponentProps<typeof AdwTabView>["onNotifySelectedPage"];
+};
+
+type StackProbeProps = {
+    names: string[];
+    visibleChildName?: string;
+    onNotifyVisibleChildName?: ComponentProps<typeof GtkStack>["onNotifyVisibleChildName"];
+};
+
 type ProbeProps = {
     tree: Gtk.TreeListModel;
     log: string[];
@@ -96,8 +110,6 @@ type ProbeProps = {
 const FALSE = 0;
 const INPUT_ERROR = -1;
 const ROOT_NAMES = ["first", "second"];
-const portalTarget = new Gtk.Box();
-const handlePortalToggled = vi.fn();
 const DewPointProbe = createElementComponent<DewPointProps>("GtkxDewPointLabel");
 
 const BeaconLabel = registerClass(class Beacon extends Gtk.Label {}, {
@@ -112,11 +124,16 @@ const BeaconLabel = registerClass(class Beacon extends Gtk.Label {}, {
 const BeaconProbe = createElementComponent<BeaconProps>("GtkxBeaconLabel");
 const Level2Probe = createElementComponent<Level2Props>("GtkxLevel2Label");
 
-const makeAdjustment = () => Gtk.Adjustment.new(0, 0, 1000, 1, 10, 0);
-
 const renderSpinButton = async (onInput?: ComponentProps<typeof GtkSpinButton>["onInput"]): Promise<Gtk.SpinButton> => {
     const spinRef = createRef<Gtk.SpinButton>();
-    await render(<GtkSpinButton ref={spinRef} adjustment={makeAdjustment()} onInput={onInput} />);
+
+    await render(
+        <GtkSpinButton
+            ref={spinRef}
+            adjustment={<GtkAdjustment value={0} lower={0} upper={1000} stepIncrement={1} pageIncrement={10} />}
+            onInput={onInput}
+        />,
+    );
 
     return spinRef.current as Gtk.SpinButton;
 };
@@ -141,21 +158,17 @@ const renderOverlayWithChild = async (mainLabel: string): Promise<Gtk.Overlay> =
     const overlayRef = createRef<Gtk.Overlay>();
 
     await render(
-        <GtkOverlay ref={overlayRef} widthRequest={200} heightRequest={200}>
+        <GtkOverlay
+            ref={overlayRef}
+            widthRequest={200}
+            heightRequest={200}
+            overlay={<GtkBox name="overlay-child" widthRequest={40} heightRequest={20} />}
+        >
             <GtkLabel>{mainLabel}</GtkLabel>
         </GtkOverlay>,
     );
 
-    const overlay = overlayRef.current as Gtk.Overlay;
-
-    await act(() => {
-        const child = Gtk.Box.new(Gtk.Orientation.HORIZONTAL, 0);
-        child.setName("overlay-child");
-        child.setSizeRequest(40, 20);
-        overlay.addOverlay(child);
-    });
-
-    return overlay;
+    return overlayRef.current as Gtk.Overlay;
 };
 
 const renderSnippetView = async (spec: string, initialText?: string): Promise<SnippetView> => {
@@ -241,6 +254,29 @@ const SpinProbe = ({ value, hasAdjustment = true, onNotifyValue, onNotifyText }:
     />
 );
 
+const TabsProbe = ({ titles, viewRef, onNotifySelectedPage }: TabsProbeProps) => (
+    <AdwTabView ref={viewRef} onNotifySelectedPage={onNotifySelectedPage}>
+        {titles.map((title) => (
+            <AdwTabPage key={title} title={title}>
+                <GtkLabel>{title}</GtkLabel>
+            </AdwTabPage>
+        ))}
+    </AdwTabView>
+);
+
+const StackProbe = ({ names, visibleChildName, onNotifyVisibleChildName }: StackProbeProps) => (
+    <GtkStack visibleChildName={visibleChildName} onNotifyVisibleChildName={onNotifyVisibleChildName}>
+        {names.map((name) => (
+            <GtkStackPage key={name} name={name}>
+                <GtkLabel>{name}</GtkLabel>
+            </GtkStackPage>
+        ))}
+    </GtkStack>
+);
+
+const pageTitles = (calls: [Adw.TabPage | null, Adw.TabView][]): (string | null)[] =>
+    calls.map(([page]) => page?.getTitle() ?? null);
+
 const ToggleProbe = ({ activeName, onNotifyActive, onNotifyActiveName }: ToggleProbeProps) => (
     <AdwToggleGroup activeName={activeName} onNotifyActive={onNotifyActive} onNotifyActiveName={onNotifyActiveName}>
         <AdwToggle name="one" label="one" />
@@ -248,8 +284,16 @@ const ToggleProbe = ({ activeName, onNotifyActive, onNotifyActiveName }: ToggleP
     </AdwToggleGroup>
 );
 
-const PortalHost = ({ isActive }: { isActive: boolean }) =>
-    createPortal(<GtkCheckButton active={isActive} onToggled={handlePortalToggled} />, portalTarget);
+const PortalHost = ({ isActive, onToggled }: { isActive: boolean; onToggled: () => void }) => {
+    const [target, setTarget] = useState<Gtk.Box | null>(null);
+
+    return (
+        <>
+            <GtkBox ref={setTarget} />
+            {target && createPortal(<GtkCheckButton active={isActive} onToggled={onToggled} />, target)}
+        </>
+    );
+};
 
 class DewPointLabel extends Gtk.Label {
     declare dewPoint: number;
@@ -299,6 +343,31 @@ describe("signal out-parameters - GtkSpinButton::input (pure out)", () => {
 });
 
 describe("signal inout-parameters - GtkEditable::insert-text", () => {
+    it("allows JSX observers to leave the insertion position unchanged", async () => {
+        const entryRef = createRef<Gtk.Entry>();
+        const received: unknown[][] = [];
+        await render(
+            <GtkEntry
+                ref={entryRef}
+                onInsertText={(...args) => {
+                    received.push(args);
+                }}
+            />,
+        );
+        const entry = entryRef.current;
+
+        if (entry === null) {
+            throw new Error("Entry was not mounted");
+        }
+
+        await act(() => entry.setText("hello"));
+        expect(entry).toHaveDisplayValue("hello");
+        await act(() => entry.insertText("!", 1, 2));
+
+        expect(received.at(-1)).toEqual(["!", 1, 2, entry]);
+        expect(entry).toHaveDisplayValue("he!llo");
+    });
+
     it("seeds the handler with the incoming position read from the inout pointer", async () => {
         const text = await renderText();
         const seenPositions: number[] = [];
@@ -323,12 +392,40 @@ describe("signal inout-parameters - GtkEditable::insert-text", () => {
     });
 });
 
+describe("signal arguments - GtkEditable::delete-text", () => {
+    it("passes deletion positions before the JSX emitter instance", async () => {
+        const entryRef = createRef<Gtk.Entry>();
+        const received: unknown[][] = [];
+        await render(
+            <GtkEntry
+                ref={entryRef}
+                text="hello"
+                onDeleteText={(...args) => {
+                    received.push(args);
+                }}
+            />,
+        );
+        const entry = entryRef.current;
+
+        if (entry === null) {
+            throw new Error("Entry was not mounted");
+        }
+
+        await act(() => entry.deleteText(1, 4));
+
+        expect(received).toEqual([[1, 4, entry]]);
+        expect(entry).toHaveDisplayValue("ho");
+    });
+});
+
 describe("signal out-parameters - GtkOverlay::get-child-position (caller-allocated out)", () => {
     it("writes a handler's returned GdkRectangle tuple back through the caller-allocated boxed", async () => {
         const overlay = await renderOverlayWithChild("Main Content");
         const child = screen.getByName("overlay-child");
+        const childPositions = recordCalls<[Gtk.Widget, Gdk.Rectangle]>();
 
-        const handleGetChildPosition = vi.fn((_widget: Gtk.Widget, allocation: Gdk.Rectangle) => {
+        const hasChildPosition = (widget: Gtk.Widget, allocation: Gdk.Rectangle): boolean => {
+            childPositions(widget, allocation);
             expect(allocation).toBeInstanceOf(Gdk.Rectangle);
             allocation.x = 11;
             allocation.y = 22;
@@ -336,11 +433,11 @@ describe("signal out-parameters - GtkOverlay::get-child-position (caller-allocat
             allocation.height = 44;
 
             return true;
-        });
+        };
 
-        overlay.connect("get-child-position", handleGetChildPosition);
+        overlay.connect("get-child-position", hasChildPosition);
         const [handled, allocation] = overlay.emit("get-child-position", child);
-        expect(handleGetChildPosition).toHaveBeenCalled();
+        expect(childPositions.calls.length).toBeGreaterThan(0);
         expect(handled).toBe(true);
         expect([allocation.x, allocation.y, allocation.width, allocation.height]).toEqual([11, 22, 33, 44]);
     });
@@ -413,7 +510,7 @@ describe("signal emit() - boxed inout-parameter (GtkSource.View::push-snippet)",
     });
 });
 
-describe("signal connect()/emit() - notify::<property> detailed signal (1)", () => {
+describe("signal connect()/emit() - notify::<property> detailed signal", () => {
     it("fires a notify::<property> handler only when that property changes", async () => {
         const labelRef = createRef<Gtk.Label>();
 
@@ -424,21 +521,19 @@ describe("signal connect()/emit() - notify::<property> detailed signal (1)", () 
         );
 
         const label = labelRef.current as Gtk.Label;
-        const onLabelNotify = vi.fn();
+        const onLabelNotify = recordCalls();
         label.connect("notify::label", onLabelNotify);
         label.setLabel("changed");
 
         await waitFor(() => {
-            expect(onLabelNotify).toHaveBeenCalledTimes(1);
+            expect(onLabelNotify.calls).toHaveLength(1);
         });
 
-        onLabelNotify.mockClear();
+        onLabelNotify.calls.length = 0;
         label.setXalign(1);
-        expect(onLabelNotify).not.toHaveBeenCalled();
+        expect(onLabelNotify.calls).toEqual([]);
     });
-});
 
-describe("signal connect()/emit() - notify::<property> detailed signal (2)", () => {
     it("routes a typed emit('notify::<property>', pspec) to the detailed handler", async () => {
         const labelRef = createRef<Gtk.Label>();
         await render(<GtkLabel ref={labelRef}>initial</GtkLabel>);
@@ -461,13 +556,13 @@ describe("signal connect()/emit() - notify::<property> detailed signal (2)", () 
             throw new Error("expected the notify handler to capture a ParamSpec");
         }
 
-        const onLabelEmit = vi.fn();
-        const onOtherEmit = vi.fn();
+        const onLabelEmit = recordCalls();
+        const onOtherEmit = recordCalls();
         label.connect("notify::label", onLabelEmit);
         label.connect("notify::xalign", onOtherEmit);
         label.emit("notify::label", pspec);
-        expect(onLabelEmit).toHaveBeenCalledTimes(1);
-        expect(onOtherEmit).not.toHaveBeenCalled();
+        expect(onLabelEmit.calls).toHaveLength(1);
+        expect(onOtherEmit.calls).toEqual([]);
     });
 });
 
@@ -493,145 +588,221 @@ describe("reentrant signal commits", () => {
     });
 });
 
-describe("user event signals (1)", () => {
+describe("user event signals", () => {
     it("suppresses onChanged while a commit writes text, then delivers user edits", async () => {
-        const handleChanged = vi.fn();
+        const handleChanged = recordCalls();
         const { rerender } = await render(<GtkEntry text="first" onChanged={handleChanged} />);
         await rerender(<GtkEntry text="second" onChanged={handleChanged} />);
-        expect(handleChanged).not.toHaveBeenCalled();
+        expect(handleChanged.calls).toEqual([]);
         const entry = await screen.findByRole(Gtk.AccessibleRole.TEXT_BOX);
         await userEvent.type(entry, "!");
 
         await waitFor(() => {
-            expect(handleChanged).toHaveBeenCalled();
+            expect(handleChanged.calls.length).toBeGreaterThan(0);
         });
     });
 
     it("suppresses the notify of the property a commit writes, then delivers user changes", async () => {
-        const handleNotifyActive = vi.fn();
+        const handleNotifyActive = recordCalls<[boolean | null, Gtk.Switch]>();
         const { rerender } = await render(<GtkSwitch active={false} onNotifyActive={handleNotifyActive} />);
         await rerender(<GtkSwitch active onNotifyActive={handleNotifyActive} />);
-        expect(handleNotifyActive).not.toHaveBeenCalled();
+        expect(handleNotifyActive.calls).toEqual([]);
         const switchWidget = await screen.findByRole(Gtk.AccessibleRole.SWITCH);
         await userEvent.click(switchWidget);
 
         await waitFor(() => {
-            expect(handleNotifyActive).toHaveBeenCalledWith(false, expect.any(Gtk.Switch));
+            expect(handleNotifyActive.calls).toContainEqual([false, expect.any(Gtk.Switch)]);
         });
     });
 
     it("suppresses a blockable signal inside a portal while the owning root commits", async () => {
-        const { rerender } = await render(<PortalHost isActive={false} />);
-        handlePortalToggled.mockClear();
-        await rerender(<PortalHost isActive />);
-        expect(handlePortalToggled).not.toHaveBeenCalled();
+        const handlePortalToggled = recordCalls();
+        const { rerender } = await render(<PortalHost isActive={false} onToggled={handlePortalToggled} />);
+        const button = screen.getByRole(Gtk.AccessibleRole.CHECKBOX);
+        expect(button).not.toBeChecked();
+        await rerender(<PortalHost isActive onToggled={handlePortalToggled} />);
+        expect(screen.getByRole(Gtk.AccessibleRole.CHECKBOX)).toBe(button);
+        expect(button).toBeChecked();
+        expect(handlePortalToggled.calls).toEqual([]);
+        await userEvent.click(button);
+        expect(button).not.toBeChecked();
+        expect(handlePortalToggled.calls).toHaveLength(1);
     });
 
     it("delivers lifecycle signals emitted by the commit itself", async () => {
-        const handleMap = vi.fn();
-        const handleRealize = vi.fn();
+        const handleMap = recordCalls();
+        const handleRealize = recordCalls();
         await render(<GtkEntry onMap={handleMap} onRealize={handleRealize} />);
 
         await waitFor(() => {
-            expect(handleMap).toHaveBeenCalled();
-            expect(handleRealize).toHaveBeenCalled();
+            expect(handleMap.calls.length).toBeGreaterThan(0);
+            expect(handleRealize.calls.length).toBeGreaterThan(0);
         });
     });
-});
 
-describe("user event signals (2)", () => {
     it("delivers the notify of a property the widget changes in reaction to a commit write", async () => {
-        const handlers = { onNotifyText: vi.fn(), onNotifyCursorPosition: vi.fn() };
+        const handlers = {
+            onNotifyText: recordCalls(),
+            onNotifyCursorPosition: recordCalls<[number | null, Gtk.TextBuffer]>(),
+        };
         const { rerender } = await render(<BufferProbe text="first" {...handlers} />);
-        handlers.onNotifyText.mockClear();
-        handlers.onNotifyCursorPosition.mockClear();
+        handlers.onNotifyText.calls.length = 0;
+        handlers.onNotifyCursorPosition.calls.length = 0;
         await rerender(<BufferProbe text="a longer second line" {...handlers} />);
 
         await waitFor(() => {
-            expect(handlers.onNotifyCursorPosition).toHaveBeenCalledWith(20, expect.any(Gtk.TextBuffer));
+            expect(handlers.onNotifyCursorPosition.calls).toContainEqual([20, expect.any(Gtk.TextBuffer)]);
         });
 
-        expect(handlers.onNotifyText).not.toHaveBeenCalled();
+        expect(handlers.onNotifyText.calls).toEqual([]);
     });
 
     it("delivers the notify of a property a deferred prop write changes", async () => {
-        const handlers = { onNotifyActive: vi.fn(), onNotifyActiveName: vi.fn() };
+        const handlers = {
+            onNotifyActive: recordCalls<[number | null, Adw.ToggleGroup]>(),
+            onNotifyActiveName: recordCalls(),
+        };
         const { rerender } = await render(<ToggleProbe activeName="one" {...handlers} />);
-        handlers.onNotifyActive.mockClear();
-        handlers.onNotifyActiveName.mockClear();
+        handlers.onNotifyActive.calls.length = 0;
+        handlers.onNotifyActiveName.calls.length = 0;
         await rerender(<ToggleProbe activeName="two" {...handlers} />);
 
         await waitFor(() => {
-            expect(handlers.onNotifyActive).toHaveBeenCalledWith(1, expect.any(Adw.ToggleGroup));
+            expect(handlers.onNotifyActive.calls).toContainEqual([1, expect.any(Adw.ToggleGroup)]);
         });
 
-        expect(handlers.onNotifyActiveName).not.toHaveBeenCalled();
+        expect(handlers.onNotifyActiveName.calls).toEqual([]);
     });
 
     it("delivers a delegate's notify of a property the commit did not write", async () => {
-        const handlers = { onNotifyText: vi.fn(), onNotifyBufferText: vi.fn(), onNotifyLength: vi.fn() };
+        const handlers = {
+            onNotifyText: recordCalls(),
+            onNotifyBufferText: recordCalls(),
+            onNotifyLength: recordCalls<[number | null, Gtk.EntryBuffer]>(),
+        };
         const { rerender } = await render(<EntryProbe text="first" {...handlers} />);
-        handlers.onNotifyText.mockClear();
-        handlers.onNotifyBufferText.mockClear();
-        handlers.onNotifyLength.mockClear();
+        handlers.onNotifyText.calls.length = 0;
+        handlers.onNotifyBufferText.calls.length = 0;
+        handlers.onNotifyLength.calls.length = 0;
         await rerender(<EntryProbe text="a much longer second" {...handlers} />);
 
         await waitFor(() => {
-            expect(handlers.onNotifyLength).toHaveBeenCalledWith(20, expect.any(Gtk.EntryBuffer));
+            expect(handlers.onNotifyLength.calls).toContainEqual([20, expect.any(Gtk.EntryBuffer)]);
         });
 
-        expect(handlers.onNotifyText).not.toHaveBeenCalled();
-        expect(handlers.onNotifyBufferText).not.toHaveBeenCalled();
+        expect(handlers.onNotifyText.calls).toEqual([]);
+        expect(handlers.onNotifyBufferText.calls).toEqual([]);
     });
 
     it("tells a bare onNotify about the reacting property and not about the written one", async () => {
-        const handleNotify = vi.fn<(pspec: GObject.ParamSpec, self: Gtk.TextBuffer) => void>();
+        const handleNotify = recordCalls<[GObject.ParamSpec, Gtk.TextBuffer]>();
         const { rerender } = await render(<BufferProbe text="first" onNotify={handleNotify} />);
-        handleNotify.mockClear();
+        handleNotify.calls.length = 0;
         await rerender(<BufferProbe text="second" onNotify={handleNotify} />);
-        const notified = handleNotify.mock.calls.map(([pspec]) => pspec.getName());
+        const notified = handleNotify.calls.map(([pspec]) => pspec.getName());
         expect(notified).toContain("cursor-position");
         expect(notified).not.toContain("text");
     });
-});
 
-describe("user event signals (3)", () => {
     it("suppresses a delegate's notify of the property a commit writes", async () => {
-        const handlers = { onNotifyValue: vi.fn(), onNotifyText: vi.fn() };
+        const handlers = { onNotifyValue: recordCalls(), onNotifyText: recordCalls() };
         const { rerender } = await render(<SpinProbe value={10} {...handlers} />);
-        handlers.onNotifyValue.mockClear();
-        handlers.onNotifyText.mockClear();
+        handlers.onNotifyValue.calls.length = 0;
+        handlers.onNotifyText.calls.length = 0;
         await rerender(<SpinProbe value={42} {...handlers} />);
 
         await waitFor(() => {
-            expect(handlers.onNotifyText).toHaveBeenCalled();
+            expect(handlers.onNotifyText.calls.length).toBeGreaterThan(0);
         });
 
-        expect(handlers.onNotifyValue).not.toHaveBeenCalled();
+        expect(handlers.onNotifyValue.calls).toEqual([]);
     });
 
-    it("suppresses every notify while a commit attaches a child", async () => {
-        const handleValue = vi.fn();
+    it("does not echo a value the commit writes through a delegate while it attaches a child", async () => {
+        const handleValue = recordCalls();
         await render(<SpinProbe value={30} onNotifyValue={handleValue} />);
-        expect(handleValue).not.toHaveBeenCalled();
+        await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+        expect(handleValue.calls).toEqual([]);
     });
 
-    it("suppresses every notify while a commit detaches a child", async () => {
-        const handleValue = vi.fn();
+    it("delivers the notify of a property a commit changes by detaching a child", async () => {
+        const handleValue = recordCalls<[number | null, Gtk.SpinButton]>();
         const { rerender } = await render(<SpinProbe value={30} onNotifyValue={handleValue} />);
-        handleValue.mockClear();
         await rerender(<SpinProbe value={30} hasAdjustment={false} onNotifyValue={handleValue} />);
-        expect(handleValue).not.toHaveBeenCalled();
+
+        await waitFor(() => {
+            expect(handleValue.calls).toEqual([[0, expect.any(Gtk.SpinButton)]]);
+        });
+    });
+
+    it("does not report a property a child attach notifies without changing it", async () => {
+        const handleValue = recordCalls();
+        await render(<SpinProbe value={0} onNotifyValue={handleValue} />);
+        await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+        expect(handleValue.calls).toEqual([]);
+    });
+
+    it("tells a tab view's selection handler about the first page it mounts with", async () => {
+        const handleSelected = recordCalls<[Adw.TabPage | null, Adw.TabView]>();
+        await render(<TabsProbe titles={["one"]} onNotifySelectedPage={handleSelected} />);
+
+        await waitFor(() => {
+            expect(pageTitles(handleSelected.calls)).toEqual(["one"]);
+        });
+    });
+
+    it("tells a tab view's selection handler about the neighbour selected after removing the selected page", async () => {
+        const handleSelected = recordCalls<[Adw.TabPage | null, Adw.TabView]>();
+        const viewRef = createRef<Adw.TabView>();
+        const { rerender } = await render(
+            <TabsProbe titles={["one", "two", "three"]} viewRef={viewRef} onNotifySelectedPage={handleSelected} />,
+        );
+
+        await act(() => {
+            viewRef.current?.setSelectedPage(viewRef.current.getNthPage(1));
+        });
+
+        await waitFor(() => {
+            expect(pageTitles(handleSelected.calls).at(-1)).toBe("two");
+        });
+
+        handleSelected.calls.length = 0;
+        await rerender(<TabsProbe titles={["one", "three"]} viewRef={viewRef} onNotifySelectedPage={handleSelected} />);
+
+        await waitFor(() => {
+            expect(pageTitles(handleSelected.calls)).toEqual(["three"]);
+        });
+
+        expect(viewRef.current?.getSelectedPage()?.getTitle()).toBe("three");
+    });
+
+    it("does not echo a value the same commit writes after a child attach changed it", async () => {
+        const handleName = recordCalls();
+        const { rerender } = await render(
+            <StackProbe names={["a", "b"]} visibleChildName="b" onNotifyVisibleChildName={handleName} />,
+        );
+        await rerender(
+            <StackProbe names={["a", "b", "c"]} visibleChildName="c" onNotifyVisibleChildName={handleName} />,
+        );
+        await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+        expect(handleName.calls).toEqual([]);
+    });
+
+    it("does not report the first page a controlled stack mounts on when the app asked for it", async () => {
+        const handleName = recordCalls();
+        await render(<StackProbe names={["a", "b"]} visibleChildName="a" onNotifyVisibleChildName={handleName} />);
+        await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+        expect(handleName.calls).toEqual([]);
     });
 
     it("suppresses the notify of a written property whose prop name is not already camelCase", async () => {
-        const handlers = { onNotify: vi.fn(), onNotifyDewPoint: vi.fn() };
+        const handlers = { onNotify: recordCalls(), onNotifyDewPoint: recordCalls() };
         const { rerender } = await render(<DewPointProbe dew-point={1} {...handlers} />);
-        handlers.onNotify.mockClear();
-        handlers.onNotifyDewPoint.mockClear();
+        handlers.onNotify.calls.length = 0;
+        handlers.onNotifyDewPoint.calls.length = 0;
         await rerender(<DewPointProbe dew-point={2} {...handlers} />);
-        expect(handlers.onNotify).not.toHaveBeenCalled();
-        expect(handlers.onNotifyDewPoint).not.toHaveBeenCalled();
+        expect(handlers.onNotify.calls).toEqual([]);
+        expect(handlers.onNotifyDewPoint.calls).toEqual([]);
     });
 
     it("keeps delivering notify after a commit throws while attaching a child", async () => {
@@ -643,35 +814,35 @@ describe("user event signals (3)", () => {
             ),
         ).rejects.toThrow();
 
-        const handleText = vi.fn();
+        const handleText = recordCalls();
         const { rerender } = await render(<SpinProbe value={10} onNotifyText={handleText} />);
-        handleText.mockClear();
+        handleText.calls.length = 0;
         await rerender(<SpinProbe value={42} onNotifyText={handleText} />);
 
         await waitFor(() => {
-            expect(handleText).toHaveBeenCalled();
+            expect(handleText.calls.length).toBeGreaterThan(0);
         });
     });
 });
 
 describe("handler props - a property name codegen escaped", () => {
     it("connects the notify handler of an escaped property name", async () => {
-        const handleNotify = vi.fn();
+        const handleNotify = recordCalls();
         const shortcutRef = createRef<Gtk.Shortcut>();
 
         await render(
             <GtkLabel
-                controllers={(
+                controllers={
                     <GtkShortcutController
-                        shortcuts={(
+                        shortcuts={
                             <GtkShortcut
                                 ref={shortcutRef}
                                 arguments_={GLib.Variant.newString("one")}
                                 onNotifyArguments_={handleNotify}
                             />
-                        )}
+                        }
                     />
-                )}
+                }
             >
                 shortcut host
             </GtkLabel>,
@@ -682,14 +853,14 @@ describe("handler props - a property name codegen escaped", () => {
         });
 
         await waitFor(() => {
-            expect(handleNotify).toHaveBeenCalled();
+            expect(handleNotify.calls.length).toBeGreaterThan(0);
         });
     });
 });
 
 describe("handler props - a signal only the registered type carries", () => {
     it("connects a handler prop to a signal the class declared", async () => {
-        const handleFlipped = vi.fn();
+        const handleFlipped = recordCalls();
         const beaconRef = createRef<InstanceType<typeof BeaconLabel>>();
         await render(<BeaconProbe ref={beaconRef} label="beacon" onFlipped={handleFlipped} />);
         expect(beaconRef.current).toBeInstanceOf(BeaconLabel);
@@ -698,11 +869,11 @@ describe("handler props - a signal only the registered type carries", () => {
             beaconRef.current?.emit("flipped");
         });
 
-        expect(handleFlipped).toHaveBeenCalled();
+        expect(handleFlipped.calls.length).toBeGreaterThan(0);
     });
 
     it("reads a multi-word handler prop as the dashed signal the class declared", async () => {
-        const handleDataChanged = vi.fn();
+        const handleDataChanged = recordCalls<[string, InstanceType<typeof BeaconLabel>]>();
         const beaconRef = createRef<InstanceType<typeof BeaconLabel>>();
         await render(<BeaconProbe ref={beaconRef} label="beacon" onDataChanged={handleDataChanged} />);
 
@@ -710,11 +881,11 @@ describe("handler props - a signal only the registered type carries", () => {
             beaconRef.current?.emit("data-changed", "payload");
         });
 
-        expect(handleDataChanged).toHaveBeenCalledWith("payload", beaconRef.current);
+        expect(handleDataChanged.calls).toContainEqual(["payload", beaconRef.current]);
     });
 
     it("connects a declared signal whose handler prop only arrives on a later render", async () => {
-        const handleFlipped = vi.fn();
+        const handleFlipped = recordCalls();
         const beaconRef = createRef<InstanceType<typeof BeaconLabel>>();
         const { rerender } = await render(<BeaconProbe ref={beaconRef} label="beacon" />);
         await rerender(<BeaconProbe ref={beaconRef} label="beacon" onFlipped={handleFlipped} />);
@@ -723,33 +894,40 @@ describe("handler props - a signal only the registered type carries", () => {
             beaconRef.current?.emit("flipped");
         });
 
-        expect(handleFlipped).toHaveBeenCalled();
+        expect(handleFlipped.calls.length).toBeGreaterThan(0);
     });
 
     it("still connects a signal the registered class inherits", async () => {
-        const handleActivateLink = vi.fn(() => true);
+        const activateLinks = recordCalls<[string]>();
+        const shouldActivateLink = (uri: string): boolean => {
+            activateLinks(uri);
+
+            return true;
+        };
         const beaconRef = createRef<InstanceType<typeof BeaconLabel>>();
-        await render(<BeaconProbe ref={beaconRef} label="beacon" onActivateLink={handleActivateLink} />);
+        await render(<BeaconProbe ref={beaconRef} label="beacon" onActivateLink={shouldActivateLink} />);
 
         await act(() => {
             beaconRef.current?.emit("activate-link", "https://gtkx.dev");
         });
 
-        expect(handleActivateLink).toHaveBeenCalled();
+        expect(activateLinks.calls.length).toBeGreaterThan(0);
     });
 
     it("throws for a handler prop naming no signal of the element", async () => {
-        await expect(render(<BeaconProbe {...{ onDataChangd: vi.fn() }} label="beacon" />)).rejects.toThrow();
+        await expect(render(<BeaconProbe {...{ onDataChangd: recordCalls() }} label="beacon" />)).rejects.toThrow();
     });
 
     it("throws for a handler prop whose signal name is not a valid one", async () => {
-        await expect(render(<BeaconProbe {...{ "onFlipped.twice": vi.fn() }} label="beacon" />)).rejects.toThrow();
+        await expect(
+            render(<BeaconProbe {...{ "onFlipped.twice": recordCalls() }} label="beacon" />),
+        ).rejects.toThrow();
     });
 });
 
 describe("user event signals (digit boundaries)", () => {
     it("connects a handler prop naming a signal whose word starts with a digit", async () => {
-        const handleLevel = vi.fn();
+        const handleLevel = recordCalls();
         const beaconRef = createRef<InstanceType<typeof BeaconLabel>>();
         await render(<BeaconProbe {...{ onLevel2Changed: handleLevel }} ref={beaconRef} label="beacon" />);
 
@@ -757,13 +935,13 @@ describe("user event signals (digit boundaries)", () => {
             beaconRef.current?.emit("level-2-changed", "up");
         });
 
-        expect(handleLevel).toHaveBeenCalledTimes(1);
+        expect(handleLevel.calls).toHaveLength(1);
     });
 });
 
 describe("user event signals (registered digit properties)", () => {
     it("notifies an onNotify handler for a property the accessor cannot spell", async () => {
-        const handleNotify = vi.fn();
+        const handleNotify = recordCalls();
         const labelRef = createRef<Level2Label>();
         await render(<Level2Probe ref={labelRef} level2Depth={1} onNotifyLevel2Depth={handleNotify} />);
 
@@ -773,6 +951,6 @@ describe("user event signals (registered digit properties)", () => {
             }
         });
 
-        expect(handleNotify).toHaveBeenCalled();
+        expect(handleNotify.calls.length).toBeGreaterThan(0);
     });
 });

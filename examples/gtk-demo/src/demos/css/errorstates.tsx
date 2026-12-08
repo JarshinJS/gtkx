@@ -3,6 +3,7 @@ import * as Gtk from "@gtkx/gi/gtk";
 import { AdwDialog, AdwHeaderBar, AdwToolbarView } from "@gtkx/jsx/adw";
 import {
     GtkAdjustment,
+    GtkCallbackAction,
     GtkEntry,
     GtkGrid,
     GtkGridLayoutChild,
@@ -10,6 +11,7 @@ import {
     GtkScale,
     GtkShortcut,
     GtkShortcutController,
+    GtkShortcutTrigger,
     GtkSwitch,
 } from "@gtkx/jsx/gtk";
 import { type ReactNode, useState } from "react";
@@ -75,10 +77,8 @@ const errorstatesDemo: Demo = {
     id: "errorstates",
     title: "Error States",
     description:
-        "GtkLabel and GtkEntry can indicate errors if you set the .error style class on them.\n\n" +
-        "This examples shows how this can be used in a dialog for input validation.\n\n" +
-        "It also shows how pass callbacks and objects to GtkBuilder with GtkBuilderScope and " +
-        "gtk_builder_expose_object().",
+        "GtkLabel and GtkEntry can indicate validation errors through the error CSS class.\n\n" +
+        "This demo applies it to several fields controlled through JSX in a dialog.",
     keywords: [],
     component: ErrorstatesDemo,
     sourceCode,
@@ -126,6 +126,7 @@ const syncModeStateForLevel = ({ modeSwitch, value, setShowError }: LevelStateAr
         setShowError(false);
         modeSwitch.setState(true);
     } else if (isSwitchState && value <= 50) {
+        setShowError(true);
         modeSwitch.setState(false);
     }
 };
@@ -281,21 +282,25 @@ const ModeSwitchRow = ({ state, onStateSet }: ModeSwitchRowProps) => {
                     accessibleInvalid={showError ? Gtk.AccessibleInvalidState.TRUE : Gtk.AccessibleInvalidState.FALSE}
                     accessibleErrorMessage={showError && errorLabel ? [errorLabel] : undefined}
                     onStateSet={onStateSet}
-                    controllers={(
+                    controllers={
                         <GtkShortcutController
                             scope={Gtk.ShortcutScope.MANAGED}
-                            shortcuts={(
+                            shortcuts={
                                 <GtkShortcut
-                                    trigger={Gtk.ShortcutTrigger.parseString("<Control>m")}
-                                    action={Gtk.CallbackAction.new(() => {
-                                        modeSwitch?.activate();
+                                    trigger={<GtkShortcutTrigger accelerator="<Control>m" />}
+                                    action={
+                                        <GtkCallbackAction
+                                            callback={() => {
+                                                modeSwitch?.activate();
 
-                                        return true;
-                                    })}
+                                                return true;
+                                            }}
+                                        />
+                                    }
                                 />
-                            )}
+                            }
                         />
-                    )}
+                    }
                 />
             </GtkGridLayoutChild>
             {showError && <ModeErrorLabel setErrorLabel={setErrorLabel} />}
@@ -309,7 +314,7 @@ function ErrorstatesDemo({ onClose }: DemoProps) {
 
     return (
         <AdwDialog onClosed={() => onClose?.()} title="Error States" canClose followsContentSize>
-            <AdwToolbarView topBar={<AdwHeaderBar />}>
+            <AdwToolbarView top={<AdwHeaderBar />}>
                 <GtkGrid
                     rowSpacing={10}
                     columnSpacing={10}

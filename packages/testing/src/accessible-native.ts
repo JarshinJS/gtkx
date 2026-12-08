@@ -11,7 +11,7 @@ type PropertyReader = (accessible: Gtk.Accessible, property: Gtk.AccessiblePrope
 type NativeCall = (...inputs: unknown[]) => unknown;
 type CheckArg = typeof DOUBLE_ARG | typeof INT_ARG | typeof OBJECT_ARG | typeof STRING_ARG;
 
-const LIB = "libgtk-4.so.1";
+const GTK_LIB = "libgtk-4.so.1";
 const MAX_RELATION_TARGETS = 8;
 const relationBindings: Map<number, CheckRelation> = new Map();
 
@@ -109,7 +109,7 @@ const checkPropertyDouble = buildAccessibleCheck(CHECK_PROPERTY, [DOUBLE_ARG]) a
 const checkPropertyString = buildAccessibleCheck(CHECK_PROPERTY, [STRING_ARG]) as CheckString;
 
 function buildAccessibleCheck(symbol: string, varargs: CheckArg[]): NativeCall {
-    return t.fn(LIB, symbol, {
+    return t.fn(GTK_LIB, symbol, {
         args: [OBJECT_ARG, INT_ARG, ...varargs],
         returns: t.string("full"),
         fixedArgCount: 2,
@@ -168,33 +168,69 @@ const findRelationSize = (
     return 0;
 };
 
-const possibleTargets = (relation: Gtk.AccessibleRelation, candidates: Gtk.Accessible[]): Gtk.Accessible[] => {
+type RelationScan = { size: number; targets: Gtk.Accessible[] };
+
+const unseen = function* <T>(items: Iterable<T>, seen: Set<T>): Generator<T> {
+    for (const item of items) {
+        if (seen.has(item)) {
+            continue;
+        }
+
+        seen.add(item);
+        yield item;
+    }
+};
+
+const possibleTargets = (relation: Gtk.AccessibleRelation, candidates: Iterable<Gtk.Accessible>): Gtk.Accessible[] => {
     const reverse = REVERSE_RELATIONS[relation];
 
     if (reverse === undefined) {
-        return candidates;
+        return [...candidates];
     }
 
-    return candidates.filter((candidate) => Gtk.testAccessibleHasRelation(candidate, reverse));
+    return [...candidates].filter((candidate) => Gtk.testAccessibleHasRelation(candidate, reverse));
 };
+
+const scanRelationTier = (
+    accessible: Gtk.Accessible,
+    relation: Gtk.AccessibleRelation,
+    candidates: Gtk.Accessible[],
+    scan: RelationScan,
+): RelationScan => {
+    const size = scan.size > 0 ? scan.size : findRelationSize(accessible, relation, candidates);
+
+    if (size === 0) {
+        return scan;
+    }
+
+    const found = candidates.filter((candidate) => isRelationExactly(accessible, relation, candidate, size));
+
+    return { size, targets: [...scan.targets, ...found] };
+};
+
+const isRelationComplete = (scan: RelationScan): boolean => scan.size > 0 && scan.targets.length >= scan.size;
 
 const readAccessibleRelation = (
     accessible: Gtk.Accessible,
     relation: Gtk.AccessibleRelation,
-    pool: Gtk.Accessible[],
+    tiers: Iterable<Iterable<Gtk.Accessible>>,
 ): Gtk.Accessible[] => {
     if (!Gtk.testAccessibleHasRelation(accessible, relation)) {
         return [];
     }
 
-    const candidates = possibleTargets(relation, pool);
-    const size = findRelationSize(accessible, relation, candidates);
+    const seen: Set<Gtk.Accessible> = new Set();
+    let scan: RelationScan = { size: 0, targets: [] };
 
-    if (size === 0) {
-        return [];
+    for (const tier of tiers) {
+        scan = scanRelationTier(accessible, relation, possibleTargets(relation, unseen(tier, seen)), scan);
+
+        if (isRelationComplete(scan)) {
+            break;
+        }
     }
 
-    return candidates.filter((candidate) => isRelationExactly(accessible, relation, candidate, size));
+    return scan.targets;
 };
 
 const memberOfDomain = (check: CheckInt, handle: unknown, attribute: number, domain: number[]): number | null => {
@@ -287,8 +323,8 @@ const isAccessibleNumberMatch = (
 
 const tokenReaderFor =
     (domain: number[]): PropertyReader =>
-        (accessible, property) =>
-            readAccessibleToken(accessible, property, domain);
+    (accessible, property) =>
+        readAccessibleToken(accessible, property, domain);
 
 const propertyReaderFor = (property: Gtk.AccessibleProperty): PropertyReader => {
     const domain = TOKEN_DOMAINS[property];

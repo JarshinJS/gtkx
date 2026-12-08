@@ -2,12 +2,14 @@ import { sanitizeTypeIdentifier, sourceStringLiteral } from "@gtkx/utils";
 import type { GirClass } from "../../gir/class.js";
 import type { GirProperty } from "../../gir/property.js";
 import type { ModuleContext } from "../../writer/context.js";
-import { reservedSignalMemberRename, resolvePrerequisiteReference } from "../../analysis/inheritance.js";
+import { resolvePrerequisiteReference } from "../../analysis/inheritance.js";
 import { omittedTypeRef, prerequisiteConflicts } from "../../analysis/interface-conflicts.js";
+import { isEmittableProperty } from "../../analysis/property-admission.js";
 import { resolveClassOrInterface, resolveInterfaces } from "../../gir/ancestry.js";
 import { isEmittableEntity } from "../../gir/emittable.js";
+import { declaredTypeNames, type GirNamespace, namespaceDirectory } from "../../gir/namespace.js";
 import { renderJsDoc } from "../../writer/doc.js";
-import { renderBlock, renderBraced, renderBracedOrEmpty } from "../../writer/emit.js";
+import { privateName, renderBlock, renderBraced, renderBracedOrEmpty } from "../../writer/emit.js";
 import {
     type Callables,
     dedupeCallables,
@@ -18,24 +20,25 @@ import {
     isEmittableCallable,
     renderClassInstanceMember,
     renderInstanceMethodSignature,
+    renderShadowingClassInstanceMember,
     renderStaticHead,
 } from "./callables.js";
 import { annotationSpec, getDoc } from "./doc-spec.js";
+import { appendElementMetadata } from "./element-metadata.js";
+import { declareFoldedClass } from "./folded.js";
 import { gtypeMemberDeclaration, renderSourceGtype } from "./gtype-binding.js";
 import { methodExportName } from "./method.js";
+import { nativeIdentityMember } from "./native-instance.js";
+import { interfaceExtension } from "./overrides.js";
+import { renderInterfacePropertyDeclarations } from "./properties.js";
 import {
     type PropertyAccessorArgs,
     renderPropertyAccessor,
     renderPropertyAccessorSignature,
 } from "./property-accessor.js";
 import { appendInterfaceRegistration } from "./registration.js";
-import { renderSignalDeclarations, renderSignalMembers } from "./signal.js";
-import {
-    hasCallableVfuncSlots,
-    renderVfuncMembers,
-    renderVfuncMetadata,
-    type VfuncMemberMode,
-} from "./vtable.js";
+import { renderSignalDeclarations, renderSignalMembers, renderSignalRegistration } from "./signal.js";
+import { hasCallableVfuncSlots, renderVfuncMembers, renderVfuncMetadata, type VfuncMemberMode } from "./vtable.js";
 
 type InterfaceMemberRenderers = {
     renderMethod: InstanceMemberRenderer;
@@ -44,7 +47,6 @@ type InterfaceMemberRenderers = {
 
 type MethodMemberOptions = {
     context: ModuleContext;
-    className: string;
     scope: InstanceScope;
     callables: Callables;
     renderers: InterfaceMemberRenderers;
@@ -89,8 +91,35 @@ const generateInterface = (context: ModuleContext, iface: GirClass): void => {
     generateBindings(context, callables);
     const gtypeExpr = renderSourceGtype(context, iface);
     const implRef = appendInterfaceTypes(context, iface, className, callables) ?? "unknown";
+
+    for (const declaration of renderInterfacePropertyDeclarations(context, iface, className)) {
+        context.declare(declaration);
+    }
+
+    if (gtypeExpr !== undefined) {
+        declareInterface(context, { iface, className, callables, gtypeExpr, implRef });
+
+        return;
+    }
+
     const classCode = renderInterfaceClass(context, { iface, className, callables, gtypeExpr, implRef });
-    context.declare({ name: className, code: classCode, owner: iface.name });
+    context.declare({ name: className, code: `${getDoc(iface)}${classCode}`, owner: iface.name });
+
+    for (const declaration of renderSignalDeclarations(context, iface, className, true)) {
+        context.declare(declaration);
+    }
+
+    context.declare({
+        name: makerName(className),
+        code: renderInterfaceMaker(context, iface, className, callables),
+    });
+};
+
+const declareInterface = (
+    context: ModuleContext,
+    options: Omit<InterfaceClassOptions, "gtypeExpr"> & { gtypeExpr: string },
+): void => {
+    const { iface, className, callables } = options;
 
     for (const declaration of renderSignalDeclarations(context, iface, className, true)) {
         context.declare(declaration);
@@ -101,21 +130,48 @@ const generateInterface = (context: ModuleContext, iface: GirClass): void => {
         code: renderInterfaceMaker(context, iface, className, callables),
     });
 
+    generateFoldedInterface(context, options);
+};
+
+const generateFoldedInterface = (
+    context: ModuleContext,
+    options: Omit<InterfaceClassOptions, "gtypeExpr"> & { gtypeExpr: string },
+): void => {
+    const { iface, className, callables, gtypeExpr, implRef } = options;
+    const localName = privateName(className);
+
     appendInterfaceRegistration(context, {
-        className,
+        className: localName,
         makerName: makerName(className),
         gtypeExpr,
         layout: renderInterfaceLayout(context, iface, callables),
+    });
+
+    appendElementMetadata(context, iface);
+
+    const signalRegistration = renderSignalRegistration(context, iface, localName);
+
+    if (signalRegistration !== undefined) {
+        context.collectRegistration(signalRegistration);
+    }
+
+    const registrations = context.takeRegistrations();
+    const classCode = renderInterfaceClass(context, { iface, className, callables, gtypeExpr, implRef }, localName);
+
+    declareFoldedClass({
+        context,
+        className,
+        doc: getDoc(iface),
+        owner: iface.name,
+        localDeclaration: classCode,
+        registrations,
+        hasInstanceInterface: false,
     });
 };
 
 const makerName = (className: string): string => `make${className}`;
 
-const renderInterfaceLayout = (
-    context: ModuleContext,
-    iface: GirClass,
-    callables: Callables,
-): string | undefined => {
+const renderInterfaceLayout = (context: ModuleContext, iface: GirClass, callables: Callables): string | undefined => {
     const vfuncs = renderVfuncMetadata(context, iface);
     const properties = renderSlotBackedProperties(context, iface, callables);
 
@@ -137,8 +193,6 @@ const renderInterfaceLayout = (
 };
 
 const invokerMembers = (context: ModuleContext, iface: GirClass, callables: Callables): Map<string, string> => {
-    const className = sanitizeTypeIdentifier(iface.name);
-
     const invokers: Set<string> = new Set(
         iface.vfuncs.map((vfunc) => vfunc.invoker).filter((invoker) => invoker !== undefined),
     );
@@ -147,7 +201,7 @@ const invokerMembers = (context: ModuleContext, iface: GirClass, callables: Call
 
     for (const callable of callables.methods) {
         if (invokers.has(callable.name) && isEmittableCallable(context, callable)) {
-            members.set(callable.name, reservedSignalMemberRename(className, callable) ?? methodExportName(callable));
+            members.set(callable.name, methodExportName(callable));
         }
     }
 
@@ -165,10 +219,6 @@ const renderSlotAccessor = (
 };
 
 const renderSlotBackedProperty = (property: GirProperty, members: Map<string, string>): string | undefined => {
-    if (!property.introspectable) {
-        return undefined;
-    }
-
     const fields = [
         renderSlotAccessor("getter", property.getter, members),
         renderSlotAccessor("setter", property.setter, members),
@@ -189,6 +239,7 @@ const renderSlotBackedProperties = (
     const members = invokerMembers(context, iface, callables);
 
     const entries = iface.properties
+        .filter((property) => isEmittableProperty(context.library, property))
         .map((property) => renderSlotBackedProperty(property, members))
         .filter((entry) => entry !== undefined);
 
@@ -203,13 +254,13 @@ const appendInterfaceTypes = (
 ): string | undefined => {
     const typeCode = renderInterfaceType(context, iface, className, callables);
     context.declare({ name: className, code: typeCode, owner: iface.name });
-    const implType = renderInterfaceImplType(context, iface, className);
+    const implName = implTypeName(context.namespace, className);
+    const implType = renderInterfaceImplType(context, iface, className, implName);
 
     if (implType === undefined) {
         return undefined;
     }
 
-    const implName = implTypeName(className);
     context.declare({ name: implName, code: implType, owner: iface.name });
 
     return implName;
@@ -223,14 +274,14 @@ const prerequisiteRef = (context: ModuleContext, iface: GirClass, name: string):
         return undefined;
     }
 
-    return omittedTypeRef(ref, prerequisiteConflicts(context.library, iface, base));
+    return omittedTypeRef(ref, prerequisiteConflicts(context, iface, base));
 };
 
 const rootPrerequisiteRef = (context: ModuleContext, iface: GirClass): string => {
     const ref = context.qualify("GObject", "Object");
     const base = resolveClassOrInterface(context.library, "GObject", "Object");
 
-    return base === undefined ? ref : omittedTypeRef(ref, prerequisiteConflicts(context.library, iface, base));
+    return base === undefined ? ref : omittedTypeRef(ref, prerequisiteConflicts(context, iface, base));
 };
 
 const interfaceTypeExtends = (context: ModuleContext, iface: GirClass): string => {
@@ -254,24 +305,36 @@ const renderInterfaceType = (
     const members = renderInterfaceTypeMembers(context, iface, callables);
 
     return `${getDoc(iface)}${renderBracedOrEmpty(
-        `export interface ${className} extends ${interfaceTypeExtends(context, iface)}`,
+        `export interface ${className} extends ${context.qualify("GObject", "TypeInstance")}, ` +
+            interfaceTypeExtends(context, iface),
         members.join("\n"),
     )}`;
 };
 
-const implTypeName = (className: string): string => `${className}Impl`;
+const implTypeName = (namespace: GirNamespace, className: string): string => {
+    const taken = declaredTypeNames(namespace);
+    let name = `${className}Impl`;
 
-const implTypeNote = (className: string): string =>
+    while (taken.has(name)) {
+        name += "Impl";
+    }
+
+    return name;
+};
+
+const implTypeNote = (className: string, implName: string): string =>
     [
         `Implementer side of \`${className}\`: the vtable slots a class fills to adopt the interface.`,
         "",
-        `Declare it with \`implements ${implTypeName(className)}\` on a class passed to \`registerClass\``,
+        `Declare it with \`implements ${implName}\` on a class passed to \`registerClass\``,
         `with \`${className}\` in \`implements\`. The interface's methods, properties, and signals come from`,
         "GLib dispatch, so they are not part of this type.",
         "",
         "Every slot is optional: an unfilled one keeps whatever the interface installs by default, and a",
         "GIR update can add one. Declaring a slot pins its signature; declaring it as a class field rather",
-        "than a method satisfies this type but never reaches the vtable.",
+        "than a method satisfies this type but never reaches the vtable. A class that fills none of the",
+        `slots, such as one that only overrides the interface's properties, leaves out \`implements ${implName}\`:`,
+        "TypeScript rejects a class that shares no member with a type whose members are all optional.",
     ].join("\n");
 
 const implPrerequisiteRefs = (context: ModuleContext, iface: GirClass): string[] => {
@@ -283,7 +346,7 @@ const implPrerequisiteRefs = (context: ModuleContext, iface: GirClass): string[]
             continue;
         }
 
-        const name = implTypeName(sanitizeTypeIdentifier(prerequisite.klass.name));
+        const name = implTypeName(prerequisite.namespace, sanitizeTypeIdentifier(prerequisite.klass.name));
         refs.push(context.qualify(prerequisite.namespaceName, name));
     }
 
@@ -303,6 +366,7 @@ const renderInterfaceImplType = (
     context: ModuleContext,
     iface: GirClass,
     className: string,
+    implName: string,
 ): string | undefined => {
     const members = interfaceVfuncMembers(context, iface, "requirement");
 
@@ -310,26 +374,29 @@ const renderInterfaceImplType = (
         return undefined;
     }
 
-    return `${renderJsDoc(iface.doc, implTypeNote(className), annotationSpec(iface.annotations))}${renderBracedOrEmpty(
-        `export interface ${implTypeName(className)}${implTypeExtends(context, iface)}`,
+    const doc = renderJsDoc(iface.doc, implTypeNote(className, implName), annotationSpec(iface.annotations));
+
+    const body = renderBracedOrEmpty(
+        `export interface ${implName}${implTypeExtends(context, iface)}`,
         members.join("\n"),
-    )}`;
+    );
+
+    return `${doc}${body}`;
 };
 
 const collectMethodMembers = (options: MethodMemberOptions): string[] => {
-    const { context, className, scope, callables, renderers, claimedNames } = options;
+    const { context, scope, callables, renderers, claimedNames } = options;
     const members: string[] = [];
 
     for (const callable of callables.methods) {
-        const rename = reservedSignalMemberRename(className, callable);
-        const block = renderers.renderMethod(context, callable, scope, rename);
+        const block = renderers.renderMethod(context, callable, scope);
 
         if (block === undefined) {
             continue;
         }
 
         members.push(block);
-        claimedNames.add(rename ?? methodExportName(callable));
+        claimedNames.add(methodExportName(callable));
     }
 
     return members;
@@ -359,13 +426,14 @@ const renderInterfaceMembers = (
     const className = sanitizeTypeIdentifier(iface.name);
     const scope = instanceScope(className, callables);
     const claimedNames: Set<string> = new Set();
-    const methodMembers = collectMethodMembers({ context, className, scope, callables, renderers, claimedNames });
+    const methodMembers = collectMethodMembers({ context, scope, callables, renderers, claimedNames });
     const propertyMembers = collectPropertyMembers({ context, iface, scope, renderers, claimedNames });
 
     return [...methodMembers, ...propertyMembers];
 };
 
 const renderInterfaceTypeMembers = (context: ModuleContext, iface: GirClass, callables: Callables): string[] => [
+    nativeIdentityMember(context, iface.name),
     ...renderInterfaceMembers(context, iface, callables, {
         renderMethod: renderInstanceMethodSignature,
         renderProperty: renderPropertyAccessorSignature,
@@ -373,34 +441,40 @@ const renderInterfaceTypeMembers = (context: ModuleContext, iface: GirClass, cal
     ...interfaceVfuncMembers(context, iface, "signature"),
 ];
 
-const renderInterfaceClass = (context: ModuleContext, options: InterfaceClassOptions): string => {
-    const { iface, className, callables, gtypeExpr, implRef } = options;
+const renderInterfaceClass = (context: ModuleContext, options: InterfaceClassOptions, localName?: string): string => {
+    const { className, callables, gtypeExpr, implRef } = options;
     const members: string[] = [];
 
     if (gtypeExpr !== undefined) {
-        members.push(gtypeMemberDeclaration(context), renderInterfaceHasInstance(context, className, gtypeExpr));
+        members.push(gtypeMemberDeclaration(context));
     }
 
-    members.push(...renderStaticHead(context, callables, className), renderInterfaceBrand(context, implRef));
+    members.push(
+        renderInterfaceGuard(context, className),
+        ...renderStaticHead(context, callables, className),
+        renderInterfaceBrand(context, className, implRef),
+    );
+    const head = localName === undefined ? `export abstract class ${className}` : `abstract class ${localName}`;
 
-    return `${getDoc(iface)}${renderBracedOrEmpty(
-        `export abstract class ${className}`,
-        members.join("\n\n"),
-    )}`;
+    return renderBracedOrEmpty(head, members.join("\n\n"));
 };
 
-const renderInterfaceBrand = (context: ModuleContext, implRef: string): string => {
-    context.addRuntimeTypeImport("Interface");
+const renderInterfaceGuard = (context: ModuleContext, className: string): string => {
+    const qualified = `${context.namespace.name}.${className}`;
 
-    return `${renderJsDoc(undefined, BRAND_NOTE)}declare static __impl__: Interface<${implRef}>["__impl__"];`;
+    const message =
+        `Cannot construct ${qualified} with new: an interface describes what a class implements, ` +
+        "so it has no instances of its own.";
+
+    return renderBlock("constructor()", `throw new globalThis.Error(${sourceStringLiteral(message)});`);
 };
 
-const renderInterfaceHasInstance = (context: ModuleContext, className: string, gtypeExpr: string): string => {
-    context.addRuntimeImport("valueIsA");
+const renderInterfaceBrand = (context: ModuleContext, className: string, implRef: string): string => {
+    const local = context.addRuntimeTypeImport("Interface");
 
-    return renderBlock(
-        `static [Symbol.hasInstance](value: unknown): value is ${className}`,
-        `return valueIsA(value, ${gtypeExpr});`,
+    return (
+        `${renderJsDoc(undefined, BRAND_NOTE)}declare static __impl__: ` +
+        `${local}<${implRef}, ${className}>["__impl__"];`
     );
 };
 
@@ -413,13 +487,34 @@ const renderInterfaceMaker = (
     context.addRuntimeTypeImport("Mixin");
     const members = renderInterfaceInstanceMembers(context, iface, callables);
     const classExpression = renderBracedOrEmpty("class extends Base", members.join("\n\n"));
+    const layer = renderInterfaceExtension(context, className, classExpression);
 
-    return `${getDoc(iface)}export const ${makerName(className)}: Mixin = (Base) =>\n${classExpression};`;
+    return `${getDoc(iface)}export const ${makerName(className)}: Mixin = (Base) =>\n${layer};`;
 };
+
+const renderInterfaceExtension = (context: ModuleContext, className: string, classExpression: string): string => {
+    const extension = interfaceExtension(namespaceDirectory(context.namespace), className);
+
+    if (extension === undefined) {
+        return classExpression;
+    }
+
+    const local = `Override${context.namespace.name}${extension.name.charAt(0).toUpperCase()}${extension.name.slice(1)}`;
+    context.module.imports.addNamed(extension.module, extension.name, false, local);
+
+    return `${local}(${classExpression})`;
+};
+
+const MIXIN_RECEIVER_MEMBERS: Set<string> = new Set(["connect", "emit"]);
+
+const renderMixinInstanceMember: InstanceMemberRenderer = (context, callable, scope) =>
+    MIXIN_RECEIVER_MEMBERS.has(methodExportName(callable))
+        ? renderShadowingClassInstanceMember(context, callable, scope)
+        : renderClassInstanceMember(context, callable, scope);
 
 const renderInterfaceInstanceMembers = (context: ModuleContext, iface: GirClass, callables: Callables): string[] => [
     ...renderInterfaceMembers(context, iface, callables, {
-        renderMethod: renderClassInstanceMember,
+        renderMethod: renderMixinInstanceMember,
         renderProperty: renderPropertyAccessor,
     }),
     ...interfaceVfuncMembers(context, iface, "implementation"),

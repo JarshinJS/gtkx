@@ -1,6 +1,7 @@
 import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { z } from "zod";
+import { z } from "zod";
+import { errorMessage } from "@gtkx/utils";
 import { ProtocolError } from "./protocol/errors.js";
 
 type ToolArgs<Shape extends Record<string, z.ZodType>> = { [K in keyof Shape]: z.output<Shape[K]> };
@@ -12,6 +13,7 @@ type Tool<Shape extends Record<string, z.ZodType> = Record<string, z.ZodType>> =
     kind: ToolKind;
     description: string;
     inputSchema: Shape;
+    isOpenWorld?: boolean;
     handler: (args: ToolArgs<Shape>) => Promise<CallToolResult>;
 };
 
@@ -34,7 +36,7 @@ const errorToResult = (error: unknown): CallToolResult => {
         return textError(hasStringHint(error.data) ? `${error.message}\n${error.data.hint}` : error.message);
     }
 
-    return textError(error instanceof Error ? error.message : String(error));
+    return textError(errorMessage(error));
 };
 
 const runTool = async (
@@ -51,19 +53,21 @@ const runTool = async (
 const defineTool = <Shape extends Record<string, z.ZodType>>(tool: Tool<Shape>): Tool => tool as Tool;
 
 const registerTool = (server: McpServer, tool: Tool): void => {
-    const callback = ((args: ToolArgs<Record<string, z.ZodType>>) =>
-        runTool(tool.handler, args)) as ToolCallback<Record<string, z.ZodType>>;
+    const inputSchema = z.strictObject(tool.inputSchema);
+    const callback = ((args: ToolArgs<Record<string, z.ZodType>>) => runTool(tool.handler, args)) as ToolCallback<
+        typeof inputSchema
+    >;
 
     server.registerTool(
         tool.name,
         {
             description: tool.description,
-            inputSchema: tool.inputSchema,
+            inputSchema,
             annotations: {
                 title: tool.title,
                 readOnlyHint: tool.kind === "readOnly",
                 destructiveHint: tool.kind === "action",
-                openWorldHint: true,
+                openWorldHint: tool.isOpenWorld === true,
             },
         },
         callback,

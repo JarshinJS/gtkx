@@ -15,10 +15,11 @@ type Theme = {
     isDark: boolean;
 };
 
-type OriginalSettingsRef = React.RefObject<{ themeName: string; colorScheme: Adw.ColorScheme } | null>;
+type OriginalSettings = { themeName: string; colorScheme: Adw.ColorScheme; title: string | null };
+type OriginalSettingsRef = React.RefObject<OriginalSettings | null>;
 
 type ThemesControls = {
-    window: React.RefObject<Gtk.Window | null>;
+    window: Gtk.Window | null;
     originalSettingsRef: OriginalSettingsRef;
     fpsRef: React.RefObject<string>;
     setIsRunning: (isRunning: boolean) => void;
@@ -32,7 +33,7 @@ const THEMES: Theme[] = [
     { name: "Adwaita", isDark: false },
     { name: "Adwaita", isDark: true },
     { name: "HighContrast", isDark: false },
-    { name: "HighContrastInverse", isDark: false },
+    { name: "HighContrastInverse", isDark: true },
 ];
 
 const FPS_POLL_MS = 500;
@@ -42,7 +43,7 @@ const themesDemo: Demo = {
     id: "themes",
     title: "Benchmark/Themes",
     description:
-        "This demo continuously switches themes, like some of you.\n\nWarning: This demo involves " +
+        "This demo continuously switches between light, dark, and high-contrast themes.\n\nWarning: It involves " +
         "rapidly flashing changes and may be hazardous to photosensitive viewers.",
     keywords: [],
     component: ThemesDemo,
@@ -52,7 +53,7 @@ const themesDemo: Demo = {
     isResizable: false,
 };
 
-const restoreOriginalSettings = (originalSettingsRef: OriginalSettingsRef) => {
+const restoreOriginalSettings = (originalSettingsRef: OriginalSettingsRef, window: Gtk.Window | null) => {
     const original = originalSettingsRef.current;
     const settings = Gtk.Settings.getDefault();
     const styleManager = Adw.StyleManager.getDefault();
@@ -60,6 +61,7 @@ const restoreOriginalSettings = (originalSettingsRef: OriginalSettingsRef) => {
     if (original && settings) {
         settings.gtkThemeName = original.themeName;
         styleManager.setColorScheme(original.colorScheme);
+        window?.setTitle(original.title);
     }
 };
 
@@ -78,7 +80,7 @@ const applyTheme = (theme: Theme, settings: Gtk.Settings, window: Gtk.Window | n
 };
 
 const applyNextTheme = (
-    window: React.RefObject<Gtk.Window | null>,
+    window: Gtk.Window | null,
     themeIndexRef: React.RefObject<number>,
     frameClock: Gdk.FrameClock,
     fpsRef: React.RefObject<string>,
@@ -92,7 +94,7 @@ const applyNextTheme = (
     const theme = THEMES[themeIndexRef.current % THEMES.length];
 
     if (theme) {
-        applyTheme(theme, settings, window.current);
+        applyTheme(theme, settings, window);
     }
 
     themeIndexRef.current++;
@@ -100,7 +102,7 @@ const applyNextTheme = (
 };
 
 const stopCycling = (controls: ThemesControls): void => {
-    restoreOriginalSettings(controls.originalSettingsRef);
+    restoreOriginalSettings(controls.originalSettingsRef, controls.window);
     controls.setIsRunning(false);
     controls.fpsRef.current = "";
     controls.setFps("");
@@ -125,14 +127,13 @@ const respondToWarning = (controls: ThemesControls, response: string): void => {
         return;
     }
 
-    if (controls.window.current) {
+    if (controls.window) {
         controls.setIsRunning(true);
     }
 };
 
-const ThemesBody = ({ boxRef }: { boxRef: React.RefObject<Gtk.Box | null> }) => (
+const ThemesBody = () => (
     <GtkBox
-        ref={boxRef}
         orientation={Gtk.Orientation.VERTICAL}
         spacing={10}
         marginStart={10}
@@ -168,8 +169,12 @@ const ThemesWarningDialog = ({ onResponse }: { onResponse: (response: string) =>
     />
 );
 
-function useThemesLifecycle(originalSettingsRef: OriginalSettingsRef) {
+function useThemesLifecycle(window: Gtk.Window | null, originalSettingsRef: OriginalSettingsRef) {
     useLayoutEffect(() => {
+        if (window === null) {
+            return;
+        }
+
         const settings = Gtk.Settings.getDefault();
         const styleManager = Adw.StyleManager.getDefault();
 
@@ -177,13 +182,14 @@ function useThemesLifecycle(originalSettingsRef: OriginalSettingsRef) {
             originalSettingsRef.current = {
                 themeName: settings.gtkThemeName,
                 colorScheme: styleManager.getColorScheme(),
+                title: window.getTitle(),
             };
         }
 
         return () => {
-            restoreOriginalSettings(originalSettingsRef);
+            restoreOriginalSettings(originalSettingsRef, null);
         };
-    }, [originalSettingsRef]);
+    }, [window, originalSettingsRef]);
 }
 
 function useFpsPolling(isRunning: boolean, fpsRef: React.RefObject<string>, setFps: (fps: string) => void) {
@@ -203,25 +209,26 @@ function useFpsPolling(isRunning: boolean, fpsRef: React.RefObject<string>, setF
 }
 
 function useFpsAttrs() {
-    return (() => {
+    const [attrs] = useState(() => {
         const attrs = Pango.AttrList.new();
         attrs.insert(Pango.AttrFontFeatures.new("tnum=1"));
 
         return attrs;
-    })();
+    });
+
+    return attrs;
 }
 
-function useThemesCycling(window: React.RefObject<Gtk.Window | null>) {
+function useThemesCycling(window: Gtk.Window | null) {
     const [isRunning, setIsRunning] = useState(false);
     const [fps, setFps] = useState("");
     const [showWarning, setShowWarning] = useState(false);
     const fpsAttrs = useFpsAttrs();
     const themeIndexRef = useRef(0);
-    const boxRef = useRef<Gtk.Box | null>(null);
-    const originalSettingsRef = useRef<{ themeName: string; colorScheme: Adw.ColorScheme } | null>(null);
+    const originalSettingsRef = useRef<OriginalSettings | null>(null);
     const fpsRef = useRef("");
     const controls = { window, originalSettingsRef, fpsRef, setIsRunning, setFps, setShowWarning };
-    useThemesLifecycle(originalSettingsRef);
+    useThemesLifecycle(window, originalSettingsRef);
     useFpsPolling(isRunning, fpsRef, setFps);
 
     useTickCallback(isRunning ? window : null, (_widget, frameClock) => {
@@ -238,7 +245,7 @@ function useThemesCycling(window: React.RefObject<Gtk.Window | null>) {
         respondToWarning(controls, response);
     };
 
-    return { isRunning, fps, showWarning, fpsAttrs, boxRef, handleToggle, handleWarningResponse };
+    return { isRunning, fps, showWarning, fpsAttrs, handleToggle, handleWarningResponse };
 }
 
 function useThemes(): ThemesContextValue {
@@ -263,20 +270,20 @@ function ThemesTitlebar() {
     return (
         <GtkHeaderBar
             name="themes-header"
-            start={(
+            start={
                 <GtkToggleButton
                     label="Cycle"
-                    active={cycling.isRunning}
+                    active={cycling.isRunning || cycling.showWarning}
                     onToggled={(btn) => {
                         cycling.handleToggle(btn.getActive());
                     }}
                 />
-            )}
-            end={(
-                <GtkLabel widthChars={12} attributes={cycling.fpsAttrs}>
+            }
+            end={
+                <GtkLabel accessibleRole={Gtk.AccessibleRole.STATUS} widthChars={12} attributes={cycling.fpsAttrs}>
                     {cycling.fps}
                 </GtkLabel>
-            )}
+            }
         />
     );
 }
@@ -286,7 +293,7 @@ function ThemesDemo() {
 
     return (
         <>
-            <ThemesBody boxRef={cycling.boxRef} />
+            <ThemesBody />
             {cycling.showWarning && <ThemesWarningDialog onResponse={cycling.handleWarningResponse} />}
         </>
     );

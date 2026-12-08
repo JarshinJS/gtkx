@@ -5,124 +5,53 @@
     "type": "module",
     "description": "Marketing site for GTKX: The React framework for Linux.",
     "scripts": {
-        "reference": "typedoc && node scripts/reference-search-exclude.mjs",
+        "reference": "nx run @gtkx/website:reference",
+        "reference-current": "node scripts/references.mjs current",
+        "reference-stable": "node scripts/references.mjs stable",
+        "promote-version": "node scripts/promote-version.mjs",
+        "reference-sync": "node scripts/references.mjs sync",
         "dev": "vitepress dev",
         "build": "vitepress build",
         "preview": "vitepress preview"
     },
     "devDependencies": {
-        "shiki": "^4.4.3",
+        "@gtkx/animated": "workspace:*",
+        "@gtkx/cli": "workspace:*",
+        "@gtkx/components": "workspace:*",
+        "@gtkx/css": "workspace:*",
+        "@gtkx/forms": "workspace:*",
+        "@gtkx/gl": "workspace:*",
+        "@gtkx/i18n": "workspace:*",
+        "@gtkx/navigation": "workspace:*",
+        "@gtkx/storybook": "workspace:*",
+        "@gtkx/testing": "workspace:*",
+        "@react-navigation/core": "^7.25.0",
+        "@types/mdast": "^4.0.4",
+        "@types/write-file-atomic": "^4.0.3",
+        "birpc": "^4.2.0",
+        "chokidar": "^6.0.0",
+        "es-toolkit": "^1.53.2",
+        "mdast-util-from-markdown": "^2.1.0",
+        "mdast-util-frontmatter": "^2.0.1",
+        "mdast-util-to-string": "^4.0.0",
+        "micromark-extension-frontmatter": "^2.0.0",
+        "minisearch": "^7.2.0",
+        "react-error-boundary": "^6.1.6",
+        "shiki": "^4.6.0",
         "typedoc": "^0.28.20",
-        "typedoc-plugin-markdown": "^4.12.0",
-        "typedoc-vitepress-theme": "^1.1.3",
+        "typedoc-plugin-markdown": "^4.14.1",
+        "typedoc-plugin-zod": "^1.4.3",
+        "typedoc-vitepress-theme": "^1.1.4",
         "typescript": "catalog:",
+        "unist-util-visit": "^5.2.0",
         "vite": "catalog:",
-        "vitepress": "^2.0.0-alpha.19",
-        "vue": "^3.5.41"
-    },
-    "nx": {
-        "implicitDependencies": [
-            "@gtkx/animated",
-            "@gtkx/cairo",
-            "@gtkx/cli",
-            "@gtkx/codegen",
-            "@gtkx/components",
-            "@gtkx/config",
-            "@gtkx/css",
-            "@gtkx/gl",
-            "@gtkx/navigation",
-            "@gtkx/react",
-            "@gtkx/runtime",
-            "@gtkx/testing",
-            "@gtkx/vitest"
-        ],
-        "targets": {
-            "build": {
-                "cache": true,
-                "dependsOn": [
-                    "reference"
-                ],
-                "inputs": [
-                    "default",
-                    "^production",
-                    {
-                        "dependentTasksOutputFiles": "**/*.{md,js,d.ts,json}",
-                        "transitive": true
-                    }
-                ],
-                "outputs": [
-                    "{projectRoot}/.vitepress/dist/**"
-                ]
-            },
-            "reference": {
-                "cache": true,
-                "dependsOn": [
-                    "gtkx:codegen",
-                    "@gtkx/animated:build",
-                    "@gtkx/cairo:build",
-                    "@gtkx/cli:build",
-                    "@gtkx/codegen:build",
-                    "@gtkx/components:build",
-                    "@gtkx/config:build",
-                    "@gtkx/css:build",
-                    "@gtkx/gl:build",
-                    "@gtkx/navigation:build",
-                    "@gtkx/react:build",
-                    "@gtkx/runtime:build",
-                    "@gtkx/testing:build",
-                    "@gtkx/vitest:build"
-                ],
-                "inputs": [
-                    "default",
-                    "^production",
-                    "{workspaceRoot}/api.json",
-                    "{workspaceRoot}/packages/eslint/src/api-entrypoints.ts",
-                    {
-                        "dependentTasksOutputFiles": "**/*.{d.ts,d.cts,d.mts}",
-                        "transitive": true
-                    },
-                    {
-                        "externalDependencies": [
-                            "typedoc",
-                            "typedoc-plugin-markdown",
-                            "typedoc-vitepress-theme"
-                        ]
-                    }
-                ],
-                "outputs": [
-                    "{projectRoot}/reference/**"
-                ]
-            },
-            "dev": {
-                "cache": false,
-                "continuous": true,
-                "dependsOn": [
-                    "reference"
-                ]
-            },
-            "preview": {
-                "cache": false,
-                "continuous": true,
-                "dependsOn": [
-                    "build"
-                ]
-            },
-            "lint": {
-                "dependsOn": [
-                    "gtkx:codegen",
-                    "@gtkx/gl:codegen",
-                    "reference"
-                ],
-                "options": {
-                    "cwd": ".",
-                    "command": "eslint {projectRoot}"
-                }
-            },
-            "typecheck": {
-                "dependsOn": [
-                    "reference"
-                ]
-            }
-        }
+        "vitepress": "^2.0.0-alpha.21",
+        "vitepress-plugin-group-icons": "^1.8.2",
+        "vue": "^3.5.47",
+        "vue-tsc": "^3.3.14",
+        "write-file-atomic": "^8.0.0",
+        "yaml": "catalog:",
+        "zod": "catalog:",
+        "zustand": "^5.1.0"
     }
 }

@@ -27,7 +27,10 @@ type T = {
     bigint64: typeof helpers.bigint64T;
     /** Descriptor for a `guint64`, marshalled as a bigint so the full 64-bit range survives. */
     biguint64: typeof helpers.biguint64T;
-    /** Descriptor for a `GType`, marshalled as a bigint and recognized as a GType by GValue conversion. */
+    /**
+     * Descriptor for a `GType`, marshalled as a bigint and recognized as a GType by GValue conversion. Only 0
+     * and the ids of registered types encode; any other value throws.
+     */
     gtype: typeof helpers.gtypeT;
     /** Descriptor for a `gfloat`. */
     float32: typeof helpers.float32T;
@@ -39,27 +42,35 @@ type T = {
     void: typeof helpers.voidT;
     /** Descriptor for a `gunichar`, marshalled as a single-character string or a codepoint number. */
     unichar: typeof helpers.unicharT;
-    /** Descriptor for an opaque `gpointer` argument, taken from a typed array's memory or a numeric address. */
+    /**
+     * Descriptor for an opaque `gpointer` argument. An argument may be a typed array or `DataView`,
+     * whose memory the callee reads and writes for the length of the call; a callback cannot return
+     * one.
+     */
     buffer: typeof helpers.bufferT;
     /**
-     * Builds a descriptor for a C string, whose optional length sizes the caller-allocated buffer
-     * used when the string is passed by reference.
+     * Descriptor for an opaque `gpointer` that changes hands in full. One a call returns stays allocated until it
+     * is passed back; a call that takes one accepts only such a handle and ends it, so passing it again throws.
      */
+    transferredBuffer: typeof helpers.transferredBufferT;
+    /** Builds a C-string descriptor with optional caller-allocated length. */
     string: typeof helpers.stringT;
     /** Builds a descriptor for a `GObject`, wrapped in the class registered for its runtime GType. */
     object: typeof helpers.objectT;
     /** Builds a descriptor for a `GBoxed` value of the named type. */
     boxed: typeof helpers.boxedT;
+    /** Builds a descriptor for a regex match that retains its subject. */
+    matchInfo: typeof helpers.matchInfoT;
     /** Builds a descriptor for a plain C struct. */
     struct: typeof helpers.structT;
     /** Builds a descriptor for a fundamental type whose lifetime is managed by named ref and unref functions. */
     fundamental: typeof helpers.fundamentalT;
-    /** Builds a boxed-resource lease released by the named native `void (owner, value)` function. */
-    lease: typeof helpers.leaseT;
-    /** Builds a native resource released by the named `void (value)` function. */
-    resource: typeof helpers.resourceT;
     /** Wraps a descriptor in a pointer to it, for an output or inout argument. */
     ref: typeof helpers.refT;
+    /** Describes a pointer to a single scalar value. */
+    indirect: typeof helpers.indirectT;
+    /** Describes an integer carried in a pointer word. */
+    pointerValue: typeof helpers.pointerValueT;
     /** Builds a descriptor for a `GHashTable`, marshalled as an array of key/value pairs. */
     hashTable: typeof helpers.hashTableT;
     /** Builds a descriptor for an enumeration, resolving its GType from the named `get_type` function. */
@@ -86,28 +97,15 @@ type T = {
     cursorArray: typeof helpers.cursorArrayT;
     /** Builds a descriptor for a function pointer, marshalling a JavaScript function into a native closure. */
     callback: typeof helpers.callbackT;
-    /**
-     * Binds a native function, wiring up argument directions, `GError` checking, and packing output
-     * arguments into the result.
-     */
+    /** Binds a native function with argument directions, errors, and packed outputs. */
     fn: typeof fn;
-    /**
-     * Binds a struct field at a fixed offset, compiling its descriptor once into an accessor that
-     * reads and writes it.
-     */
+    /** Binds a number, boolean, enum or pointer-free inline record field at a fixed offset. */
     field: typeof field;
-    /**
-     * Binds a struct field whose offset is supplied per access, for walking records stored at a
-     * stride in a buffer.
-     */
+    /** Binds a number, boolean, enum or pointer-free inline record field whose offset is supplied per access. */
     fieldAt: typeof fieldAt;
 };
 
-/**
- * Type descriptor builder: a collection of factory helpers that describe C types for
- * FFI marshalling, plus `bind` to bind a native function and `fn` to describe a
- * function signature.
- */
+/** FFI descriptor factories and native function binders. */
 const t: T = {
     bind,
     int8: helpers.int8T,
@@ -127,14 +125,16 @@ const t: T = {
     void: helpers.voidT,
     unichar: helpers.unicharT,
     buffer: helpers.bufferT,
+    transferredBuffer: helpers.transferredBufferT,
     string: helpers.stringT,
     object: helpers.objectT,
     boxed: helpers.boxedT,
+    matchInfo: helpers.matchInfoT,
     struct: helpers.structT,
     fundamental: helpers.fundamentalT,
-    lease: helpers.leaseT,
-    resource: helpers.resourceT,
     ref: helpers.refT,
+    indirect: helpers.indirectT,
+    pointerValue: helpers.pointerValueT,
     hashTable: helpers.hashTableT,
     enum: helpers.enumT,
     flags: helpers.flagsT,

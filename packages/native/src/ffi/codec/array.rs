@@ -1,13 +1,14 @@
 use std::ffi::CString;
 
 use anyhow::bail;
-pub use container::{ArrayBounds, ArrayKind};
-use container::{ArrayContainer, ArrayContainerCodec, ViewEncoding};
+pub use container::{ArrayBounds, ArrayKind, ElementOwnership};
+use container::{ArrayContainer, ArrayContainerCodec, ArrayRead, ViewEncoding};
 use item::ItemCodec;
+use null_terminated::terminated_ptrs;
 
+use super::bytes::bytes_to_glib_full;
 use super::prelude::*;
-use super::string::str_to_glib_full;
-use crate::ffi::codec::{BigIntCodec, Codec, FloatCodec};
+use crate::ffi::codec::{Codec, FloatCodec};
 use crate::value::TypedView;
 
 mod byte_array;
@@ -25,9 +26,11 @@ mod sized;
 pub struct ArrayCodec {
     pub item_codec: Box<Codec>,
     pub ownership: Ownership,
+    pub(crate) element_ownership: ElementOwnership,
     pub element_size: Option<usize>,
     pub(crate) is_bytes: bool,
     pub(crate) caller_allocated: bool,
+    pub(crate) zero_terminated: bool,
     pub(crate) container: ArrayContainerCodec,
 }
 
@@ -39,57 +42,290 @@ impl ArrayCodec {
         bounds: ArrayBounds,
         element_size: Option<usize>,
         is_bytes: bool,
+        element_ownership: ElementOwnership,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            !is_bytes || ItemCodec::from_codec(&item_codec).is_some_and(ItemCodec::is_byte),
-            "A byte array descriptor needs a u8 item codec, got {item_codec:?}"
+            kind != ArrayKind::Cursor || ownership.is_borrowed(),
+            "A cursor array borrows another argument's buffer and cannot transfer ownership"
         );
+        anyhow::ensure!(
+            !is_bytes || ItemCodec::from_codec(&item_codec).is_some_and(ItemCodec::is_byte),
+            "A byte array descriptor needs a u8 item codec, got {item_codec}"
+        );
+
+        if element_ownership == ElementOwnership::Container {
+            anyhow::ensure!(
+                matches!(kind, ArrayKind::GPtrArray | ArrayKind::GArray),
+                "Container element ownership requires GPtrArray or GArray"
+            );
+            anyhow::ensure!(
+                matches!(
+                    &*item_codec,
+                    Codec::Integer(_) | Codec::BigInt(_) | Codec::Float(_)
+                ) || item_codec.transfer().is_full(),
+                "Container-owned resources require full item ownership"
+            );
+        }
 
         Ok(Self {
             item_codec,
             ownership,
+            element_ownership,
             element_size,
             is_bytes,
             caller_allocated: false,
+            zero_terminated: false,
             container: ArrayContainerCodec::from_kind(kind, bounds)?,
         })
     }
 
+    /// Marks a length-bounded array whose GIR also declares `zero-terminated=1`. The callee takes
+    /// its count from the length argument but may still walk to the terminating zero element, so
+    /// the encoded buffer carries one zero element past the declared length.
+    #[must_use]
+    pub fn zero_terminated(mut self) -> Self {
+        self.zero_terminated = true;
+        self
+    }
+
     /// Marks the array as a caller-allocated out parameter: the runtime allocates the buffer the
-    /// callee fills in, sized as the element stride times the fixed element count.
+    /// callee fills in, using a bounded buffer or an initially empty `GArray`.
     pub fn caller_allocated(mut self) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            self.container.fixed_extent().is_some(),
-            "A caller-allocated array descriptor needs a fixed size"
+            self.container.fixed_extent().is_some()
+                || matches!(self.container, ArrayContainerCodec::Sized(_))
+                || self.is_garray_container(),
+            "A caller-allocated array descriptor needs a fixed size, a capacity or a GArray container"
         );
         self.element_stride()?;
         self.caller_allocated = true;
         Ok(self)
     }
 
-    pub(crate) fn caller_allocation_len(&self) -> anyhow::Result<Option<usize>> {
-        if !self.caller_allocated {
+    pub(crate) fn caller_allocation_len(
+        &self,
+        capacity: Option<usize>,
+    ) -> anyhow::Result<Option<usize>> {
+        if !self.caller_allocated || self.is_garray_container() {
             return Ok(None);
         }
-        let Some(extent) = self.container.fixed_extent() else {
-            bail!("A caller-allocated array descriptor needs a fixed size");
+        let Some(extent) = self.container.fixed_extent().or(capacity) else {
+            bail!("A caller-allocated array requires a capacity");
         };
-        Ok(Some(self.element_stride()? * extent))
+        value::checked_array_length(extent)?;
+        let byte_len = extent
+            .checked_add(usize::from(self.zero_terminated))
+            .and_then(|slots| self.element_stride().ok()?.checked_mul(slots))
+            .ok_or_else(|| anyhow::anyhow!("Caller-allocated array size overflow"))?;
+        value::checked_array_length(byte_len)?;
+        Ok(Some(byte_len))
     }
 
     pub(crate) fn is_length_bounded(&self) -> bool {
         self.container.is_length_bounded()
     }
 
-    pub(crate) fn ptr_array_item(&self) -> Option<Box<Codec>> {
-        matches!(self.container, ArrayContainerCodec::PtrArray(_)).then(|| self.item_codec.clone())
+    pub(crate) fn is_input_only(&self) -> bool {
+        matches!(self.container, ArrayContainerCodec::Input(_))
     }
 
-    fn container_release(&self) -> ffi::ReleaseKind {
-        match &*self.item_codec {
-            Codec::String(item) if item.ownership.is_full() => ffi::ReleaseKind::StrFreeV,
-            _ => ffi::ReleaseKind::GFree,
+    pub(crate) fn has_inline_record_items(&self) -> bool {
+        self.inline_element_size().is_some()
+    }
+
+    pub(crate) fn is_flat_inline_container(&self) -> bool {
+        matches!(
+            self.container,
+            ArrayContainerCodec::NullTerminated(_)
+                | ArrayContainerCodec::Input(_)
+                | ArrayContainerCodec::Sized(_)
+                | ArrayContainerCodec::Fixed(_)
+                | ArrayContainerCodec::Cursor(_)
+        )
+    }
+
+    pub(crate) fn is_garray_container(&self) -> bool {
+        matches!(self.container, ArrayContainerCodec::GArray(_))
+    }
+
+    pub(crate) fn decode_borrowed_with_context<'e>(
+        &self,
+        env: &'e Env,
+        stash: &ffi::Stash,
+        ffi_args: &[ffi::Stash],
+        arg_codecs: &[Codec],
+    ) -> anyhow::Result<Unknown<'e>> {
+        self.container.decode_with_context(
+            self,
+            env,
+            stash,
+            ffi_args,
+            arg_codecs,
+            ArrayRead::Borrowed,
+        )
+    }
+
+    pub(crate) fn ptr_array_item(&self) -> Option<Box<Codec>> {
+        (matches!(self.container, ArrayContainerCodec::PtrArray(_))
+            && self.element_ownership == ElementOwnership::Separate)
+            .then(|| self.item_codec.clone())
+    }
+
+    fn declared_read(&self, ownership: Ownership) -> ArrayRead {
+        match self.element_ownership {
+            ElementOwnership::Separate => ArrayRead::Declared(ownership),
+            ElementOwnership::Container => ArrayRead::Container(ownership),
         }
+    }
+
+    pub(crate) fn replacement_extent(
+        &self,
+        ffi_args: &[ffi::Stash],
+        arg_codecs: &[Codec],
+    ) -> anyhow::Result<Option<usize>> {
+        match &self.container {
+            ArrayContainerCodec::Sized(sized) => sized.extent(ffi_args, arg_codecs).map(Some),
+            _ => Ok(self.container.fixed_extent()),
+        }
+    }
+
+    pub(crate) fn write_value_with_extent(
+        &self,
+        env: Env,
+        slot: ffi::Slot,
+        value: Unknown<'_>,
+        init: SlotInit,
+        old_extent: Option<usize>,
+    ) -> anyhow::Result<Option<ffi::PendingTransfer>> {
+        write_container_value(
+            slot,
+            value,
+            init,
+            self.ownership,
+            "array pointer write",
+            |value| self.encode(&env, value),
+            || self.container_release(old_extent),
+        )
+    }
+
+    fn container_release(
+        &self,
+        old_extent: Option<usize>,
+    ) -> anyhow::Result<impl FnOnce(*mut c_void) + '_> {
+        let release = self.container.release_kind();
+        let release = match (&*self.item_codec, release) {
+            (Codec::Bytes(item), ffi::ReleaseKind::GFree)
+                if item.ownership.is_full()
+                    && matches!(self.container, ArrayContainerCodec::NullTerminated(_)) =>
+            {
+                ffi::ReleaseKind::StrFreeV
+            }
+            _ => release,
+        };
+        let list_elements = match &self.container {
+            ArrayContainerCodec::List(list) => {
+                self.item_codec.owned_release()?.map(|item| (list, item))
+            }
+            _ => None,
+        };
+
+        let terminated_elements =
+            if matches!(self.container, ArrayContainerCodec::NullTerminated(_))
+                && self.inline_element_size().is_none()
+                && self.item_codec.is_handle_backed()
+            {
+                self.item_codec.owned_release()?
+            } else {
+                None
+            };
+
+        let contiguous_elements = if self.inline_element_size().is_none()
+            && matches!(
+                self.container,
+                ArrayContainerCodec::Sized(_) | ArrayContainerCodec::Fixed(_)
+            ) {
+            self.item_codec
+                .owned_release()?
+                .map(|item| {
+                    old_extent.map(|length| (length, item)).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Replacing an owned sized-array field needs its original length"
+                        )
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+
+        let separate_elements = if self.element_ownership == ElementOwnership::Separate
+            && self.inline_element_size().is_none()
+            && matches!(
+                self.container,
+                ArrayContainerCodec::PtrArray(_) | ArrayContainerCodec::GArray(_)
+            ) {
+            self.item_codec.owned_release()?
+        } else {
+            None
+        };
+
+        Ok(move |ptr| {
+            self.release_container_value(
+                ptr,
+                release,
+                contiguous_elements,
+                terminated_elements,
+                list_elements,
+                separate_elements,
+            );
+        })
+    }
+
+    fn release_container_value(
+        &self,
+        ptr: *mut c_void,
+        release: ffi::ReleaseKind,
+        contiguous_elements: Option<(usize, ffi::ReleaseKind)>,
+        terminated_elements: Option<ffi::ReleaseKind>,
+        list_elements: Option<(&list::ListArrayCodec, ffi::ReleaseKind)>,
+        separate_elements: Option<ffi::ReleaseKind>,
+    ) {
+        let container = ffi::PendingTransfer::new(ptr, release);
+        if let Some((length, item)) = contiguous_elements {
+            for index in 0..length {
+                let ptr = unsafe {
+                    ptr.cast::<u8>()
+                        .add(index * size_of::<*mut c_void>())
+                        .cast::<*mut c_void>()
+                        .read_unaligned()
+                };
+                drop(ffi::PendingTransfer::new(ptr, item));
+            }
+        }
+        if let Some(item) = terminated_elements {
+            for ptr in terminated_ptrs(ptr) {
+                drop(ffi::PendingTransfer::new(ptr, item));
+            }
+        }
+        if let Some((list, item)) = list_elements {
+            list.release_items(ptr, item);
+        }
+        if let Some(item) = separate_elements {
+            match &self.container {
+                ArrayContainerCodec::PtrArray(_) => {
+                    for ptr in ptr_array::GPtrArrayCodec::items(ptr) {
+                        drop(ffi::PendingTransfer::new(ptr, item));
+                    }
+                }
+                ArrayContainerCodec::GArray(_) => {
+                    for ptr in garray::GArrayCodec::items(ptr) {
+                        drop(ffi::PendingTransfer::new(ptr, item));
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(container);
     }
 }
 
@@ -100,11 +336,8 @@ pub(super) fn build_js_array<'e>(
     Ok(value::js_array(env, items)?)
 }
 
-pub(super) fn read_string_item(value: Unknown<'_>) -> anyhow::Result<String> {
-    match value.get_type()? {
-        ValueType::String => Ok(value::read_napi::<String>(value)?),
-        other => bail!("Expected a String, got {other:?}"),
-    }
+pub(super) fn read_bytes_item(value: Unknown<'_>) -> anyhow::Result<Vec<u8>> {
+    super::bytes::read_bytes(value)?.ok_or_else(|| anyhow::anyhow!("Expected Uint8Array"))
 }
 
 impl Encoder for ArrayCodec {
@@ -124,7 +357,7 @@ impl Encoder for ArrayCodec {
         if let Some(view) = TypedView::from_unknown(env, value)? {
             return self
                 .container
-                .encode_buffer_view(self, &view, ViewEncoding::Passthrough);
+                .encode_buffer_view(self, &view, ViewEncoding::Lent);
         }
         match value.get_type()? {
             ValueType::Null | ValueType::Undefined => Ok(ffi::Stash::Ptr(std::ptr::null_mut())),
@@ -144,7 +377,8 @@ impl Encoder for ArrayCodec {
 
 impl Decoder for ArrayCodec {
     fn decode_call<'e>(&self, env: &'e Env, stash: &ffi::Stash) -> anyhow::Result<Unknown<'e>> {
-        self.container.decode(self, env, stash, self.ownership)
+        self.container
+            .decode(self, env, stash, self.declared_read(self.ownership))
     }
 
     unsafe fn read_value<'e>(
@@ -155,10 +389,15 @@ impl Decoder for ArrayCodec {
         transfer: Ownership,
     ) -> anyhow::Result<Unknown<'e>> {
         if ptr.is_null() {
-            return self.decode_empty_sequence(env);
+            return Ok(value::js_null(env)?);
         }
+        let read = if transfer.is_borrowed() {
+            ArrayRead::Borrowed
+        } else {
+            self.declared_read(transfer)
+        };
         self.container
-            .decode(self, env, &ffi::Stash::Ptr(ptr), transfer)
+            .decode(self, env, &ffi::Stash::Ptr(ptr), read)
     }
 
     fn decode_with_context<'e>(
@@ -168,8 +407,14 @@ impl Decoder for ArrayCodec {
         ffi_args: &[ffi::Stash],
         arg_codecs: &[Codec],
     ) -> anyhow::Result<Unknown<'e>> {
-        self.container
-            .decode_with_context(self, env, stash, ffi_args, arg_codecs, self.ownership)
+        self.container.decode_with_context(
+            self,
+            env,
+            stash,
+            ffi_args,
+            arg_codecs,
+            self.declared_read(self.ownership),
+        )
     }
 }
 
@@ -185,13 +430,21 @@ impl PtrWriter for ArrayCodec {
         unsafe { ret.store(container) };
     }
 
-    write_container_value_to_ptr!("array", "array pointer write", Self::container_release);
+    fn write_value_to_ptr(
+        &self,
+        env: &Env,
+        slot: ffi::Slot,
+        value: Unknown<'_>,
+        init: SlotInit,
+    ) -> anyhow::Result<Option<ffi::PendingTransfer>> {
+        self.write_value_with_extent(*env, slot, value, init, self.container.fixed_extent())
+    }
 }
 
-pub(super) fn dup_strings_to_glib(array: &[Unknown<'_>]) -> anyhow::Result<Vec<*mut c_void>> {
+pub(super) fn dup_bytes_to_glib(array: &[Unknown<'_>]) -> anyhow::Result<Vec<*mut c_void>> {
     let mut ptrs: Vec<*mut c_void> = Vec::with_capacity(array.len());
     for &v in array {
-        let duplicated = read_string_item(v).and_then(|s| str_to_glib_full(&s));
+        let duplicated = read_bytes_item(v).and_then(|s| bytes_to_glib_full(&s));
         match duplicated {
             Ok(ptr) => ptrs.push(ptr.cast::<c_void>()),
             Err(err) => {
@@ -206,7 +459,7 @@ pub(super) fn dup_strings_to_glib(array: &[Unknown<'_>]) -> anyhow::Result<Vec<*
 }
 
 trait ArrayKindEncoder {
-    fn encode_strings(
+    fn encode_byte_strings(
         &self,
         array: &[Unknown<'_>],
         dup_items: bool,
@@ -220,20 +473,28 @@ trait ArrayKindEncoder {
         ownership: Ownership,
     ) -> anyhow::Result<ffi::Stash>;
 
+    /// Whether this container holds one pointer per slot, so that a whole-number element is
+    /// packed into the slot itself rather than into a contiguous buffer of its own width.
+    fn holds_pointer_slots(&self) -> bool {
+        false
+    }
+
+    /// Packs the elements into the container's own pointer-sized slots, and is only called
+    /// when `holds_pointer_slots` reports that the container has them.
     fn encode_pointer_words(
         &self,
-        _kind: BigIntCodec,
-        _array: &[Unknown<'_>],
+        _words: Vec<*mut c_void>,
         _ownership: Ownership,
-    ) -> Option<anyhow::Result<ffi::Stash>> {
-        None
+    ) -> anyhow::Result<ffi::Stash> {
+        unreachable!("a container without pointer slots is never asked to fill them")
     }
 }
 
-fn release_transfers(transfers: Vec<ffi::PendingTransfer>) {
-    for transfer in transfers {
-        transfer.release_now();
-    }
+/// Packs a whole number into a pointer-sized slot the way `GINT_TO_POINTER` does, keeping the
+/// sign so that a negative element survives the round trip through a `GList` node.
+#[allow(clippy::cast_possible_truncation)]
+fn pointer_word(value: f64) -> *mut c_void {
+    value as isize as *mut c_void
 }
 
 fn transfer_items(
@@ -244,19 +505,14 @@ fn transfer_items(
     let mut ptrs = Vec::with_capacity(handles.len() + 1);
     let mut acquired: Vec<ffi::PendingTransfer> = Vec::new();
     for handle in handles {
+        handle.retain_lease()?;
         let ptr = handle.as_ptr();
         if ptr.is_null() {
-            release_transfers(acquired);
             bail!("GObject in {context} has a null pointer");
         }
-        let element = match unsafe { item_codec.ref_for_transfer(ptr) } {
-            Ok(element) => element,
-            Err(err) => {
-                release_transfers(acquired);
-                return Err(err);
-            }
-        };
-        if let Some(release) = item_codec.transfer_release() {
+        let release = item_codec.transfer_release()?;
+        let element = unsafe { item_codec.ref_for_transfer(ptr) }?;
+        if let Some(release) = release {
             acquired.push(ffi::PendingTransfer::new(element, release));
         }
         ptrs.push(element);
@@ -275,35 +531,20 @@ impl ArrayCodec {
             .collect()
     }
 
-    fn extract_codepoints(array: &[Unknown<'_>]) -> anyhow::Result<Vec<u32>> {
+    fn extract_byte_strings(array: &[Unknown<'_>]) -> anyhow::Result<Vec<CString>> {
         array
             .iter()
-            .map(|&v| super::unichar::codepoint_from_value(v))
+            .map(|&v| Ok(CString::new(read_bytes_item(v)?)?))
             .collect()
     }
 
-    fn extract_booleans(array: &[Unknown<'_>]) -> anyhow::Result<Vec<i32>> {
-        array
-            .iter()
-            .map(|&v| match v.get_type()? {
-                ValueType::Boolean => Ok(i32::from(value::read_napi::<bool>(v)?)),
-                other => bail!("Expected a Boolean, got {other:?}"),
-            })
-            .collect()
-    }
-
-    fn extract_strings(array: &[Unknown<'_>]) -> anyhow::Result<Vec<CString>> {
-        array
-            .iter()
-            .map(|&v| Ok(CString::new(read_string_item(v)?.as_bytes())?))
-            .collect()
-    }
-
-    fn extract_handles(array: &[Unknown<'_>]) -> anyhow::Result<Vec<crate::handle::Handle>> {
+    fn extract_handles(&self, array: &[Unknown<'_>]) -> anyhow::Result<Vec<crate::handle::Handle>> {
         array
             .iter()
             .map(|&v| {
-                let ptr = value::handle_ptr(v, "array element")?;
+                let ptr = self
+                    .item_codec
+                    .checked_handle_ptr(v, "array element", |_| Ok(()))?;
                 Ok(crate::handle::Handle::from_glib_borrow(ptr))
             })
             .collect()
@@ -326,20 +567,24 @@ impl ArrayCodec {
             .or_else(|| self.item_element_size())
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Unsupported item codec for a stride-based array: {:?}",
+                    "Unsupported item codec for a stride-based array: {}",
                     self.item_codec
                 )
             })
     }
 
     pub(super) fn inline_element_buffer(
+        &self,
         stride: usize,
         array: &[Unknown<'_>],
     ) -> anyhow::Result<Vec<u8>> {
-        let handles = Self::extract_handles(array)?;
-        let mut buffer = vec![0u8; handles.len() * stride];
-        for (index, handle) in handles.iter().enumerate() {
-            let ptr = handle.as_ptr();
+        let mut buffer = vec![0u8; array.len() * stride];
+        for (index, &element) in array.iter().enumerate() {
+            let ptr =
+                self.item_codec
+                    .checked_handle_ptr(element, "inline array element", |handle| {
+                        handle.check_range(0, stride)
+                    })?;
             if ptr.is_null() {
                 bail!("An inline array element has a null pointer");
             }
@@ -355,53 +600,58 @@ impl ArrayCodec {
         Ok(buffer)
     }
 
-    pub(super) fn decode_inline<'e>(
+    fn decode_inline<'e>(
         &self,
         env: &'e Env,
         stride: usize,
         data: *const u8,
         len: usize,
+        read: ArrayRead,
     ) -> anyhow::Result<Vec<Unknown<'e>>> {
         value::checked_array_length(len)?;
 
         (0..len)
-            .map(|index| unsafe {
-                self.item_codec.read(
-                    env,
-                    ReadCtx::value(data.add(index * stride).cast_mut().cast(), "array element"),
-                )
+            .map(|index| {
+                let ptr = unsafe { data.add(index * stride).cast_mut().cast() };
+                if self.is_flat_inline_container()
+                    && read.transfer().is_full()
+                    && self.item_codec.transfer().is_full()
+                {
+                    let owned = unsafe { glib::ffi::g_memdup2(ptr, stride) };
+                    return self.item_codec.decode(env, &ffi::Stash::Ptr(owned));
+                }
+                if read.borrows_items() {
+                    self.decode_borrowed_item(env, ptr)
+                } else {
+                    unsafe {
+                        self.item_codec
+                            .read(env, ReadCtx::value(ptr, "array element"))
+                    }
+                }
             })
             .collect()
     }
 
-    pub(crate) fn decode_empty_sequence<'e>(&self, env: &'e Env) -> anyhow::Result<Unknown<'e>> {
-        if self.is_bytes {
-            return Ok(unsafe { value::js_byte_array(env, std::ptr::null(), 0) }?);
-        }
-
-        build_js_array(env, Vec::new())
-    }
-
-    pub(crate) fn decode_bytes_or_items<'e>(
+    fn decode_bytes_or_items<'e>(
         &self,
         env: &'e Env,
         data: *const u8,
         len: usize,
         context: &str,
+        read: ArrayRead,
     ) -> anyhow::Result<Unknown<'e>> {
         if self.is_bytes {
             return Ok(unsafe { value::js_byte_array(env, data, len) }?);
         }
 
-        let values = self.decode_contiguous(env, self.item_codec(context)?, data, len)?;
+        let values = self.decode_contiguous(env, self.item_codec(context)?, data, len, read)?;
 
         build_js_array(env, values)
     }
 
     fn item_codec(&self, context: &str) -> anyhow::Result<ItemCodec> {
-        ItemCodec::from_codec(&self.item_codec).ok_or_else(|| {
-            anyhow::anyhow!("Unsupported {context} item codec: {:?}", self.item_codec)
-        })
+        ItemCodec::from_codec(&self.item_codec)
+            .ok_or_else(|| anyhow::anyhow!("Unsupported {context} item codec: {}", self.item_codec))
     }
 
     fn encode_items(
@@ -410,7 +660,7 @@ impl ArrayCodec {
         encoder: &dyn ArrayKindEncoder,
         array: &[Unknown<'_>],
     ) -> anyhow::Result<ffi::Stash> {
-        self.encode_items_with_terminator(env, encoder, array, false)
+        self.encode_items_with_terminator(env, encoder, array, self.zero_terminated)
     }
 
     fn encode_zero_terminated_items(
@@ -433,6 +683,22 @@ impl ArrayCodec {
         Ok(numbers)
     }
 
+    fn finish_scalars<T>(
+        &self,
+        encoder: &dyn ArrayKindEncoder,
+        items: Vec<T>,
+        word: impl Fn(&T) -> *mut c_void,
+        storage: impl FnOnce(Vec<T>) -> anyhow::Result<ffi::StashStorage>,
+    ) -> anyhow::Result<ffi::Stash> {
+        if encoder.holds_pointer_slots() {
+            let words = items.iter().map(word).collect();
+
+            return encoder.encode_pointer_words(words, self.ownership);
+        }
+
+        self.finish_scalar_storage(storage(items)?)
+    }
+
     fn finish_scalar_storage(&self, storage: ffi::StashStorage) -> anyhow::Result<ffi::Stash> {
         if self.ownership.is_borrowed() {
             return Ok(ffi::Stash::Storage(storage));
@@ -451,21 +717,33 @@ impl ArrayCodec {
         array: &[Unknown<'_>],
         zero_terminated: bool,
     ) -> anyhow::Result<ffi::Stash> {
+        let terminate_inline = zero_terminated;
+        let zero_terminated =
+            zero_terminated || (array.is_empty() && self.container.is_length_bounded());
         match self.item_codec("array")? {
-            ItemCodec::Integer(kind) => self.finish_scalar_storage(kind.checked_to_stash_storage(
-                &Self::extract_terminated_numbers(array, zero_terminated)?,
-            )?),
-            ItemCodec::EnumFlags(kind) => self.finish_scalar_storage(
-                kind.to_stash_storage(&Self::extract_terminated_numbers(array, zero_terminated)?),
-            ),
+            ItemCodec::Integer(kind) => {
+                let numbers = Self::extract_terminated_numbers(array, zero_terminated)?;
+                for (i, &value) in numbers.iter().enumerate() {
+                    kind.checked_to_stash(value)
+                        .map_err(|e| anyhow::anyhow!("Array element {i}: {e}"))?;
+                }
+
+                self.finish_scalars(
+                    encoder,
+                    numbers,
+                    |&value| pointer_word(value),
+                    |numbers| kind.checked_to_stash_storage(&numbers),
+                )
+            }
             ItemCodec::BigInt(kind) => {
-                if let Some(result) = encoder.encode_pointer_words(kind, array, self.ownership) {
-                    return result;
+                if encoder.holds_pointer_slots() {
+                    return encoder
+                        .encode_pointer_words(kind.to_pointer_words(array)?, self.ownership);
                 }
 
                 let storage = if zero_terminated {
                     let mut items = array.to_vec();
-                    items.push(0f64.into_unknown(&env)?);
+                    items.push(BigInt::from(0i64).into_unknown(&env)?);
                     kind.to_stash_storage(&items)?
                 } else {
                     kind.to_stash_storage(array)?
@@ -475,38 +753,74 @@ impl ArrayCodec {
             ItemCodec::Float(kind) => self.finish_scalar_storage(kind.checked_to_stash_storage(
                 &Self::extract_terminated_numbers(array, zero_terminated)?,
             )?),
-            ItemCodec::Boolean => {
-                let mut booleans = Self::extract_booleans(array)?;
-                if zero_terminated {
-                    booleans.push(0);
-                }
-                self.finish_scalar_storage(booleans.into())
-            }
-            ItemCodec::Unichar => {
-                let mut codepoints = Self::extract_codepoints(array)?;
-                if zero_terminated {
-                    codepoints.push(0);
-                }
-                self.finish_scalar_storage(codepoints.into())
-            }
-            ItemCodec::String => {
+            ItemCodec::Bytes => {
                 let dup_items =
-                    matches!(&*self.item_codec, Codec::String(s) if s.ownership.is_full());
-                encoder.encode_strings(array, dup_items, self.ownership)
+                    matches!(&*self.item_codec, Codec::Bytes(s) if s.ownership.is_full());
+                encoder.encode_byte_strings(array, dup_items, self.ownership)
             }
             ItemCodec::Pointer => {
+                if matches!(&*self.item_codec, Codec::Array(_) | Codec::Buffer(_)) {
+                    return self.encode_pointer_items(env, encoder, array, zero_terminated);
+                }
                 if let Some(element_size) = self.inline_element_size() {
-                    let buffer = Self::inline_element_buffer(element_size, array)?;
+                    let mut buffer = self.inline_element_buffer(element_size, array)?;
+                    if terminate_inline {
+                        buffer.resize(buffer.len() + element_size, 0);
+                    }
                     return self.finish_scalar_storage(buffer.into());
                 }
 
                 encoder.encode_handles(
-                    Self::extract_handles(array)?,
+                    self.extract_handles(array)?,
                     &self.item_codec,
                     self.ownership,
                 )
             }
         }
+    }
+
+    fn encode_pointer_items(
+        &self,
+        env: Env,
+        encoder: &dyn ArrayKindEncoder,
+        array: &[Unknown<'_>],
+        zero_terminated: bool,
+    ) -> anyhow::Result<ffi::Stash> {
+        anyhow::ensure!(
+            self.is_flat_inline_container() || encoder.holds_pointer_slots(),
+            "Nested and opaque pointer elements require a pointer array container"
+        );
+        let mut items = array
+            .iter()
+            .map(|&item| self.item_codec.encode_owned(&env, item))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut pointers = items
+            .iter()
+            .map(|item| item.as_ptr("nested array item"))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if encoder.holds_pointer_slots() {
+            let container = encoder.encode_pointer_words(pointers, self.ownership)?;
+            let ptr = container.as_ptr("pointer array container")?;
+            items.push(container);
+            return Ok(ffi::Stash::Storage(ffi::StashStorage::new(
+                ptr,
+                ffi::StashData::NestedArray(items, Vec::new()),
+            )));
+        }
+        if zero_terminated {
+            pointers.push(std::ptr::null_mut());
+        }
+        let storage = if self.ownership.is_borrowed() {
+            let ptr = pointers.as_mut_ptr().cast::<c_void>();
+            ffi::StashStorage::new(ptr, ffi::StashData::NestedArray(items, pointers))
+        } else {
+            let ptr = unsafe {
+                glib::ffi::g_memdup2(pointers.as_ptr().cast(), size_of_val(pointers.as_slice()))
+            };
+            ffi::StashStorage::new(ptr, ffi::StashData::NestedArray(items, Vec::new()))
+                .with_pending_transfer(ptr, ffi::ReleaseKind::GFree)
+        };
+        Ok(ffi::Stash::Storage(storage))
     }
 
     #[allow(clippy::cast_ptr_alignment)]
@@ -516,12 +830,13 @@ impl ArrayCodec {
         codec: ItemCodec,
         data: *const u8,
         len: usize,
+        read: ArrayRead,
     ) -> anyhow::Result<Vec<Unknown<'e>>> {
         if len == 0 || data.is_null() {
             return Ok(Vec::new());
         }
         if let Some(stride) = self.inline_element_size() {
-            return self.decode_inline(env, stride, data, len);
+            return self.decode_inline(env, stride, data, len, read);
         }
         value::checked_array_length(len)?;
 
@@ -535,46 +850,40 @@ impl ArrayCodec {
             ItemCodec::Integer(kind) => {
                 numbers_to_unknowns(unsafe { kind.checked_read_slice(data, len, "array element") }?)
             }
-            ItemCodec::EnumFlags(kind) => {
-                numbers_to_unknowns(unsafe { kind.read_slice(data, len) })
-            }
             ItemCodec::BigInt(kind) => unsafe { kind.read_slice(data, len) }
                 .into_iter()
                 .map(|v| super::bigint::bigint_to_unknown(env, v))
                 .collect(),
-            ItemCodec::Float(FloatCodec::F32) => {
-                unsafe { std::slice::from_raw_parts(data.cast::<f32>(), len) }
-                    .iter()
-                    .map(|&v| Ok(f64::from(v).into_unknown(env)?))
-                    .collect()
-            }
-            ItemCodec::Float(FloatCodec::F64) => {
-                unsafe { std::slice::from_raw_parts(data.cast::<f64>(), len) }
-                    .iter()
-                    .map(|&v| Ok(v.into_unknown(env)?))
-                    .collect()
-            }
-            ItemCodec::Boolean => unsafe { std::slice::from_raw_parts(data.cast::<i32>(), len) }
-                .iter()
-                .map(|&v| Ok((v != 0).into_unknown(env)?))
-                .collect(),
-            ItemCodec::Unichar => (0..len)
-                .map(|index| unsafe {
-                    self.item_codec.read(
-                        env,
-                        ReadCtx::slot(
-                            data.add(index * size_of::<u32>()).cast::<c_void>(),
-                            "array element",
-                        ),
-                    )
+            ItemCodec::Float(FloatCodec::F32) => (0..len)
+                .map(|index| {
+                    let value = unsafe {
+                        data.add(index * size_of::<f32>())
+                            .cast::<f32>()
+                            .read_unaligned()
+                    };
+                    Ok(f64::from(value).into_unknown(env)?)
                 })
                 .collect(),
-            ItemCodec::Pointer | ItemCodec::String => {
-                let ptrs = unsafe { std::slice::from_raw_parts(data.cast::<*mut c_void>(), len) };
-                ptrs.iter()
-                    .map(|&item_ptr| self.item_codec.decode(env, &ffi::Stash::Ptr(item_ptr)))
-                    .collect()
-            }
+            ItemCodec::Float(FloatCodec::F64) => (0..len)
+                .map(|index| {
+                    let value = unsafe {
+                        data.add(index * size_of::<f64>())
+                            .cast::<f64>()
+                            .read_unaligned()
+                    };
+                    Ok(value.into_unknown(env)?)
+                })
+                .collect(),
+            ItemCodec::Pointer | ItemCodec::Bytes => (0..len)
+                .map(|index| {
+                    let item_ptr = unsafe {
+                        data.add(index * size_of::<*mut c_void>())
+                            .cast::<*mut c_void>()
+                            .read_unaligned()
+                    };
+                    self.decode_array_item(env, item_ptr, read)
+                })
+                .collect(),
         }
     }
 
@@ -602,10 +911,15 @@ impl ArrayCodec {
             view.kind(),
             self.item_codec
         );
-        Ok(match encoding {
-            ViewEncoding::Passthrough => ffi::Stash::Ptr(view.ptr()),
-            ViewEncoding::Copy => ffi::Stash::Storage(owned_view_storage(view)),
-        })
+        if self.zero_terminated || view.length() == 0 {
+            // The terminator cannot be written into the JavaScript buffer, so a zero-terminated
+            // array always hands the callee a copy carrying one zero element past the view.
+            return Ok(ffi::Stash::Storage(terminated_view_storage(view)));
+        }
+        match encoding {
+            ViewEncoding::Lent => super::view_lending::lend(view),
+            ViewEncoding::Copy => Ok(ffi::Stash::Storage(owned_view_storage(view))),
+        }
     }
 
     fn decode_ptr_item<'e>(
@@ -620,18 +934,67 @@ impl ArrayCodec {
             };
         }
 
+        // A container whose nodes hold one pointer each stores a whole-number element in the
+        // slot itself, the way `GPOINTER_TO_INT` reads it back, rather than pointing at it.
+        if let Some(stash) = self.pointer_word_stash(item_ptr)? {
+            return self.item_codec.decode(env, &stash);
+        }
+
         self.item_codec.decode(env, &ffi::Stash::Ptr(item_ptr))
+    }
+
+    fn pointer_word_stash(&self, item_ptr: *mut c_void) -> anyhow::Result<Option<ffi::Stash>> {
+        Ok(match ItemCodec::from_codec(&self.item_codec) {
+            Some(ItemCodec::Integer(kind)) => {
+                Some(kind.checked_to_stash(kind.number_from_ptr_raw(item_ptr, "list element")?)?)
+            }
+            _ => None,
+        })
+    }
+
+    fn decode_borrowed_item<'e>(
+        &self,
+        env: &'e Env,
+        item_ptr: *mut c_void,
+    ) -> anyhow::Result<Unknown<'e>> {
+        let decoded = unsafe {
+            self.item_codec
+                .read(env, ReadCtx::value(item_ptr, "array element"))
+        }?;
+        if !item_ptr.is_null() && self.item_codec.is_handle_backed() {
+            let handle = value::read_handle(decoded)?;
+            Ok(value::handle_to_unknown(env, handle.retain_owned()?)?)
+        } else {
+            Ok(decoded)
+        }
+    }
+
+    fn decode_array_item<'e>(
+        &self,
+        env: &'e Env,
+        item_ptr: *mut c_void,
+        read: ArrayRead,
+    ) -> anyhow::Result<Unknown<'e>> {
+        if read.borrows_items()
+            && (self.item_codec.is_handle_backed()
+                || matches!(&*self.item_codec, Codec::Bytes(_) | Codec::Array(_)))
+        {
+            self.decode_borrowed_item(env, item_ptr)
+        } else {
+            self.decode_ptr_item(env, item_ptr)
+        }
     }
 
     fn decode_ptr_iter<'e>(
         &self,
         env: &'e Env,
         ptrs: impl Iterator<Item = *mut c_void>,
+        read: ArrayRead,
         release: impl FnOnce(),
     ) -> anyhow::Result<Unknown<'e>> {
         let mut values = Vec::with_capacity(ptrs.size_hint().0);
         let result = ptrs.into_iter().try_for_each(|item_ptr| {
-            values.push(self.decode_ptr_item(env, item_ptr)?);
+            values.push(self.decode_array_item(env, item_ptr, read)?);
             anyhow::Ok(())
         });
         release();

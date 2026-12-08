@@ -1,11 +1,28 @@
-import { type Descriptor, type ExternalObject, type Handle, newObject } from "@gtkx/native";
-import { type AnyClass, getParentClass } from "@gtkx/utils";
-import { bind } from "./bind.js";
-import { objectT, stringT, voidT } from "./descriptors.js";
-import { LIB, VALUE_T } from "./library.js";
-import { coercePropertyValue, type ConstructProperty, constructPropertyFor } from "./properties.js";
-import { getHandle, registerWrapper } from "./registry.js";
-import { fromValueForDescriptor, newValueForDescriptor, toValue } from "./value.js";
+import {
+    type ExternalObject,
+    getObjectProperty as readObjectProperty,
+    type Handle,
+    newObject,
+    setObjectProperty,
+} from "./native.js";
+import { type AnyClass, getParentClass, toCamelIdentifier } from "@gtkx/utils";
+import type { Descriptor } from "./descriptor-types.js";
+import type { ReadableProperties, WritableProperties } from "./property-types.js";
+import { preserveArrayNull } from "./descriptors.js";
+import { fromNative } from "./native-value.js";
+import {
+    type ConstructProperty,
+    constructPropertyFor,
+    constructValueForDescriptor,
+    convertPropertyValue,
+    readableObjectPropertyFor,
+    propertyValueType,
+    writableObjectPropertyFor,
+} from "./properties.js";
+import { propertyWriteComplete } from "./property-brand.js";
+import { getHandle, getInstanceType, registerWrapper } from "./registry.js";
+import { TYPE_OBJECT, typeIsA } from "./type.js";
+import { fromObjectPropertyValue, fromPropertyValueForDescriptor, newValueForType, toValueForType } from "./value.js";
 
 /**
  * One construct property a wrapper class accepts: the canonical `GObject` name it is set under,
@@ -16,24 +33,12 @@ type ConstructBinding = [name: string, descriptor: Descriptor];
 type ConstructBindings = Record<string, ConstructBinding>;
 type ResolvedBindings = { generation: number; bindings: ConstructBindings };
 
+const constructFactories: WeakMap<object, () => object> = new WeakMap();
+const fittedProps: WeakSet<object> = new WeakSet();
 const declaredBindings: WeakMap<AnyClass, ConstructBindings> = new WeakMap();
 const resolvedBindings: WeakMap<AnyClass, ResolvedBindings> = new WeakMap();
 const declarations = { generation: 0 };
 const NO_BINDINGS: ConstructBindings = Object.create(null) as ConstructBindings;
-
-const gObjectGetProperty = bind(
-    LIB,
-    "g_object_get_property",
-    [objectT("borrowed"), stringT("borrowed"), VALUE_T],
-    voidT,
-);
-
-const gObjectSetProperty = bind(
-    LIB,
-    "g_object_set_property",
-    [objectT("borrowed"), stringT("borrowed"), VALUE_T],
-    voidT,
-);
 
 function collectDeclaredBindings(cls: AnyClass): ConstructBindings[] {
     const declared: ConstructBindings[] = [];
@@ -95,56 +100,69 @@ function registerConstructProperties(cls: AnyClass, bindings: ConstructBindings)
     declarations.generation += 1;
 }
 
+function registerConstructFactory<T extends object>(cls: AnyClass<T>, factory: () => T): void {
+    constructFactories.set(cls, factory);
+}
+
 function constructPropertyForEntry(
-    source: { gtype: bigint; bindings: ConstructBindings; wrapper: object },
+    source: { gtype: bigint; bindings: ConstructBindings; wrapper: object; isFitting: boolean },
     name: string,
     value: unknown,
 ): ConstructProperty | undefined {
+    const binding = source.bindings[name];
+
+    if (binding === undefined) {
+        return constructPropertyFor(source.gtype, name, value, source.wrapper, source.isFitting);
+    }
+
     if (value === undefined) {
         return undefined;
     }
 
-    const binding = source.bindings[name];
-
-    if (binding === undefined) {
-        return constructPropertyFor(source.gtype, name, value, source.wrapper);
-    }
-
-    return { name: binding[0], value: toValue(binding[1], coercePropertyValue(source.gtype, binding[0], value)) };
+    return {
+        name: binding[0],
+        value: constructValueForDescriptor(
+            source.wrapper,
+            source.gtype,
+            binding[0],
+            binding[1],
+            value,
+            source.isFitting,
+        ),
+    };
 }
 
 /**
- * Constructs a new GObject of the given type, setting the supplied construct
- * properties, and binds `wrapper` to it. A property the wrapper's class declares
- * through `registerConstructProperties` is marshalled through its descriptor; any
- * other one is marshalled through the `GObject.ParamSpec` the type installs under
- * that name, dashed or camelCased, and is skipped when the type installs none.
- * A value that ParamSpec would refuse throws before GObject sees it: a `TypeError`
- * for a read-only property and for a value of a type the property cannot hold, and
- * a `RangeError` for a value the ParamSpec rejects. A value marshalled through a
- * declared descriptor is converted rather than checked, so a `null` handed to a
- * numeric one of those lands 0 rather than being refused, and a number is fitted to
- * the property first, as `coerceObjectProperty` does: truncated toward zero for a
- * whole-number property and clamped to the range its `GObject.ParamSpec` allows.
- * Properties whose value is `undefined` are skipped. A type registered with
- * `registerClass` binds the wrapper before its `constructed` slot runs, so an
- * override of that slot already sees a usable instance.
- * When construction returns an object that already has a wrapper — it reached
- * JavaScript and was wrapped before `g_object_new` returned, for example a
- * `Gtk.Window` observed through the toplevels list — that existing wrapper is
- * returned instead of binding `wrapper`, so both references stay one object.
+ * Constructs a GObject with the supplied properties and binds its JavaScript wrapper.
  *
- * @param gtype The GType of the object to construct.
- * @param props Property names mapped to the values to set them to.
- * @param wrapper The wrapper instance to bind to the new object.
- * @returns The wrapper bound to the constructed object: `wrapper` itself, or
- * the wrapper the object already had.
+ * @remarks
+ * Properties declared through `registerConstructProperties` use their descriptors. Other properties
+ * use the type's `GObject.ParamSpec`, accepting dashed or camelCased names. `undefined` values are
+ * skipped. A number is never fitted to its property, so one a property write refuses, such as a
+ * fraction for an integer property, throws here too, unless `constructFitted` constructs the object.
+ *
+ * For types created with `registerClass`, the wrapper is bound before `constructed` runs. If
+ * construction has already exposed the object to JavaScript, its existing wrapper is reused
+ * instead, preserving identity.
+ *
+ * @param gtype GType to construct.
+ * @param props Construct property names and values.
+ * @param wrapper Wrapper to bind unless the object already has one.
+ * @returns The supplied wrapper or the object's existing wrapper.
+ * @throws {TypeError} When a name is neither a declared construct property nor a property the type
+ * installs, or when a ParamSpec-backed property is read-only or cannot hold the value's type.
+ * @throws {RangeError} When an integer property is given a fractional number, a non-finite one or one
+ * outside its type's range, or a ParamSpec rejects the value.
  */
 function newObjectWithProperties<T extends object>(gtype: bigint, props: object, wrapper: T): T {
+    if (!typeIsA(gtype, TYPE_OBJECT)) {
+        throw new TypeError("Object construction requires a GObject type");
+    }
+
     const names: string[] = [];
     const values: ExternalObject<Handle>[] = [];
     const bindings = constructBindingsFor(wrapper.constructor as AnyClass | undefined);
-    const source = { gtype, bindings, wrapper };
+    const source = { gtype, bindings, wrapper, isFitting: fittedProps.has(props) };
 
     for (const name of Object.keys(props)) {
         const property = constructPropertyForEntry(source, name, Reflect.get(props, name));
@@ -155,52 +173,150 @@ function newObjectWithProperties<T extends object>(gtype: bigint, props: object,
         }
     }
 
-    const existing = newObject(gtype, names, values, wrapper, registerWrapper);
+    const existing =
+        constructFactories.get(wrapper.constructor)?.() ?? newObject(gtype, names, values, wrapper, registerWrapper);
 
-    if (existing !== null) {
-        return existing as T;
-    }
-
-    return wrapper;
+    const result = existing === null ? wrapper : (existing as T);
+    return result;
 }
 
 /**
- * Reads a GObject property and converts it to its JavaScript value using the
- * descriptor.
+ * Constructs `cls` from `props` as the renderer constructs a JSX element: a finite number given to a property is
+ * fitted to it as `coerceObjectProperty` fits it, truncated toward zero for an integer, enum or flags property and
+ * clamped to the range its ParamSpec allows, instead of refused. Each number is fitted in the one value the object is
+ * constructed with, and other values are converted and validated as `newObjectWithProperties` does.
+ *
+ * Only this call trusts `props`, and only while it runs: constructing from the same object any other way, before or
+ * after, refuses such a number as a constructor does.
+ *
+ * @param cls The wrapper class to construct.
+ * @param props Construct property names and values, passed to the class's constructor unchanged.
+ * @returns The constructed wrapper.
+ */
+function constructFitted<P extends object, T>(cls: new (props: P) => T, props: P): T {
+    fittedProps.add(props);
+
+    try {
+        return new cls(props);
+    } finally {
+        fittedProps.delete(props);
+    }
+}
+
+/**
+ * Reads a GObject property using the object's generated property types. On a registered class, the names are the
+ * declared `properties` whose class field is declared and whose ParamSpec comes from a typed factory; the value type is
+ * the field's declared type, unchecked against the ParamSpec, so declare `color: Gdk.RGBA` for a `Gdk.RGBA` boxed spec.
  *
  * @param obj The object to read from.
- * @param propertyName The property name.
+ * @param propertyName The camelCase property name.
+ */
+function getProperty<
+    TObject extends { __properties__: object },
+    TPropertyMap extends object = Extract<ReadableProperties<TObject>, object>,
+    TName extends Extract<keyof NoInfer<TPropertyMap>, string> = Extract<keyof NoInfer<TPropertyMap>, string>,
+>(obj: TObject, propertyName: TName): NoInfer<TPropertyMap>[TName];
+/**
+ * Reads a GObject property and converts it to its JavaScript value using the descriptor. Use it for a property the
+ * typed overload does not list: one without a declared field, a `paramSpecPointer` or `paramSpecUnichar` spec, or a
+ * `properties` object widened to `Record<string, ParamSpec>`.
+ *
+ * @param obj The object to read from.
+ * @param propertyName The GLib or camelCase property name.
  * @param descriptor Describes the property's type.
  */
-function getObjectProperty(obj: object, propertyName: string, descriptor: Descriptor): unknown {
-    const value = newValueForDescriptor(descriptor);
-    gObjectGetProperty(getHandle(obj), propertyName, value);
+function getProperty(obj: object, propertyName: string, descriptor: Descriptor): unknown;
+function getProperty(obj: object, propertyName: string, descriptor?: Descriptor): unknown {
+    if (arguments.length === 2) {
+        return getObjectProperty(obj, propertyName);
+    }
 
-    return fromValueForDescriptor(descriptor, value);
+    if (descriptor === undefined) {
+        throw new TypeError("getProperty requires a property descriptor when called with three arguments");
+    }
+
+    const value = newValueForType(propertyValueType(getInstanceType(obj), propertyName));
+    const retained = readObjectProperty(getHandle(obj), propertyName, value);
+
+    const result =
+        retained !== undefined && descriptor.kind === "callback"
+            ? fromNative(descriptor, retained)
+            : fromPropertyValueForDescriptor(descriptor, value);
+    return typeof result === "function" ? result.bind(obj) : result;
+}
+
+function getObjectProperty(obj: object, propertyName: string): unknown {
+    const property = readableObjectPropertyFor(obj, propertyName);
+    const retained = readObjectProperty(getHandle(obj), property.name, property.value);
+
+    const descriptor = constructBindingsFor(obj.constructor as AnyClass)[toCamelIdentifier(property.name)]?.[1];
+    const result =
+        retained !== undefined && descriptor?.kind === "callback"
+            ? fromNative(descriptor, retained)
+            : descriptor === undefined
+              ? fromObjectPropertyValue(property.value)
+              : fromPropertyValueForDescriptor(
+                    descriptor.kind === "array" ? preserveArrayNull(descriptor) : descriptor,
+                    property.value,
+                );
+    return typeof result === "function" ? result.bind(obj) : result;
 }
 
 /**
- * Writes a JavaScript value to a GObject property, converting it to native form
- * using the descriptor. The descriptor converts what it is given rather than checking it against
- * the property's `GObject.ParamSpec`, so `null` and `undefined` written to a numeric or enum
- * property land 0, and a fractional number written to a whole-number property is truncated toward
- * zero, where the same writes to a property installed through `registerClass` are refused with a
- * `TypeError`.
+ * Writes a GObject property using the object's generated writable property types. On a registered class, the names are
+ * the declared `properties` whose class field is declared and whose ParamSpec comes from a typed factory; the value
+ * type is the field's declared type, unchecked against the ParamSpec, so declare `color: Gdk.RGBA` for a `Gdk.RGBA`
+ * boxed spec.
  *
  * @param obj The object to write to.
- * @param propertyName The property name.
+ * @param propertyName The camelCase property name.
+ * @param jsValue The value to set.
+ * @throws {RangeError} When an integer property is given a fractional number or one outside its type's range,
+ * or its ParamSpec rejects the value.
+ * @throws {TypeError} When the property is read-only or construct-only, or cannot hold the value's type.
+ */
+function setProperty<
+    TObject extends { __writableProperties__: object },
+    TPropertyMap extends object = Extract<WritableProperties<TObject>, object>,
+    TName extends Extract<keyof NoInfer<TPropertyMap>, string> = Extract<keyof NoInfer<TPropertyMap>, string>,
+>(obj: TObject, propertyName: TName, jsValue: NoInfer<TPropertyMap>[TName]): void;
+/**
+ * Writes a JavaScript value to a GObject property, converting it to native form using the descriptor. Use it for a
+ * property the typed overload does not list: one without a declared field, a `paramSpecPointer` or `paramSpecUnichar`
+ * spec, or a `properties` object widened to `Record<string, ParamSpec>`.
+ *
+ * @param obj The object to write to.
+ * @param propertyName The GLib or camelCase property name.
  * @param descriptor Describes the property's type.
  * @param jsValue The value to set.
+ * @throws {RangeError} When an integer property is given a fractional number or one outside its type's range.
+ * @throws {TypeError} When the property cannot hold the value's type.
  */
-function setObjectProperty(obj: object, propertyName: string, descriptor: Descriptor, jsValue: unknown): void {
-    gObjectSetProperty(getHandle(obj), propertyName, toValue(descriptor, jsValue));
+function setProperty(obj: object, propertyName: string, descriptor: Descriptor, jsValue: unknown): void;
+function setProperty(obj: object, propertyName: string, descriptorOrValue: unknown, jsValue?: unknown): void {
+    if (arguments.length === 3) {
+        const binding = constructBindingsFor(obj.constructor as AnyClass)[toCamelIdentifier(propertyName)];
+        const property = writableObjectPropertyFor(obj, propertyName, descriptorOrValue, binding?.[1]);
+        setObjectProperty(getHandle(obj), property.name, property.value);
+    } else {
+        const gtype = getInstanceType(obj);
+        const value = convertPropertyValue(obj, gtype, propertyName, jsValue, () =>
+            toValueForType(descriptorOrValue as Descriptor, jsValue, propertyValueType(gtype, propertyName)),
+        );
+        setObjectProperty(getHandle(obj), propertyName, value);
+    }
+
+    (obj as { [propertyWriteComplete]?: (name: string) => void })[propertyWriteComplete]?.(propertyName);
 }
 
 export {
+    constructFitted,
     newObjectWithProperties,
     getObjectProperty,
+    getProperty,
     registerConstructProperties,
-    setObjectProperty,
+    registerConstructFactory,
+    setProperty,
     type ConstructBinding,
     type ConstructBindings,
 };

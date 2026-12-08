@@ -1,73 +1,35 @@
-import * as Gtk from "@gtkx/gi/gtk";
-import { quitApplication, runApplication } from "@gtkx/runtime";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { countSignal, createApplication, createApplicationFrom } from "./helpers/application.js";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { describe, expect, test } from "vitest";
+import { runloopBackends } from "./helpers/runloop-backends.js";
 
-const nativeMock = vi.hoisted(() => ({ keepAlive: vi.fn() }));
+const run = promisify(execFile);
+const fixture = fileURLToPath(new URL("./fixtures/keep-alive.ts", import.meta.url));
+const pendingPromiseFixture = fileURLToPath(new URL("./fixtures/pending-promise.ts", import.meta.url));
+const loader = new URL("../../../scripts/register-workspace-loader.ts", import.meta.url).href;
 
-vi.mock("@gtkx/native", async (importOriginal) => {
-    const actual = await importOriginal<typeof import("@gtkx/native")>();
-
-    return { ...actual, keepAlive: nativeMock.keepAlive };
-});
-
-afterEach(() => {
-    nativeMock.keepAlive.mockClear();
-});
-
-describe("runApplication — holding the native loop alive", () => {
-    it("holds the loop from activation until shutdown releases it", () => {
-        const application = createApplication();
-        expect(runApplication(application, ["probe"])).toEqual({ isPrimary: true, exitStatus: 0 });
-        expect(nativeMock.keepAlive).toHaveBeenLastCalledWith(true);
-        quitApplication(application);
-        expect(nativeMock.keepAlive).toHaveBeenLastCalledWith(false);
+describe.each(runloopBackends)("on the $name backend", ({ env }) => {
+    test.each([
+        { title: "holds the runtime for pending native work", mode: "held", output: "COMPLETED" },
+        { title: "allows an idle runtime to exit", mode: "released", output: "RELEASED" },
+        { title: "repeatedly enabling does not require repeated releases", mode: "repeated", output: "RELEASED" },
+        { title: "can hold the runtime again after releasing it", mode: "toggled", output: "COMPLETED" },
+        { title: "cannot hold the runtime after quit", mode: "after-quit", output: "RELEASED" },
+    ])("$title", async ({ mode, output }) => {
+        const result = await run(process.execPath, ["--import", loader, fixture, mode], { env, timeout: 10_000 });
+        expect(result.stdout.trim()).toBe(output);
     });
 
-    it("holds the loop for a registered application that never activated", () => {
-        const application = createApplication();
-        const activations = countSignal(application, "activate");
-
-        expect(runApplication(application, ["probe", "--gapplication-service"])).toEqual({
-            isPrimary: true,
-            exitStatus: 0,
+    test.each([
+        { title: "holds the runtime until a pending GTKX promise settles", mode: "settled", output: "WAITED" },
+        { title: "releases the runtime once a cancelled GTKX promise rejects", mode: "cancelled", output: "CANCELLED" },
+        { title: "releases the runtime held by a pending GTKX promise on quit", mode: "quit", output: "QUIT" },
+    ])("$title", async ({ mode, output }) => {
+        const result = await run(process.execPath, ["--import", loader, pendingPromiseFixture, mode], {
+            env,
+            timeout: 10_000,
         });
-
-        expect(activations()).toBe(0);
-        expect(nativeMock.keepAlive).toHaveBeenCalledExactlyOnceWith(true);
-        quitApplication(application);
-    });
-
-    it("leaves the loop alone when the command line registered nothing", () => {
-        const application = createApplication();
-        expect(runApplication(application, ["probe", "--nope"])).toEqual({ isPrimary: false, exitStatus: 1 });
-        expect(nativeMock.keepAlive).not.toHaveBeenCalled();
-    });
-
-    it("holds the loop again on every later activation", () => {
-        const application = createApplication();
-        runApplication(application, ["probe"]);
-        nativeMock.keepAlive.mockClear();
-        application.activate();
-        expect(nativeMock.keepAlive).toHaveBeenCalledExactlyOnceWith(true);
-        quitApplication(application);
-    });
-});
-
-describe("quitApplication — windows held by the application", () => {
-    it("detaches every window before GLib reaches shutdown", () => {
-        const application = createApplicationFrom(Gtk.Application);
-        runApplication(application, ["probe"]);
-        const windows = [new Gtk.ApplicationWindow({ application }), new Gtk.ApplicationWindow({ application })];
-        expect(application.getWindows()).toEqual(windows);
-        let windowsAtShutdown: number | null = null;
-
-        application.on("shutdown", () => {
-            windowsAtShutdown = application.getWindows().length;
-        });
-
-        quitApplication(application);
-        expect(windowsAtShutdown).toBe(0);
-        expect(application.getWindows()).toHaveLength(0);
+        expect(result.stdout.trim()).toBe(output);
     });
 });

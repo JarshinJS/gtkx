@@ -1,4 +1,5 @@
-import { type ElementType, type ReactNode, type Ref, type RefCallback, useLayoutEffect, useState } from "react";
+import { type ElementType, type ReactNode, type Ref, useLayoutEffect, useState } from "react";
+import type { Props } from "../reconciler/registry.js";
 import { useMergedRef } from "./use-merged-refs.js";
 
 type PresentedProps<T> = {
@@ -6,18 +7,21 @@ type PresentedProps<T> = {
 };
 
 type PresentedOptions<T> = {
-    usePresent: () => (instance: T) => void;
-    dismiss: (instance: T) => void;
+    usePresent: (props: Props) => (instance: T) => void;
+    dismiss?: (instance: T) => void;
     wrap?: (element: ReactNode, instance: T | null) => ReactNode;
+    useNativeProps?: (instance: T | null, props: Props) => Props;
 };
+
+const useRenderedProps = (_instance: unknown, props: Props): Props => props;
 
 const usePresentedInstance = <T,>(
     ref: Ref<T | null> | undefined,
     present: (instance: T) => void,
-    dismiss: (instance: T) => void,
-): [T | null, RefCallback<T>] => {
+    dismiss: ((instance: T) => void) | undefined,
+): [T | null, Ref<T>] => {
     const [instance, setInstance] = useState<T | null>(null);
-    const mergedRef = useMergedRef(ref, setInstance);
+    const mergedRef = useMergedRef<T>(ref, setInstance);
 
     useLayoutEffect(() => {
         if (!instance) {
@@ -27,7 +31,7 @@ const usePresentedInstance = <T,>(
         present(instance);
 
         return () => {
-            dismiss(instance);
+            dismiss?.(instance);
         };
     }, [instance, present, dismiss]);
 
@@ -38,13 +42,22 @@ const createPresentedComponent = <T,>(
     Component: ElementType,
     options: PresentedOptions<T>,
 ): ((props: PresentedProps<T>) => ReactNode) => {
-    return ({ ref, ...rest }: PresentedProps<T>): ReactNode => {
-        const present = options.usePresent();
+    const useNativeProps = options.useNativeProps ?? useRenderedProps;
+
+    const PresentedComponent = ({ ref, ...rest }: PresentedProps<T>): ReactNode => {
+        const present = options.usePresent(rest);
         const [instance, mergedRef] = usePresentedInstance(ref, present, options.dismiss);
-        const element = <Component ref={mergedRef} {...rest} />;
+        const nativeProps = useNativeProps(instance, rest);
+        const element = <Component ref={mergedRef} {...nativeProps} />;
 
         return options.wrap ? options.wrap(element, instance) : element;
     };
+
+    if (process.env.NODE_ENV !== "production") {
+        PresentedComponent.displayName = typeof Component === "string" ? Component : Component.displayName;
+    }
+
+    return PresentedComponent;
 };
 
 export { createPresentedComponent, type PresentedProps };

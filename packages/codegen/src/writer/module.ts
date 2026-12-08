@@ -1,17 +1,21 @@
+import { privateName, pure } from "./emit.js";
 import { ImportsBuilder } from "./imports.js";
 
 type Declaration = {
     name: string;
     code: string;
     owner?: string | undefined;
+    isLocal?: boolean | undefined;
 };
 
-type ExportedDeclaration = {
+type DeclaredName = {
     name: string;
+    head: string;
     spaces: string[];
 };
 
 const EXPORTED_DECLARATION = /^export (?:abstract )?(class|const|enum|function|interface|type) ([A-Za-z_$][\w$]*)/mu;
+const LOCAL_DECLARATION = /^(?:declare )?(?:abstract )?(class|const|enum|interface) ([A-Za-z_$][\w$]*)/mu;
 
 const SPACES_BY_KEYWORD: Map<string, string[]> = new Map([
     ["class", ["value", "type"]],
@@ -22,55 +26,55 @@ const SPACES_BY_KEYWORD: Map<string, string[]> = new Map([
     ["type", ["type"]],
 ]);
 
-const getExportedDeclaration = (code: string): ExportedDeclaration | undefined => {
-    const match = EXPORTED_DECLARATION.exec(code);
+const getDeclaredName = (code: string, pattern: RegExp): DeclaredName | undefined => {
+    const match = pattern.exec(code);
     const spaces = SPACES_BY_KEYWORD.get(match?.[1] ?? "");
     const name = match?.[2];
 
-    return spaces === undefined || name === undefined ? undefined : { name, spaces };
+    return match === null || spaces === undefined || name === undefined ? undefined : { name, head: match[0], spaces };
 };
 
-const exportedNameText = (exported: ExportedDeclaration | undefined): string =>
-    exported === undefined ? "no name at all" : `'${exported.name}'`;
+const declaredNameText = (declared: DeclaredName | undefined): string =>
+    declared === undefined ? "no name at all" : `'${declared.name}'`;
 
 class ModuleBuilder {
     private bindings: string[] = [];
     private bindingNames: Set<string> = new Set();
     private hoistedDescriptors: Map<string, string> = new Map();
-    private claimedSpaces: Set<string> = new Set();
+    private claimedSpaces: Map<string, string> = new Map();
     private declarations: string[] = [];
     private declaredNames: Set<string> = new Set();
     private declaredTypes: Map<string, string> = new Map();
-    private registrations: string[] = [];
-    private requiredNames: Set<string> = new Set();
     public imports: ImportsBuilder = new ImportsBuilder();
 
-    private claimSpace(name: string, space: string): void {
-        const key = `${space} ${name}`;
+    private claimSpace(declared: DeclaredName, space: string): void {
+        const key = `${space} ${declared.name}`;
+        const previous = this.claimedSpaces.get(key);
 
-        if (this.claimedSpaces.has(key)) {
+        if (previous !== undefined) {
             throw new Error(
-                `The generated module declares '${name}' twice in its ${space} space. ` +
-                "A module may declare each exported name once per declaration space.",
+                `The generated module declares '${declared.name}' twice in its ${space} space: ` +
+                    `\`${previous}\` and \`${declared.head}\`. A module may declare each name once per declaration space.`,
             );
         }
 
-        this.claimedSpaces.add(key);
+        this.claimedSpaces.set(key, declared.head);
     }
 
-    private claimExportedName(declaration: Declaration): void {
-        const exported = getExportedDeclaration(declaration.code);
-        const spaces = exported?.name === declaration.name ? exported.spaces : undefined;
+    private claimDeclaredName(declaration: Declaration): void {
+        const isLocal = declaration.isLocal === true;
+        const declared = getDeclaredName(declaration.code, isLocal ? LOCAL_DECLARATION : EXPORTED_DECLARATION);
+        const verb = isLocal ? "declares" : "exports";
 
-        if (spaces === undefined) {
+        if (declared?.name !== declaration.name) {
             throw new Error(
-                `The declaration recorded as '${declaration.name}' exports ${exportedNameText(exported)}. ` +
-                "A declaration may only be recorded under the name its own code exports.",
+                `The declaration recorded as '${declaration.name}' ${verb} ${declaredNameText(declared)}. ` +
+                    `A declaration may only be recorded under the name its own code ${verb}.`,
             );
         }
 
-        for (const space of spaces) {
-            this.claimSpace(declaration.name, space);
+        for (const space of declared.spaces) {
+            this.claimSpace(declared, space);
         }
     }
 
@@ -86,24 +90,11 @@ class ModuleBuilder {
         if (previous !== undefined && previous !== owner) {
             throw new Error(
                 `The generated type '${name}' is declared for both ${previous} and ${owner}. ` +
-                "Rename one of them, or drop the namespace from the configuration.",
+                    "Rename one of them, or drop the namespace from the configuration.",
             );
         }
 
         this.declaredTypes.set(name, owner);
-    }
-
-    private verifyRegistrations(): void {
-        const missing = [...this.requiredNames].filter((name) => !this.declaredNames.has(name));
-
-        if (missing.length === 0) {
-            return;
-        }
-
-        throw new Error(
-            `The generated module registers ${missing.join(", ")}, which it never declares. ` +
-            "A registration may only name a symbol whose declaration the same module emits.",
-        );
     }
 
     appendBinding(code: string, name?: string): void {
@@ -125,34 +116,25 @@ class ModuleBuilder {
             return existing;
         }
 
-        const name = `_desc${String(this.hoistedDescriptors.size)}`;
+        const name = privateName(`desc${String(this.hoistedDescriptors.size)}`);
         this.hoistedDescriptors.set(expression, name);
-        this.appendBinding(`const ${name} = ${expression};`, name);
+        this.appendBinding(`const ${name} = ${pure(expression)};`, name);
 
         return name;
     }
 
     appendDeclaration(declaration: Declaration): void {
-        this.claimExportedName(declaration);
+        this.claimDeclaredName(declaration);
         this.claimTypeName(declaration);
-        this.declaredNames.add(declaration.name);
+
+        if (declaration.isLocal !== true) {
+            this.declaredNames.add(declaration.name);
+        }
+
         this.declarations.push(declaration.code);
     }
 
-    hasExports(): boolean {
-        return this.declaredNames.size > 0;
-    }
-
-    appendRegistration(code: string, requires: string[] = []): void {
-        for (const name of requires) {
-            this.requiredNames.add(name);
-        }
-
-        this.registrations.push(code);
-    }
-
     toSource(): string {
-        this.verifyRegistrations();
         const sections: string[] = [];
         const importsBlock = this.imports.toSource();
 
@@ -168,8 +150,8 @@ class ModuleBuilder {
             sections.push(this.bindings.join("\n\n"));
         }
 
-        if (this.registrations.length > 0) {
-            sections.push(this.registrations.join("\n\n"));
+        if (this.declaredNames.size === 0) {
+            sections.push("export {};");
         }
 
         return `${sections.join("\n\n")}\n`;

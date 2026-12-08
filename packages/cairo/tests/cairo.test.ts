@@ -69,7 +69,7 @@ const expectCurveEndsAt30 = (curve: (ctx: Context) => void): void => {
     expect(point?.y).toBeCloseTo(30);
 };
 
-describe("Matrix (1)", () => {
+describe("Matrix", () => {
     it("constructs from explicit components", () => {
         const m = new Matrix(1, 0, 0, 1, 5, 7);
         const p = m.transformPoint(0, 0);
@@ -99,9 +99,7 @@ describe("Matrix (1)", () => {
         expect(d.dx).toBeCloseTo(2);
         expect(d.dy).toBeCloseTo(3);
     });
-});
 
-describe("Matrix (2)", () => {
     it("creates a rotation matrix", () => {
         const m = createIdentityMatrix();
         m.rotate(Math.PI / 2);
@@ -340,9 +338,16 @@ describe("Context — clipping", () => {
         expect(createTestContext().copyClipRectangleList()).toEqual([{ x: 0, y: 0, width: 200, height: 200 }]);
     });
 
-    it("reports no rectangles for a clip that is not rectangular", () => {
+    it("rejects a clip that cannot be represented by rectangles", () => {
         const ctx = createTestContext();
         ctx.arc(50, 50, 20, 0, Math.PI * 2);
+        ctx.clip();
+        expect(() => ctx.copyClipRectangleList()).toThrow();
+        expect(ctx.status()).toBe(Status.SUCCESS);
+    });
+
+    it("reports no rectangles for an empty clip", () => {
+        const ctx = createTestContext();
         ctx.clip();
         expect(ctx.copyClipRectangleList()).toEqual([]);
     });
@@ -725,6 +730,46 @@ describe("Context — status", () => {
     });
 });
 
+describe("Context — Symbol.dispose", () => {
+    it("drops the context's references to its target at once", () => {
+        const surface = createTestSurface();
+        const unused = surface.getReferenceCount();
+        const ctx = Context.create(surface);
+        expect(surface.getReferenceCount()).toBeGreaterThan(unused);
+        ctx[Symbol.dispose]();
+        expect(surface.getReferenceCount()).toBe(unused);
+    });
+
+    it("releases a context declared with using when its block exits", () => {
+        const surface = createTestSurface();
+        const unused = surface.getReferenceCount();
+        let escaped: Context | undefined;
+        {
+            using ctx = Context.create(surface);
+            ctx.paint();
+            escaped = ctx;
+            expect(surface.getReferenceCount()).toBeGreaterThan(unused);
+        }
+        expect(surface.getReferenceCount()).toBe(unused);
+        expect(() => escaped?.paint()).toThrow(/released/);
+    });
+
+    it("rejects drawing through a disposed context", () => {
+        const ctx = createTestContext();
+        ctx[Symbol.dispose]();
+        expect(() => ctx.paint()).toThrow(/released/);
+    });
+
+    it("ignores a second dispose", () => {
+        const surface = createTestSurface();
+        const unused = surface.getReferenceCount();
+        const ctx = Context.create(surface);
+        ctx[Symbol.dispose]();
+        ctx[Symbol.dispose]();
+        expect(surface.getReferenceCount()).toBe(unused);
+    });
+});
+
 describe("Pattern — createLinear", () => {
     it("reports its linear points", () => {
         const pattern = Pattern.createLinear(1, 2, 30, 40);
@@ -980,12 +1025,7 @@ describe("Surface — createForRectangle", () => {
         sub.flush();
         surface.flush();
 
-        expect([...surface.getData().slice(0, 16)]).toEqual([
-            0, 0, 0, 0,
-            0, 0, 0, 0,
-            255, 0, 0, 255,
-            255, 0, 0, 255,
-        ]);
+        expect([...surface.getData().slice(0, 16)]).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255]);
     });
 });
 
@@ -1061,7 +1101,7 @@ describe("Surface — getReferenceCount", () => {
     });
 });
 
-describe("ImageSurface (1)", () => {
+describe("ImageSurface", () => {
     it("creates an image surface", () => {
         const surface = ImageSurface.create(Format.ARGB32, 100, 50);
         expect(surface.getWidth()).toBe(100);
@@ -1084,9 +1124,7 @@ describe("ImageSurface (1)", () => {
         const surface = ImageSurface.create(Format.ARGB32, 10, 10);
         expect(surface.getStride()).toBeGreaterThanOrEqual(40);
     });
-});
 
-describe("ImageSurface (2)", () => {
     describe("getData", () => {
         it("returns data with correct length", () => {
             const surface = ImageSurface.create(Format.ARGB32, 10, 10);

@@ -1,180 +1,43 @@
 # Contributing to GTKX
 
-Thank you for your interest in contributing to GTKX. This document provides guidelines and instructions for contributing.
+Start with [Development Setup](https://gtkx.dev/contributing/development) to build the workspace and run an example. Read the [Development Principles](https://gtkx.dev/contributing/principles) for package boundaries and coding and testing standards. The [architecture overview](https://gtkx.dev/contributing/architecture) helps you locate the code responsible for a change.
 
-## Code of Conduct
+Follow the [Code of Conduct](CODE_OF_CONDUCT.md). Report conduct concerns to eugeniodepalo@gmail.com.
 
-This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md), based on [version 2.0 of the Contributor Covenant](https://www.contributor-covenant.org/version/2/0/code_of_conduct/). By participating, you are expected to uphold this code. Please report unacceptable behavior to eugeniodepalo@gmail.com.
+## Choose what to work on
 
-## Getting Started
+We fix open issues ourselves unless one is labelled [`help wanted`](https://github.com/gtkx-org/gtkx/labels/help%20wanted). A pull request for any other issue will be closed without review. If you would like to take an issue that lacks the label, please ask on it before you start.
 
-### Prerequisites
+Please run what you submit. Before you open a pull request, build the change and see it work: run every code sample a documentation change adds, and the tests a code change touches. This applies however the change was written, AI tools included, and we will close a pull request whose author has not run it.
 
-- **Node.js** 24 or later
-- **pnpm**
-- **Rust** stable, plus a nightly toolchain: `pnpm test` runs the native crate's address-sanitizer and Miri suites, which need `cargo +nightly`
+If an AI tool wrote a commit, that commit should carry the tool's `Co-Authored-By` trailer, which most tools add by default. We will close a pull request whose AI-written commits lack it without review.
 
-  ```bash
-  rustup toolchain install nightly --profile minimal \
-      --component llvm-tools-preview --component rust-src --component miri
-  ```
+## Submit a focused change
 
-- **Linux** with the development libraries listed below
+Use a short imperative commit subject of at most ten words. CI's `Verify workspace` check builds, tests, typechecks, and lints the affected projects; [Testing](https://gtkx.dev/contributing/testing#ci-verification-and-failure-reproduction) describes what it runs and how to reproduce a failing target. `pnpm build` emits JavaScript and declarations without checking types, so run a project's `typecheck` target to catch type errors before CI does.
 
-### System Dependencies
+Run `pnpm format` before committing. CI checks formatting as part of linting; [Development Setup](https://gtkx.dev/contributing/development#clone-and-build) covers formatting only changed files.
 
-Codegen reads GObject-Introspection data from the development packages installed on your machine, so `pnpm build` needs the GIR files for every library the workspace declares, not just GTK4. On Debian and Ubuntu:
+Follow the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) and add `Closes #N` only when the pull request resolves that issue. Include a screenshot for visible UI changes.
 
-```bash
-sudo apt install build-essential pkg-config gobject-introspection \
-    libgirepository1.0-dev libgtk-4-dev libadwaita-1-dev \
-    libgtksourceview-5-dev libwebkitgtk-6.0-dev
-```
+Breaking removals require a warning in an earlier minor release. Renamed symbols must use `@deprecated` with their introduction version; behavior changes need a CLI warning and an opt-in migration path. We add no unrelated features to a removal-only major and never introduce a deprecation in one, and every deprecation must update the next major's migration guide. Majors follow the schedule on [Releases](https://gtkx.dev/releases).
 
-GtkSourceView 5 and WebKitGTK 6 are required because the `gtk-demo` and `browser` examples declare them in their `gtkx.config.ts`. Package names differ by distribution; the [CI Docker image](.github/docker/Dockerfile) is the authoritative list, and also covers the runtime pieces the test suite needs (a Wayland compositor, D-Bus, icon themes, and fonts).
+## Add a version plan
 
-#### GStreamer and looping media
-
-GTK 4.20 and later compile the GStreamer media backend into `libgtk-4.so`, so any widget that plays media (`GtkVideo`, `GtkMediaFile`) pulls GStreamer into the test process. A looping stream is unsafe there: with looping enabled, `GstPlay` re-sets the same URI on `about-to-finish`, `uridecodebin3` starts a second play item in gapless mode, and `switch_and_activate_input_locked` (`gsturidecodebin3.c`) unlinks and relinks `decodebin3`'s request sink pad on a `gst_task` streaming thread while `urisourcebin`'s `free_output_slot` may be destroying that same pad. The pad can already be finalized when the relink runs, which surfaces as `g_object_ref: assertion 'G_IS_OBJECT (object)' failed` or `gst_pad_link_full: assertion 'GST_IS_PAD (sinkpad)' failed`, followed by a SIGSEGV on a non-main thread that kills the whole vitest worker.
-
-This is an upstream defect in gst-plugins-base and no released version fixes it: the only commits to `gsturidecodebin3.c` after 1.28.3 are `6a0695d9` and `8b83631e`, both of which land on `main` and the 1.29.2 development tag only, are absent from 1.28.4 and 1.28.5, and address unrelated bugs. There is therefore no minimum version to require, and no GTKX-side change can prevent it. Demos and tests avoid the gapless input switch instead, by not enabling looping on a media stream that GStreamer actually plays. `examples/gtk-demo/src/demos/drawing/images.tsx` plays its animated GIF once for that reason; upstream `gtk4-demo` loops the same GIF through a paintable that decodes the frames itself rather than a `GtkMediaFile`, so no GStreamer pipeline is involved there.
-
-Note that `GtkVideo`'s `loop` property only applies to streams loaded *after* it is set, and GObject assigns construct properties in the order the class registered them, which puts `file` before `loop`. A `<GtkVideo loop file={...} />` therefore reports `loop` as `true` while its media stream does not loop, and does not reach the code above. Making that property effective would make the upstream crash reachable again.
-
-### Development Setup
-
-1. **Fork and clone the repository:**
+Changes to public APIs, application behavior, or developer workflows need an Nx version plan:
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/gtkx.git
-cd gtkx
+pnpm plan
 ```
 
-2. **Install dependencies:**
+Write the changelog message for the people who will use the release. Describe observable behavior, compatibility changes, or required migrations. Omit private refactoring, dependency plumbing, and test-only changes. Publication alone does not make a package API public: `@gtkx/native` is entirely private implementation. Its internal changes need no plan; a native fix that changes application behavior should describe that effect without listing internal APIs.
 
-```bash
-pnpm install
-```
+Choose `major` for a breaking change, `minor` for a feature, or `patch` for a fix. When the current version is a prerelease, these choices organize the changelog while releases continue with the existing prerelease identifier. The `pre*` bumps are for maintainers starting a prerelease from a stable version.
 
-3. **Build all packages:**
+Documentation, repository tests, benchmarks, test configuration, Nx targets, private native implementation, and files outside published packages need no plan. Other shipped source, application templates (including their tests), package manifests, and package build logic remain checked.
 
-```bash
-pnpm build
-```
+CI fails a pull request that changes checked files without adding or updating a plan.
 
-## Making Changes
+## Get help
 
-### Branching Strategy
-
-1. Create a branch from `main`:
-
-```bash
-git checkout -b feat/your-feature-name
-```
-
-2. Use descriptive branch names:
-
-- `feat/` for new features
-- `fix/` for bug fixes
-- `docs/` for documentation changes
-- `refactor/` for code refactoring
-- `ci/` for build and CI changes
-
-### Commit Messages
-
-Write clear, concise commit messages:
-
-- Use the imperative mood ("Add feature" not "Added feature")
-- Keep the first line under 72 characters
-- Reference issues when applicable (`Fixes #123`)
-
-Examples:
-
-```
-Add support for GtkListView widget
-
-Implement the GtkListView component with selection support.
-Includes factory pattern for item rendering.
-
-Fixes #42
-```
-
-```
-Fix memory leak in signal handler cleanup
-```
-
-### Pull Request Process
-
-1. **Before submitting:**
-
-- Ensure all packages build: `pnpm build`
-- Ensure all tests pass: `pnpm test`
-- Ensure linting passes: `pnpm lint`
-- Ensure type checking passes: `pnpm typecheck`
-- Update documentation if needed
-
-2. **Create the pull request:**
-
-- Fill out the PR template
-- Provide a clear description of changes
-- Link related issues
-- Include screenshots for UI changes
-
-3. **Review process:**
-
-- Address review feedback
-- Keep the PR focused on a single concern
-- Rebase on `main` if needed to resolve conflicts
-
-## Issue Guidelines
-
-### Bug Reports
-
-When reporting bugs, include:
-
-- GTKX version (`npm list @gtkx/react`)
-- Node.js version (`node --version`)
-- Operating system and version
-- GTK4 version (`pkg-config --modversion gtk4`)
-- Steps to reproduce
-- Expected vs actual behavior
-- Error messages or stack traces
-- Minimal reproduction code if possible
-
-### Feature Requests
-
-For feature requests, describe:
-
-- The problem you're trying to solve
-- Your proposed solution
-- Alternative solutions you've considered
-- Whether you'd be willing to implement it
-
-Search existing issues before creating new ones to avoid duplicates.
-
-## Documentation
-
-### Updating Documentation
-
-The documentation site lives in `website/` and uses VitePress. Run it from the repository root through Nx, not from inside `website/`. The API reference is generated by TypeDoc from each package's built `dist/`, so the build task depends on the packages being built first. The dev task does not build them, so run `pnpm build` before your first preview.
-
-```bash
-pnpm nx run @gtkx/website:build # Build documentation
-pnpm nx run @gtkx/website:dev   # Local preview
-```
-
-### Examples
-
-Examples in `examples/` serve as both documentation and integration tests. When adding features, consider updating or adding examples to demonstrate usage.
-
-`examples/tutorial` is the exception: it is deliberately excluded from the pnpm workspace and installs GTKX from the registry, the way a project outside this repository does. Validate it against your working copy with `pnpm tutorial` from the root rather than building it directly.
-
-## Getting Help
-
-- **Questions:** Open a [GitHub Discussion](https://github.com/gtkx-org/gtkx/discussions)
-- **Bugs:** Open a [GitHub Issue](https://github.com/gtkx-org/gtkx/issues)
-- **Security:** Email eugeniodepalo@gmail.com directly; do not open a public issue (see SECURITY.md)
-
----
-
-Thank you for contributing to GTKX.
+Use [GitHub Discussions](https://github.com/gtkx-org/gtkx/discussions) for questions, [issues](https://github.com/gtkx-org/gtkx/issues) for bugs, and the private channel in [SECURITY.md](SECURITY.md) for vulnerabilities.

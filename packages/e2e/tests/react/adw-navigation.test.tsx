@@ -1,4 +1,4 @@
-import type { ReactNode, RefObject } from "react";
+import type { ReactElement, ReactNode, RefObject } from "react";
 import * as Adw from "@gtkx/gi/adw";
 import * as Gtk from "@gtkx/gi/gtk";
 import {
@@ -8,31 +8,14 @@ import {
     AdwSidebar,
     AdwSidebarItem,
     AdwSidebarSection,
+    AdwSpinner,
 } from "@gtkx/jsx/adw";
 import { GtkLabel, GtkNotebook, GtkNotebookPage, GtkStack, GtkStackPage } from "@gtkx/jsx/gtk";
-import { render, screen } from "@gtkx/testing";
+import { act, render, screen } from "@gtkx/testing";
 import { renderChildren } from "@gtkx/testing/internal";
 import { createRef } from "react";
 import { describe, expect, it } from "vitest";
 import { TwoNavigationPages } from "../helpers/navigation-view-render.js";
-
-function ReorderablePageApp({
-    notebookRef,
-    contentRef,
-    isReorderable,
-}: {
-    notebookRef: RefObject<Gtk.Notebook | null>;
-    contentRef: RefObject<Gtk.Label | null>;
-    isReorderable: boolean;
-}) {
-    return (
-        <GtkNotebook ref={notebookRef}>
-            <GtkNotebookPage tabLabel="Page" reorderable={isReorderable}>
-                <GtkLabel ref={contentRef}>Content</GtkLabel>
-            </GtkNotebookPage>
-        </GtkNotebook>
-    );
-}
 
 const getItemTitles = (sidebar: Adw.Sidebar | null): string[] => {
     const titles: string[] = [];
@@ -70,7 +53,7 @@ const renderSidebar = async (children: ReactNode): Promise<Adw.Sidebar> => {
     return current;
 };
 
-describe("render - NavigationPage (1)", () => {
+describe("render - NavigationPage", () => {
     it("adds page with id", async () => {
         const viewRef = createRef<Adw.NavigationView>();
 
@@ -83,7 +66,7 @@ describe("render - NavigationPage (1)", () => {
         );
 
         await screen.findByText("Home Content");
-        expect(viewRef.current?.findPage("home")).not.toBeNull();
+        expect(viewRef.current?.findPage("home")).toBeInstanceOf(Adw.NavigationPage);
     });
 
     it("adds page with title", async () => {
@@ -110,12 +93,10 @@ describe("render - NavigationPage (1)", () => {
             </AdwNavigationView>,
         );
 
-        expect(viewRef.current?.findPage("page1")).not.toBeNull();
-        expect(viewRef.current?.findPage("page2")).not.toBeNull();
+        expect(viewRef.current?.findPage("page1")).toBeInstanceOf(Adw.NavigationPage);
+        expect(viewRef.current?.findPage("page2")).toBeInstanceOf(Adw.NavigationPage);
     });
-});
 
-describe("render - NavigationPage (2)", () => {
     it("sets canPop property", async () => {
         const viewRef = createRef<Adw.NavigationView>();
 
@@ -150,14 +131,16 @@ describe("render - NavigationPage (2)", () => {
             );
         }
 
-        await render(<App shouldShowPage={true} />);
-        expect(viewRef.current?.findPage("removable")).not.toBeNull();
-        await render(<App shouldShowPage={false} />);
-        expect(viewRef.current?.findPage("removable")).toBeNull();
-    });
-});
+        const { rerender } = await render(<App shouldShowPage={true} />);
+        const view = viewRef.current;
+        expect(view?.findPage("removable")).toBeInstanceOf(Adw.NavigationPage);
 
-describe("render - NavigationPage (3)", () => {
+        await rerender(<App shouldShowPage={false} />);
+
+        expect(viewRef.current).toBe(view);
+        expect(view?.findPage("removable")).toBeNull();
+    });
+
     it("updates page title when prop changes", async () => {
         const viewRef = createRef<Adw.NavigationView>();
 
@@ -171,11 +154,15 @@ describe("render - NavigationPage (3)", () => {
             );
         }
 
-        await render(<App title="Initial Title" />);
-        let page = viewRef.current?.findPage("dynamic");
+        const { rerender } = await render(<App title="Initial Title" />);
+        const view = viewRef.current;
+        const page = view?.findPage("dynamic");
         expect(page).toHaveObjectProperty("title", "Initial Title");
-        await render(<App title="Updated Title" />);
-        page = viewRef.current?.findPage("dynamic");
+
+        await rerender(<App title="Updated Title" />);
+
+        expect(viewRef.current).toBe(view);
+        expect(view?.findPage("dynamic")).toBe(page);
         expect(page).toHaveObjectProperty("title", "Updated Title");
     });
 
@@ -192,11 +179,15 @@ describe("render - NavigationPage (3)", () => {
             );
         }
 
-        await render(<App canPop={true} />);
-        let page = viewRef.current?.findPage("page");
+        const { rerender } = await render(<App canPop={true} />);
+        const view = viewRef.current;
+        const page = view?.findPage("page");
         expect(page).toHaveObjectProperty("canPop", true);
-        await render(<App canPop={false} />);
-        page = viewRef.current?.findPage("page");
+
+        await rerender(<App canPop={false} />);
+
+        expect(viewRef.current).toBe(view);
+        expect(view?.findPage("page")).toBe(page);
         expect(page).toHaveObjectProperty("canPop", false);
     });
 });
@@ -233,13 +224,17 @@ describe("render - NavigationSplitView", () => {
         }
 
         const { rerender } = await render(<App shouldShowContent={true} />);
-        expect(viewRef.current?.getContent()).not.toBeNull();
+        const view = viewRef.current;
+        expect(view?.getContent()).toBeInstanceOf(Adw.NavigationPage);
+
         await rerender(<App shouldShowContent={false} />);
-        expect(viewRef.current?.getContent()).toBeNull();
+
+        expect(viewRef.current).toBe(view);
+        expect(view?.getContent()).toBeNull();
     });
 });
 
-describe("render - page adoption > NotebookPage (1)", () => {
+describe("render - page adoption > NotebookPage", () => {
     it("exposes the real Gtk.NotebookPage through ref", async () => {
         const notebookRef = createRef<Gtk.Notebook>();
         const contentRef = createRef<Gtk.Label>();
@@ -275,25 +270,30 @@ describe("render - page adoption > NotebookPage (1)", () => {
         expect(page).toHaveObjectProperty("detachable", true);
         expect(page).toHaveObjectProperty("menuLabel", "Menu Entry");
     });
-});
 
-describe("render - page adoption > NotebookPage (2)", () => {
     it("resets a page prop to its default when it is removed", async () => {
-        const notebookRef = createRef<Gtk.Notebook>();
-        const contentRef = createRef<Gtk.Label>();
+        const pageRef = createRef<Gtk.NotebookPage>();
 
         const { rerender } = await render(
-            <ReorderablePageApp notebookRef={notebookRef} contentRef={contentRef} isReorderable={true} />,
+            <GtkNotebook>
+                <GtkNotebookPage ref={pageRef} tabLabel="Page" reorderable>
+                    <GtkLabel>Content</GtkLabel>
+                </GtkNotebookPage>
+            </GtkNotebook>,
         );
 
-        let page = notebookRef.current?.getPage(contentRef.current as Gtk.Widget);
+        const page = pageRef.current;
         expect(page).toHaveObjectProperty("reorderable", true);
 
         await rerender(
-            <ReorderablePageApp notebookRef={notebookRef} contentRef={contentRef} isReorderable={false} />,
+            <GtkNotebook>
+                <GtkNotebookPage ref={pageRef} tabLabel="Page">
+                    <GtkLabel>Content</GtkLabel>
+                </GtkNotebookPage>
+            </GtkNotebook>,
         );
 
-        page = notebookRef.current?.getPage(contentRef.current as Gtk.Widget);
+        expect(pageRef.current).toBe(page);
         expect(page).toHaveObjectProperty("reorderable", false);
     });
 });
@@ -357,5 +357,144 @@ describe("render - AdwSidebar", () => {
         const { rerender } = await renderChildren(["Home", "Trash"], buildSidebar(ref));
         await rerender(["Home", "Documents", "Trash"]);
         expect(getItemTitles(ref.current)).toEqual(["Home", "Documents", "Trash"]);
+    });
+
+    it("adds a suffix after changing to page mode", async () => {
+        const sidebarRef = createRef<Adw.Sidebar>();
+        const itemRef = createRef<Adw.SidebarItem>();
+        const spinnerRef = createRef<Adw.Spinner>();
+
+        function App({ isLoading }: { isLoading: boolean }) {
+            return (
+                <AdwSidebar ref={sidebarRef}>
+                    <AdwSidebarSection>
+                        <AdwSidebarItem
+                            ref={itemRef}
+                            title="Files"
+                            suffix={isLoading ? <AdwSpinner ref={spinnerRef} /> : null}
+                        />
+                    </AdwSidebarSection>
+                </AdwSidebar>
+            );
+        }
+
+        const { rerender } = await render(<App isLoading={false} />);
+
+        await act(() => {
+            sidebarRef.current?.setMode(Adw.SidebarMode.PAGE);
+        });
+
+        await rerender(<App isLoading />);
+
+        expect(itemRef.current?.getSuffix()).toBe(spinnerRef.current);
+        expect(spinnerRef.current).toBeRooted();
+
+        const spinner = spinnerRef.current;
+
+        if (spinner === null) {
+            throw new Error("expected the suffix spinner to be mounted");
+        }
+
+        await act(() => {
+            sidebarRef.current?.setMode(Adw.SidebarMode.SIDEBAR);
+        });
+
+        await rerender(<App isLoading />);
+        expect(itemRef.current?.getSuffix()).toBe(spinner);
+        expect(spinner).toBeRooted();
+
+        await rerender(<App isLoading={false} />);
+        expect(itemRef.current?.getSuffix()).toBeNull();
+        expect(spinner.getParent()).toBeNull();
+    });
+
+    it("preserves a declared placeholder and suffix through mode changes", async () => {
+        const sidebarRef = createRef<Adw.Sidebar>();
+        const itemRef = createRef<Adw.SidebarItem>();
+        const placeholderRef = createRef<Gtk.Label>();
+        const suffixRef = createRef<Adw.Spinner>();
+
+        function App({ mode, suffix }: { mode: Adw.SidebarMode; suffix: ReactElement | null }) {
+            return (
+                <AdwSidebar
+                    ref={sidebarRef}
+                    mode={mode}
+                    placeholder={<GtkLabel ref={placeholderRef}>Nothing here</GtkLabel>}
+                >
+                    <AdwSidebarSection>
+                        <AdwSidebarItem ref={itemRef} title="Files" suffix={suffix} />
+                        <AdwSidebarItem title="Trash" />
+                    </AdwSidebarSection>
+                </AdwSidebar>
+            );
+        }
+
+        const { rerender } = await render(<App mode={Adw.SidebarMode.SIDEBAR} suffix={null} />);
+        for (const mode of [Adw.SidebarMode.PAGE, Adw.SidebarMode.SIDEBAR, Adw.SidebarMode.PAGE]) {
+            await rerender(<App mode={mode} suffix={null} />);
+        }
+
+        await rerender(<App mode={Adw.SidebarMode.PAGE} suffix={<AdwSpinner ref={suffixRef} />} />);
+        expect(itemRef.current?.getSuffix()).toBeInstanceOf(Adw.Spinner);
+        expect(getItemTitles(sidebarRef.current)).toEqual(["Files", "Trash"]);
+        expect(sidebarRef.current?.getPlaceholder()).toBe(placeholderRef.current);
+        expect(itemRef.current?.getSuffix()).toBe(suffixRef.current);
+        expect(suffixRef.current).toBeRooted();
+    });
+
+    it("keeps items and suffixes stable through repeated mode changes", async () => {
+        const sidebarRef = createRef<Adw.Sidebar>();
+        const itemRef = createRef<Adw.SidebarItem>();
+
+        function App({ mode, titles, suffix }: { mode: Adw.SidebarMode; titles: string[]; suffix: string | null }) {
+            return (
+                <AdwSidebar ref={sidebarRef} mode={mode}>
+                    <AdwSidebarSection>
+                        {titles.map((title) => (
+                            <AdwSidebarItem
+                                key={title}
+                                ref={title === "Files" ? itemRef : undefined}
+                                title={title}
+                                suffix={
+                                    title === "Files" && suffix !== null ? (
+                                        <GtkLabel key={suffix}>{suffix}</GtkLabel>
+                                    ) : null
+                                }
+                            />
+                        ))}
+                    </AdwSidebarSection>
+                </AdwSidebar>
+            );
+        }
+
+        const { rerender, unmount } = await render(
+            <App mode={Adw.SidebarMode.SIDEBAR} titles={["Files", "Trash"]} suffix={null} />,
+        );
+
+        for (const mode of [Adw.SidebarMode.PAGE, Adw.SidebarMode.SIDEBAR, Adw.SidebarMode.PAGE]) {
+            await rerender(<App mode={mode} titles={["Files", "Trash"]} suffix={null} />);
+        }
+
+        await rerender(<App mode={Adw.SidebarMode.PAGE} titles={["Files", "Trash"]} suffix="Scanning" />);
+        expect(itemRef.current?.getSuffix()).toHaveTextContent("Scanning");
+
+        await rerender(<App mode={Adw.SidebarMode.PAGE} titles={["Files"]} suffix="Done" />);
+        expect(getItemTitles(sidebarRef.current)).toEqual(["Files"]);
+        expect(itemRef.current?.getSuffix()).toHaveTextContent("Done");
+
+        await rerender(<App mode={Adw.SidebarMode.SIDEBAR} titles={["Files", "Archive"]} suffix="Done" />);
+        expect(getItemTitles(sidebarRef.current)).toEqual(["Files", "Archive"]);
+        expect(itemRef.current?.getSuffix()).toHaveTextContent("Done");
+
+        const suffix = itemRef.current?.getSuffix();
+
+        if (suffix === null || suffix === undefined) {
+            throw new Error("expected the updated suffix to be mounted");
+        }
+
+        await unmount();
+        expect(sidebarRef.current).toBeNull();
+        expect(itemRef.current).toBeNull();
+        expect(suffix).not.toBeRooted();
     });
 });

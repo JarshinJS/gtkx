@@ -10,11 +10,16 @@ use crate::api::{handle_newtype, native_result, type_from_bigint};
 use crate::ffi::codec::{
     Ownership, acquire_construction_ref, release_construction_ref, tracked_gobject_value,
 };
+use crate::host::callback_error::CallbackErrorScope;
 use crate::value::{pending_wrapper, wrapper};
 
 type Associator<'a> = Function<'a, FnArgs<(Unknown<'a>, Unknown<'a>)>, ()>;
 
-handle_newtype!(ValueHandle, *const gobject_ffi::GValue);
+handle_newtype!(
+    ValueHandle,
+    *const gobject_ffi::GValue,
+    size_of::<gobject_ffi::GValue>()
+);
 
 struct ConstructProperties {
     names: Vec<CString>,
@@ -44,17 +49,8 @@ impl ConstructProperties {
                 .collect::<Result<_>>()?,
             values: values
                 .iter()
-                .map(|value| {
-                    if value.0.is_null() {
-                        return Err(Error::new(
-                            Status::InvalidArg,
-                            "new_object: property value handle must not be null",
-                        ));
-                    }
-
-                    Ok(unsafe { std::ptr::read(value.0) })
-                })
-                .collect::<Result<_>>()?,
+                .map(|value| unsafe { std::ptr::read_unaligned(value.ptr) })
+                .collect(),
         })
     }
 
@@ -68,10 +64,20 @@ impl ConstructProperties {
     }
 }
 
+/// Everything here speaks `GObject`: the constructor, the construction reference and the wrapper
+/// the instance carries. A classed, instantiatable type is not enough, since a `GParamSpec` is both
+/// and its class is not a `GObjectClass`, so reading properties out of it is a type confusion.
 fn ensure_instantiable(type_: glib::Type) -> Result<()> {
-    let is_abstract = unsafe {
-        gobject_ffi::g_type_test_flags(type_.into_glib(), gobject_ffi::G_TYPE_FLAG_ABSTRACT) != 0
-    };
+    if !type_.is_a(glib::Type::OBJECT) {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("new_object: type '{type_}' does not derive from GObject"),
+        ));
+    }
+
+    let raw = type_.into_glib();
+    let is_abstract =
+        unsafe { gobject_ffi::g_type_test_flags(raw, gobject_ffi::G_TYPE_FLAG_ABSTRACT) != 0 };
 
     if is_abstract {
         return Err(Error::new(
@@ -118,7 +124,7 @@ fn associate_constructed(
 ) -> Result<()> {
     unsafe { acquire_construction_ref(ptr) };
     let handle = native_result("new_object", unsafe {
-        tracked_gobject_value(env, ptr, Ownership::Full)
+        tracked_gobject_value(env, ptr, Ownership::Full, false)
     })?;
     let wrapper = unsafe { Unknown::from_napi_value(env.raw(), wrapper.raw()) }?;
 
@@ -172,16 +178,42 @@ pub fn new_object<'env>(
     env: &'env Env,
     gtype: BigInt,
     names: Vec<String>,
-    #[napi(ts_arg_type = "ExternalObject<Handle>[]")] values: Vec<ValueHandle>,
+    #[napi(ts_arg_type = "ExternalObject<Handle>[]")] values: Vec<Unknown<'env>>,
     wrapper: Object<'env>,
     #[napi(ts_arg_type = "(handle: ExternalObject<Handle>, wrapper: object) => void")]
     associate: Associator<'env>,
 ) -> Result<Option<Object<'env>>> {
-    let type_ = type_from_bigint(&gtype, "new_object:")?;
-    ensure_instantiable(type_)?;
-    let properties = ConstructProperties::new(names, &values)?;
-    let guard = unsafe { pending_wrapper::push(type_.into_glib(), wrapper.raw(), associate.raw()) };
-    let ptr = unsafe { construct(type_, &properties) }?;
+    let _errors = CallbackErrorScope::open(*env);
+    let result = (|| {
+        let type_ = type_from_bigint(&gtype, "new_object:")?;
+        ensure_instantiable(type_)?;
+        let handles = values
+            .iter()
+            .map(|value| ValueHandle::from_unknown(*value))
+            .collect::<Result<Vec<_>>>()?;
+        let properties = ConstructProperties::new(names, &handles)?;
+        let _property_values =
+            crate::api::value_pointer::PropertyValueScope::for_values(env, &values)?;
+        let guard =
+            unsafe { pending_wrapper::push(type_.into_glib(), wrapper.raw(), associate.raw()) };
+        let ptr = unsafe { construct(type_, &properties) }?;
+        let existing = finish_construction(env, ptr, &guard, type_, &wrapper, &associate)?;
 
-    finish_construction(env, ptr, &guard, type_, &wrapper, &associate)
+        for (name, value) in properties.names.iter().zip(&values) {
+            let name = name
+                .to_str()
+                .map_err(|error| Error::from_reason(error.to_string()))?;
+            crate::api::value_pointer::retain_property_value(env, ptr, name, *value)?;
+        }
+
+        Ok(existing)
+    })();
+    drop(values);
+    if CallbackErrorScope::has_error() {
+        return Err(Error::new(
+            Status::GenericFailure,
+            "A native callback threw an exception",
+        ));
+    }
+    result
 }

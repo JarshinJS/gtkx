@@ -1,23 +1,22 @@
-/** A fundamental C type GIR can name, collapsed to the marshalling category GTKX treats it as. */
 type PrimitiveCategory =
-    | "void" |
-    "boolean" |
-    "int8" |
-    "uint8" |
-    "int16" |
-    "uint16" |
-    "int32" |
-    "uint32" |
-    "int64" |
-    "uint64" |
-    "bigint64" |
-    "biguint64" |
-    "gtype" |
-    "float32" |
-    "float64" |
-    "string" |
-    "unichar" |
-    "pointer";
+    | "void"
+    | "boolean"
+    | "int8"
+    | "uint8"
+    | "int16"
+    | "uint16"
+    | "int32"
+    | "uint32"
+    | "int64"
+    | "uint64"
+    | "bigint64"
+    | "biguint64"
+    | "gtype"
+    | "float32"
+    | "float64"
+    | "string"
+    | "unichar"
+    | "pointer";
 
 const PRIMITIVE_SIZE: Record<PrimitiveCategory, number> = {
     void: 0,
@@ -69,13 +68,16 @@ const PRIMITIVE_BY_NAME: Map<string, PrimitiveCategory> = new Map([
     ["gint64", "bigint64"],
     ["long", "bigint64"],
     ["gssize", "int64"],
-    ["gintptr", "int64"],
+    ["gintptr", "pointer"],
     ["gulong", "biguint64"],
     ["guint64", "biguint64"],
     ["gsize", "uint64"],
-    ["guintptr", "uint64"],
+    ["guintptr", "pointer"],
     ["GType", "gtype"],
     ["time_t", "bigint64"],
+    ["off_t", "bigint64"],
+    ["dev_t", "biguint64"],
+    ["socklen_t", "uint32"],
     ["pid_t", "int32"],
     ["uid_t", "uint32"],
     ["gid_t", "uint32"],

@@ -1,20 +1,30 @@
-import { existsSync, realpathSync } from "node:fs";
+import { isPathInside, toPosixPath } from "@gtkx/utils";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { posix, relative, resolve } from "node:path";
 import type { DeployPayload, DeploySettings } from "../types.js";
+import { LOCALE_DIRNAME } from "../../i18n/catalogs.js";
+import { I18N_RUNTIME_CONFIG_FILENAME } from "../../i18n/runtime-config.js";
+import { BUILD_NOTICES_FILENAME } from "../../internal/build-manifest.js";
+import { FONTS_DIR } from "../../internal/font-path.js";
 import { listFilesRecursive } from "../../internal/list-files.js";
 import { BUNDLE_FILENAME } from "../../vite-plugins/esm-extension.js";
+import { WORKER_DIR } from "../../vite-plugins/worker.js";
 import { renderDbusService } from "../freedesktop/dbus-service.js";
-import { renderDesktopEntry } from "../freedesktop/desktop-entry.js";
-import { renderMetainfo } from "../freedesktop/metainfo.js";
-import { renderMimePackage } from "../freedesktop/mime-package.js";
+import { BINDING_FILENAME } from "../native-addon.js";
 import { optional } from "../nfpm/optional.js";
 import { renderNotices } from "../notices/render.js";
 import { executableModeFor } from "../payload/copy-tree.js";
 import { iconPathFor } from "../payload/icons.js";
 import { renderLauncher } from "../payload/launcher.js";
-import { licenseDestination, nodeLicenseDestination, NOTICES_FILENAME, noticesDestination } from "../payload/stage.js";
-import { isInside } from "../settings/paths.js";
-import { pnpmPathFor, type PnpmPin, pnpmSources } from "./flatpak-pnpm.js";
+import {
+    i18nConfigDestination,
+    licenseDestination,
+    nodeLicenseDestination,
+    NOTICES_FILENAME,
+    noticesDestination,
+    renderInstalledI18nConfig,
+} from "../payload/stage.js";
+import { pnpmPathFor, type PnpmPin, pnpmSetupCommands, pnpmSources } from "./flatpak-pnpm.js";
 import { DESTINATION, type FlatpakModule, postInstallCommands, validationCommands } from "./flatpak-prebuilt.js";
 import {
     detectPackageManager,
@@ -24,7 +34,9 @@ import {
     type PackageManager,
     pnpmPinFor,
     resolveGitSource,
+    yarnPinFor,
 } from "./flatpak-sources.js";
+import { yarnOfflineEnv, yarnPathFor, type YarnPin, yarnSetupCommands, yarnSources } from "./flatpak-yarn.js";
 
 type InstalledFile = {
     destination: string;
@@ -48,7 +60,7 @@ const inlineSource = (fileName: string, contents: string): FlatpakModule => ({
 });
 
 const projectRelative = (settings: DeploySettings, path: string): string =>
-    relative(settings.paths.root, path).replaceAll("\\", "/");
+    toPosixPath(relative(settings.paths.root, path));
 
 const shellArgument = (value: string): string =>
     PLAIN_ARGUMENT.test(value) ? value : `'${value.split("'").join(QUOTE_ESCAPE)}'`;
@@ -60,15 +72,19 @@ const installCommand = (source: string, destination: string, mode: string): stri
 
 const runtimeInstallCommands = (settings: DeploySettings, nodeExtensionPath: string): string[] => {
     const lib = `${DESTINATION}/lib/${settings.binaryName}`;
+    const locale = `${DESTINATION}/share/${LOCALE_DIRNAME}`;
 
     return [
         installCommand(`${nodeExtensionPath}/bin/node`, `${lib}/node`, "m755"),
         installCommand(`dist/${BUNDLE_FILENAME}`, `${lib}/${BUNDLE_FILENAME}`, "m644"),
-        installCommand("dist/gtkx.node", `${lib}/gtkx.node`, "m755"),
+        installCommand(`dist/${BINDING_FILENAME}`, `${lib}/${BINDING_FILENAME}`, "m755"),
         "test ! -f dist/gtkx.gresource || " + installCommand("dist/gtkx.gresource", `${lib}/gtkx.gresource`, "m644"),
-        "test ! -f dist/gschemas.compiled || " +
-        installCommand("dist/gschemas.compiled", `${lib}/gschemas.compiled`, "m644"),
         `test ! -d dist/assets || cp -a dist/assets ${lib}/assets`,
+        `test ! -d dist/${WORKER_DIR} || cp -a dist/${WORKER_DIR} ${lib}/${WORKER_DIR}`,
+        `test ! -d dist/${FONTS_DIR} || cp -a dist/${FONTS_DIR} ${lib}/${FONTS_DIR}`,
+        `test ! -d dist/${LOCALE_DIRNAME} || { mkdir -p ${locale} && cp -a dist/${LOCALE_DIRNAME}/. ${locale}/; }`,
+        `test ! -f dist/${I18N_RUNTIME_CONFIG_FILENAME} || ` +
+            installCommand(I18N_RUNTIME_CONFIG_FILENAME, `${DESTINATION}/${i18nConfigDestination(settings)}`, "m644"),
         installCommand(LAUNCHER_FILENAME, `${DESTINATION}/bin/${settings.binaryName}`, "m755"),
     ];
 };
@@ -80,27 +96,58 @@ const activationSource = (settings: DeploySettings): FlatpakModule[] =>
 
 const activationInstallCommands = (settings: DeploySettings): string[] =>
     settings.isDbusActivatable
-        ? [installCommand(
-                `${settings.applicationId}.service`,
-                `${DESTINATION}/share/dbus-1/services/${settings.applicationId}.service`,
-                "m644",
-            )]
+        ? [
+              installCommand(
+                  `${settings.applicationId}.service`,
+                  `${DESTINATION}/share/dbus-1/services/${settings.applicationId}.service`,
+                  "m644",
+              ),
+          ]
         : [];
 
-const mimeSources = (settings: DeploySettings): FlatpakModule[] => {
-    const contents = renderMimePackage(settings);
+const stagedContents = (payload: DeployPayload, destination: string): string => {
+    const file = payload.stage.find((candidate) => candidate.rel === destination);
 
-    return contents === null ? [] : [inlineSource(`${settings.applicationId}.xml`, contents)];
+    if (file === undefined) {
+        throw new Error(`Cannot render the source Flatpak: ${destination} was not staged`);
+    }
+
+    return readFileSync(file.abs, "utf8");
+};
+
+const stagedMetadataSources = (payload: DeployPayload): FlatpakModule[] => {
+    const settings = payload.settings;
+
+    return [
+        inlineSource(
+            `${settings.applicationId}.desktop`,
+            stagedContents(payload, posix.join("share", "applications", `${settings.applicationId}.desktop`)),
+        ),
+        inlineSource(
+            `${settings.applicationId}.metainfo.xml`,
+            stagedContents(payload, posix.join("share", "metainfo", `${settings.applicationId}.metainfo.xml`)),
+        ),
+        ...(settings.fileAssociations.length === 0
+            ? []
+            : [
+                  inlineSource(
+                      `${settings.applicationId}.xml`,
+                      stagedContents(payload, posix.join("share", "mime", "packages", `${settings.applicationId}.xml`)),
+                  ),
+              ]),
+    ];
 };
 
 const mimeInstallCommands = (settings: DeploySettings): string[] =>
     settings.fileAssociations.length === 0
         ? []
-        : [installCommand(
-                `${settings.applicationId}.xml`,
-                `${DESTINATION}/share/mime/packages/${settings.applicationId}.xml`,
-                "m644",
-            )];
+        : [
+              installCommand(
+                  `${settings.applicationId}.xml`,
+                  `${DESTINATION}/share/mime/packages/${settings.applicationId}.xml`,
+                  "m644",
+              ),
+          ];
 
 const metadataInstallCommands = (settings: DeploySettings): string[] => [
     installCommand(
@@ -120,47 +167,46 @@ const metadataInstallCommands = (settings: DeploySettings): string[] => [
 const schemaInstallCommands = (settings: DeploySettings): string[] =>
     settings.paths.schemaFiles.map((file) => {
         const name = posix.basename(file);
+        const source = projectRelative(settings, file);
+        const destination = `${DESTINATION}/share/glib-2.0/schemas/${shellArgument(name)}`;
+        assertInsideProject(settings, { destination, source, resolved: file });
 
-        return installCommand(
-            projectRelative(settings, file),
-            `${DESTINATION}/share/glib-2.0/schemas/${shellArgument(name)}`,
-            "m644",
-        );
+        return installCommand(source, destination, "m644");
     });
 
 const iconInstallCommand = (settings: DeploySettings, source: string, rel: string): string =>
     installCommand(
         projectRelative(settings, source),
-        `${DESTINATION}/share/icons/${shellArgument(rel.replaceAll("\\", "/"))}`,
+        `${DESTINATION}/share/icons/${shellArgument(toPosixPath(rel))}`,
         "m644",
     );
 
 const iconInstallCommands = (settings: DeploySettings): string[] => {
-    const { iconsDir, iconFile } = settings.paths;
+    const source = settings.paths.applicationIcon;
 
-    if (iconFile !== null) {
-        return [iconInstallCommand(settings, iconFile, iconPathFor(settings, iconFile))];
+    if (source.kind === "file") {
+        return [iconInstallCommand(settings, source.path, iconPathFor(settings, source.path))];
     }
 
-    if (iconsDir === null) {
+    if (source.kind === "none") {
         return [];
     }
 
-    return listFilesRecursive(iconsDir).map((icon) => iconInstallCommand(settings, icon.absPath, icon.rel));
+    return listFilesRecursive(source.path).map((icon) => iconInstallCommand(settings, icon.absPath, icon.rel));
 };
 
 const assertInsideProject = (settings: DeploySettings, installed: InstalledFile): void => {
     const { resolved } = installed;
     const target = existsSync(resolved) ? realpathSync(resolved) : resolved;
 
-    if (isInside(settings.paths.root, target)) {
+    if (isPathInside(settings.paths.root, target)) {
         return;
     }
 
     throw new Error(
         `Cannot install "${installed.destination}" from "${installed.source}": a source-mode manifest builds from ` +
-        `your git checkout, so every file it installs has to live inside ${settings.paths.root} and be committed. ` +
-        "Move it into the project, or drop it from the source build.",
+            `your git checkout, so every file it installs has to live inside ${settings.paths.root} and be committed. ` +
+            "Move it into the project, or drop it from the source build.",
     );
 };
 
@@ -181,9 +227,11 @@ const licenseInstallCommands = (settings: DeploySettings): string[] => {
 const noticesInstallCommands = (settings: DeploySettings): string[] => {
     const extensionLicense = `${nodeExtensionPathFor(settings)}/LICENSE`;
     const nodeTarget = `${DESTINATION}/${shellArgument(nodeLicenseDestination(settings))}`;
+    const noticeTarget = `${DESTINATION}/${shellArgument(noticesDestination(settings))}`;
 
     return [
-        installCommand(NOTICES_FILENAME, `${DESTINATION}/${shellArgument(noticesDestination(settings))}`, "m644"),
+        installCommand(NOTICES_FILENAME, noticeTarget, "m644"),
+        `cat dist/${BUILD_NOTICES_FILENAME} >> ${noticeTarget}`,
         `test ! -f ${extensionLicense} || ${installCommand(extensionLicense, nodeTarget, "m644")}`,
     ];
 };
@@ -203,9 +251,17 @@ const extraFileInstallCommands = (settings: DeploySettings): string[] =>
 
 const moduleDirFor = (settings: DeploySettings): string => `${MODULE_BUILD_ROOT}/${settings.binaryName}`;
 
-const offlineEnvFor = (manager: PackageManager, settings: DeploySettings): Record<string, string> => {
+const offlineEnvFor = (
+    manager: PackageManager,
+    settings: DeploySettings,
+    yarnPin: YarnPin | null,
+): Record<string, string> => {
     if (manager === "pnpm") {
         return {};
+    }
+
+    if (yarnPin !== null) {
+        return yarnOfflineEnv(moduleDirFor(settings));
     }
 
     if (manager === "yarn") {
@@ -215,15 +271,33 @@ const offlineEnvFor = (manager: PackageManager, settings: DeploySettings): Recor
     return { npm_config_cache: `${moduleDirFor(settings)}/${NPM_CACHE_DIR}`, npm_config_offline: "true" };
 };
 
-const appendPathFor = (settings: DeploySettings, pin: PnpmPin | null, nodeExtensionPath: string): string =>
-    pin === null
-        ? `${nodeExtensionPath}/bin`
-        : `${pnpmPathFor(moduleDirFor(settings))}:${nodeExtensionPath}/bin`;
+const vendoredPathFor = (settings: DeploySettings, pin: PnpmPin | null, yarnPin: YarnPin | null): string | null => {
+    if (pin !== null) {
+        return pnpmPathFor(moduleDirFor(settings));
+    }
 
-const flatpakSourceModule = (payload: DeployPayload): FlatpakModule => {
+    return yarnPin === null ? null : yarnPathFor(moduleDirFor(settings));
+};
+
+const appendPathFor = (vendoredPath: string | null, nodeExtensionPath: string): string =>
+    vendoredPath === null ? `${nodeExtensionPath}/bin` : `${vendoredPath}:${nodeExtensionPath}/bin`;
+
+const sourceBuildCommand = (settings: DeploySettings): string => {
+    const configFile = projectRelative(settings, settings.configFile);
+    assertInsideProject(settings, {
+        destination: "the Flatpak build configuration",
+        source: configFile,
+        resolved: settings.configFile,
+    });
+
+    return `npx gtkx build --config ${pathArgument(configFile)}`;
+};
+
+const flatpakSourceModule = async (payload: DeployPayload): Promise<FlatpakModule> => {
     const settings = payload.settings;
     const manager = detectPackageManager(settings);
     const pin = pnpmPinFor(settings, manager);
+    const yarnPin = yarnPinFor(settings, manager);
     const postInstall = postInstallCommands(payload);
     const nodeExtensionPath = nodeExtensionPathFor(settings);
 
@@ -231,32 +305,38 @@ const flatpakSourceModule = (payload: DeployPayload): FlatpakModule => {
         name: settings.binaryName,
         buildsystem: "simple",
         "build-options": {
-            "append-path": appendPathFor(settings, pin, nodeExtensionPath),
-            env: { npm_config_nodedir: nodeExtensionPath, ...offlineEnvFor(manager, settings) },
+            "append-path": appendPathFor(vendoredPathFor(settings, pin, yarnPin), nodeExtensionPath),
+            env: { npm_config_nodedir: nodeExtensionPath, ...offlineEnvFor(manager, settings, yarnPin) },
             strip: false,
             "no-debuginfo": true,
         },
         sources: [
             resolveGitSource(settings),
-            ...(pin === null ? [] : pnpmSources(pin, moduleDirFor(settings))),
+            ...(pin === null ? [] : await pnpmSources(pin, moduleDirFor(settings))),
+            ...(yarnPin === null ? [] : await yarnSources(yarnPin, moduleDirFor(settings))),
             GENERATED_SOURCES,
-            inlineSource(`${settings.applicationId}.desktop`, renderDesktopEntry(settings)),
-            inlineSource(`${settings.applicationId}.metainfo.xml`, renderMetainfo(settings)),
-            ...mimeSources(settings),
+            ...stagedMetadataSources(payload),
             inlineSource(LAUNCHER_FILENAME, renderLauncher(settings)),
-            inlineSource(NOTICES_FILENAME, renderNotices(settings, payload.notices)),
+            inlineSource(I18N_RUNTIME_CONFIG_FILENAME, renderInstalledI18nConfig(settings)),
+            inlineSource(
+                NOTICES_FILENAME,
+                renderNotices(settings, payload.notices.flatpak) +
+                    `The bundled files listed below are installed in ${RUNTIME_PREFIX}/lib/${settings.binaryName}.\n\n`,
+            ),
             ...activationSource(settings),
         ],
         "build-commands": [
+            ...(pin === null ? [] : pnpmSetupCommands(pin)),
+            ...(yarnPin === null ? [] : yarnSetupCommands(moduleDirFor(settings), nodeExtensionPath)),
             installCommandFor(settings, manager),
-            "npx gtkx build",
+            sourceBuildCommand(settings),
             ...runtimeInstallCommands(settings, nodeExtensionPath),
+            ...extraFileInstallCommands(settings),
             ...metadataInstallCommands(settings),
             ...schemaInstallCommands(settings),
             ...iconInstallCommands(settings),
             ...licenseInstallCommands(settings),
             ...noticesInstallCommands(settings),
-            ...extraFileInstallCommands(settings),
             ...(settings.deploy.flatpak?.buildCommands ?? []),
             ...validationCommands(settings),
         ],

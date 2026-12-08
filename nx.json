@@ -1,17 +1,13 @@
 {
     "$schema": "./node_modules/nx/schemas/nx-schema.json",
-    "defaultBase": "main",
     "analytics": false,
     "namedInputs": {
-        "default": [
-            "{projectRoot}/**/*",
-            "sharedGlobals"
-        ],
+        "default": ["{projectRoot}/**/*", "sharedGlobals"],
         "production": [
             "default",
             "!{projectRoot}/tests/**/*",
             "!{projectRoot}/tsconfig.test.json",
-            "!{projectRoot}/vitest.config.ts"
+            "!{projectRoot}/vitest*.config.ts"
         ],
         "sharedGlobals": [
             "{workspaceRoot}/tsconfig.base.json",
@@ -20,14 +16,23 @@
             "{workspaceRoot}/tsconfig.test.json",
             "{workspaceRoot}/gtkx.config.base.ts",
             "{workspaceRoot}/vitest.config.base.ts",
+            "{workspaceRoot}/scripts/resolve-workspace-aliases.ts",
+            "{workspaceRoot}/scripts/register-workspace-loader.ts",
+            "{workspaceRoot}/.github/ci/Dockerfile",
+            "{workspaceRoot}/.github/workflows/ci.yml",
+            "{workspaceRoot}/scripts/compute-environment-hash.ts",
             {
-                "env": "GTK4_VERSION"
+                "runtime": "node scripts/compute-environment-hash.ts runtime"
             },
+            "{workspaceRoot}/.github/actions/setup-ci/**/*",
             {
-                "env": "GTKX_GIR_PATH"
-            },
+                "runtime": "tsc --version"
+            }
+        ],
+        "nativeEnvironment": [
+            "{workspaceRoot}/scripts/compute-environment-hash.ts",
             {
-                "env": "NODE_VERSION"
+                "runtime": "node scripts/compute-environment-hash.ts native"
             }
         ]
     },
@@ -43,18 +48,21 @@
                     "configName": "tsconfig.lib.json"
                 }
             },
-            "exclude": [
-                "packages/eslint/tests/fixtures/**"
-            ]
+            "exclude": ["tutorial/**"]
+        },
+        {
+            "plugin": "@nx/oxlint",
+            "options": {
+                "targetName": "lint-oxlint"
+            },
+            "exclude": ["tutorial/**"]
         },
         {
             "plugin": "@nx/eslint/plugin",
             "options": {
-                "targetName": "lint"
+                "targetName": "lint-eslint"
             },
-            "exclude": [
-                "packages/eslint/tests/fixtures/**"
-            ]
+            "exclude": ["tutorial/**"]
         },
         {
             "plugin": "@nx/vitest",
@@ -62,96 +70,118 @@
                 "testTargetName": "test",
                 "testMode": "run"
             },
-            "exclude": [
-                "examples/gtk-demo/*",
-                "examples/animations/*",
-                "examples/navigation/*"
-            ]
+            "exclude": ["examples/**", "packages/e2e/**", "tutorial/**"]
         }
     ],
     "targetDefaults": {
         "build": {
-            "dependsOn": [
-                "^build",
-                "gtkx:codegen"
-            ],
-            "inputs": [
-                "...",
-                "sharedGlobals"
-            ]
-        },
-        "typecheck": {
-            "dependsOn": [
-                "build",
-                "^typecheck",
-                "gtkx:codegen"
-            ],
-            "inputs": [
-                "...",
-                "sharedGlobals"
-            ]
+            "inputs": ["...", "sharedGlobals"]
         },
         "lint": {
-            "dependsOn": [
-                "gtkx:codegen",
-                "@gtkx/gl:codegen"
-            ],
+            "executor": "nx:noop",
+            "cache": true,
+            "dependsOn": ["lint-oxlint", "lint-eslint"],
+            "outputs": []
+        },
+        "lint-oxlint": {
+            "dependsOn": ["^build", "gtkx:bindings", "@gtkx/gl:codegen"],
             "inputs": [
+                "...",
                 "default",
-                "^default",
-                "{workspaceRoot}/api.json",
-                "{workspaceRoot}/eslint.config.ts",
-                "{workspaceRoot}/packages/eslint/src/**/*",
-                "{workspaceRoot}/packages/eslint/package.json",
+                "^production",
+                "sharedGlobals",
+                "{workspaceRoot}/pnpm-lock.yaml",
                 {
-                    "externalDependencies": [
-                        "eslint",
-                        "typescript",
-                        "typescript-eslint",
-                        "@eslint/js",
-                        "@nx/eslint-plugin",
-                        "@stylistic/eslint-plugin",
-                        "@vitest/eslint-plugin",
-                        "eslint-plugin-perfectionist",
-                        "eslint-plugin-promise",
-                        "eslint-plugin-react-hooks",
-                        "eslint-plugin-sonarjs",
-                        "eslint-plugin-unicorn",
-                        "jiti"
-                    ]
+                    "dependentTasksOutputFiles": "**/*.{d.ts,d.mts}",
+                    "transitive": true
                 }
             ]
         },
         "test": {
-            "dependsOn": [
-                "gtkx:codegen",
-                "@gtkx/vitest:build",
-                "@gtkx/cairo:build",
-                "@gtkx/cli:build",
-                "@gtkx/components:build",
-                "@gtkx/css:build",
-                "@gtkx/gl:build",
-                "@gtkx/navigation:build"
-            ]
+            "dependsOn": ["^build", "gtkx:bindings"],
+            "inputs": [
+                "...",
+                "default",
+                "^production",
+                {
+                    "dependentTasksOutputFiles": "**/*.{js,node}",
+                    "transitive": true
+                },
+                {
+                    "env": "CI"
+                }
+            ],
+            "cache": true
         },
         "release": {
             "cache": false,
             "parallelism": false,
-            "dependsOn": [
-                "build"
+            "dependsOn": ["build", "^release"]
+        },
+        "e2e": {
+            "dependsOn": ["^build"],
+            "inputs": [
+                "...",
+                {
+                    "dependentTasksOutputFiles": "**/*.node",
+                    "transitive": true
+                }
             ]
         },
-        "coverage": {
-            "dependsOn": [
-                "gtkx:codegen",
-                "@gtkx/vitest:build",
-                "@gtkx/cairo:build",
-                "@gtkx/cli:build",
-                "@gtkx/components:build",
-                "@gtkx/css:build",
-                "@gtkx/gl:build",
-                "@gtkx/navigation:build"
+        "lint-eslint": {
+            "dependsOn": ["^build", "gtkx:bindings", "@gtkx/gl:codegen"],
+            "inputs": [
+                "...",
+                "default",
+                "^production",
+                "sharedGlobals",
+                "{workspaceRoot}/pnpm-lock.yaml",
+                {
+                    "dependentTasksOutputFiles": "**/*.{d.ts,d.mts}",
+                    "transitive": true
+                }
             ]
+        },
+        "typecheck": {
+            "inputs": ["...", "sharedGlobals"]
+        }
+    },
+    "release": {
+        "versionPlans": {
+            "ignorePatternsForPlanCheck": [
+                "/packages/*/tests/**",
+                "/packages/codegen/scripts/**",
+                "/packages/**/*.md",
+                "/packages/**/*.test.*",
+                "/packages/**/*.spec.*",
+                "/packages/**/*.bench.*",
+                "/packages/*/project.json",
+                "/packages/*/tsconfig.json",
+                "/packages/*/tsconfig.test.json",
+                "/packages/*/vitest*.config.ts",
+                "/packages/*/typedoc.json",
+                "/packages/*/gtkx.config.ts",
+                "/packages/codegen/overrides/tsconfig.json",
+                "/packages/native/**",
+                "!/packages/create-gtkx/src/templates/**"
+            ]
+        },
+        "version": {
+            "git": {
+                "stageChanges": false
+            },
+            "versionActionsOptions": {
+                "skipLockFileUpdate": true
+            }
+        },
+        "changelog": {
+            "git": {
+                "commit": false,
+                "tag": false
+            },
+            "workspaceChangelog": {
+                "renderer": "{workspaceRoot}/scripts/release/changelog-renderer.ts"
+            }
         }
     }
 }

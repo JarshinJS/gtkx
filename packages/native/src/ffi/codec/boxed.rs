@@ -2,10 +2,10 @@ use anyhow::bail;
 use glib::translate::IntoGlib as _;
 use glib::{self};
 
+use super::Codec;
 use super::prelude::*;
-use crate::ffi::library_cache::FfiCache;
-use crate::handle::{Boxed, BoxedFreeFn, Handle};
-use crate::host::error_reporter::ReportErr as _;
+use crate::ffi::lifecycle::{FunctionResolver, TypeResolver};
+use crate::handle::{Boxed, BoxedFreeFn, Handle, HandleClass};
 
 const POINTER_TYPE: &str = "it is registered as a plain pointer type rather than a boxed one, so \
                             nothing names the functions that would copy or free it";
@@ -14,16 +14,36 @@ fn is_boxed_type(type_: glib::Type) -> bool {
     type_.is_a(glib::Type::BOXED)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxedTypeSource {
+    RegisteredName,
+    TypeGetter,
+}
+
+/// How a callback reads a value its caller lends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lending {
+    /// The callback borrows the caller's instance until it returns.
+    Borrow,
+    /// The callback receives a copy of its own, which outlives the call. Copying a
+    /// reference-counted record takes another reference to the same instance, and a `GError`,
+    /// which callbacks read but never write through, is duplicated, as GJS does.
+    Copy,
+}
+
 #[derive(Debug, Clone)]
 pub struct BoxedCodec {
     pub ownership: Ownership,
     pub type_name: String,
-    pub shared_library: Option<String>,
-    pub get_type_fn_name: Option<String>,
-    pub free_fn_name: Option<String>,
+    pub type_resolver: TypeResolver,
+    pub type_source: BoxedTypeSource,
+    pub free_resolver: Option<FunctionResolver>,
     pub caller_allocated: bool,
     pub size: Option<usize>,
     pub inline: bool,
+    pub value_safe: bool,
+    pub lending: Lending,
+    pub abi_fields: Option<Vec<Codec>>,
 }
 
 unsafe fn write_inline_value(
@@ -51,34 +71,16 @@ unsafe fn write_inline_value(
 
 impl BoxedCodec {
     pub fn type_(&self) -> anyhow::Result<Option<glib::Type>> {
-        if let Some(type_) = glib::Type::from_name(&self.type_name) {
-            return Ok(Some(type_));
-        }
-        self.try_resolve_type_from_library()
+        self.type_resolver.get()
     }
 
-    fn lookup_free_fn(library_name: &str, free_fn_name: &str) -> anyhow::Result<BoxedFreeFn> {
-        FfiCache::with(|state| unsafe {
-            state.resolve_symbol::<BoxedFreeFn>(library_name, free_fn_name)
-        })
-    }
-
-    fn boxed_with_free_fn(
-        &self,
-        ptr: *mut c_void,
-        free_fn_name: &str,
-        transfer: Ownership,
-    ) -> anyhow::Result<Handle> {
-        let library_name = self.shared_library.as_deref().unwrap_or("(no library)");
-
-        let free_fn = Self::lookup_free_fn(library_name, free_fn_name)
-            .map_err(|e| anyhow::anyhow!("Cannot decode boxed '{}': {e}", self.type_name))?;
-
-        if transfer.is_full() {
-            Ok(Boxed::from_glib_full_with_free_fn(ptr, free_fn).into())
-        } else {
-            Ok(Handle::from_glib_borrow(ptr))
-        }
+    fn free_fn(&self) -> anyhow::Result<Option<BoxedFreeFn>> {
+        let Some(resolver) = &self.free_resolver else {
+            return Ok(None);
+        };
+        unsafe { resolver.get::<BoxedFreeFn>() }
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("Cannot decode boxed '{}': {e}", self.type_name))
     }
 
     fn with_free_fn(
@@ -86,15 +88,14 @@ impl BoxedCodec {
         ptr: *mut c_void,
         transfer: Ownership,
     ) -> anyhow::Result<Option<Handle>> {
-        let Some(free_fn_name) = self.free_fn_name.as_deref() else {
+        let Some(free_fn) = self.free_fn()? else {
             return Ok(None);
         };
-
-        Ok(Some(self.boxed_with_free_fn(
-            ptr,
-            free_fn_name,
-            transfer,
-        )?))
+        Ok(Some(if transfer.is_full() {
+            Boxed::from_glib_full_with_free_fn(ptr, free_fn).into()
+        } else {
+            Handle::from_glib_borrow(ptr)
+        }))
     }
 
     fn adopted(&self, ptr: *mut c_void) -> anyhow::Result<Handle> {
@@ -119,8 +120,8 @@ impl BoxedCodec {
         }
     }
 
-    pub(crate) fn adopted_or_struct(&self, ptr: *mut c_void) -> anyhow::Result<Handle> {
-        if self.free_fn_name.is_none() && self.type_()?.is_none() {
+    fn adopted_or_struct(&self, ptr: *mut c_void) -> anyhow::Result<Handle> {
+        if self.free_resolver.is_none() && self.type_()?.is_none() {
             return Ok(Handle::owned_struct(ptr));
         }
 
@@ -139,8 +140,8 @@ impl BoxedCodec {
         match type_ {
             Some(_) => Ok(Handle::from_glib_borrow(ptr)),
             None => bail!(
-                "Cannot copy boxed type '{}': no type available. \
-                 Pointer {ptr:p} may become dangling if the source is freed",
+                "Cannot copy boxed type '{}': no type available, so nothing names the function \
+                 that would copy it",
                 self.type_name
             ),
         }
@@ -157,7 +158,10 @@ impl BoxedCodec {
                 self.type_name
             )
         };
-        let src_ptr = value::handle_ptr(value, "Boxed field write")?;
+        let src_ptr = value::handle_ptr_checked(value, "Boxed field write", |handle| {
+            Encoder::check_instance(self, handle)?;
+            handle.check_range(0, size)
+        })?;
         if src_ptr.is_null() {
             bail!(
                 "Cannot write null into the inline boxed field '{}'",
@@ -178,32 +182,57 @@ impl BoxedCodec {
         copy_into_slot(slot, src_ptr, size);
         Ok(None)
     }
-
-    fn try_resolve_type_from_library(&self) -> anyhow::Result<Option<glib::Type>> {
-        let (Some(library_name), Some(get_type_fn_name)) =
-            (self.shared_library.as_ref(), self.get_type_fn_name.as_ref())
-        else {
-            return Ok(None);
-        };
-
-        let type_ = FfiCache::with(|state| state.resolve_type(library_name, get_type_fn_name))?;
-        Ok(Some(type_).filter(|t| t.is_valid()))
-    }
 }
 
 impl Encoder for BoxedCodec {
+    fn value_layout(&self) -> Option<(&[Codec], usize)> {
+        self.abi_fields.as_deref().zip(self.size)
+    }
+
     fn object_ptr_context(&self) -> &'static str {
         "Boxed object"
     }
 
-    fn transfer_release(&self) -> Option<ffi::ReleaseKind> {
+    fn check_instance(&self, handle: &Handle) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !matches!(
+                handle.class(),
+                HandleClass::Object | HandleClass::Fundamental
+            ),
+            "Expected a boxed value of type {}, got a {:?} handle",
+            self.type_name,
+            handle.class()
+        );
+
+        let (Some(expected), Some(actual)) = (self.type_()?, handle.boxed_type()) else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            actual.is_a(expected),
+            "Expected a boxed value of type {expected}, got {actual}"
+        );
+
+        Ok(())
+    }
+
+    fn owned_release(&self) -> anyhow::Result<Option<ffi::ReleaseKind>> {
         if self.ownership.is_borrowed() {
-            return None;
+            return Ok(None);
         }
-        self.type_()
-            .report_err("Boxed transfer release: cannot resolve type")
-            .flatten()
-            .map(ffi::ReleaseKind::BoxedFree)
+        let type_ = self.type_()?;
+        if let Some(type_) = type_.filter(|type_| is_boxed_type(*type_)) {
+            return Ok(Some(ffi::ReleaseKind::BoxedFree(type_)));
+        }
+        if let Some(free_fn) = self.free_fn()? {
+            return Ok(Some(ffi::ReleaseKind::Function(free_fn)));
+        }
+        match type_ {
+            Some(_) => bail!(
+                "Cannot take ownership of '{}': {POINTER_TYPE}",
+                self.type_name
+            ),
+            None => Ok(Some(ffi::ReleaseKind::GFree)),
+        }
     }
 
     unsafe fn ref_for_transfer(&self, ptr: *mut c_void) -> anyhow::Result<*mut c_void> {
@@ -237,21 +266,25 @@ impl Decoder for BoxedCodec {
                 Ownership::Borrowed => self.copied(ptr)?,
             };
 
-            Ok(value::handle_to_unknown(env, handle)?)
+            Ok(value::handle_to_unknown(
+                env,
+                handle.with_declared_bytes(self.size),
+            )?)
         })
     }
 
     read_value_non_null!(|self, env, ptr, transfer| {
-        if self.caller_allocated {
-            return Ok(value::handle_to_unknown(
-                env,
-                Handle::from_glib_borrow(ptr),
-            )?);
-        }
-        if transfer.is_full() {
-            return Ok(value::handle_to_unknown(env, self.adopted(ptr)?)?);
-        }
-        Ok(value::handle_to_unknown(env, self.copied(ptr)?)?)
+        let handle = if self.caller_allocated {
+            Handle::from_glib_borrow(ptr)
+        } else if transfer.is_full() {
+            self.adopted(ptr)?
+        } else {
+            self.copied(ptr)?
+        };
+        Ok(value::handle_to_unknown(
+            env,
+            handle.with_declared_bytes(self.size),
+        )?)
     });
 
     unsafe fn read_lent_value<'e>(
@@ -265,10 +298,14 @@ impl Decoder for BoxedCodec {
             return unsafe { self.read_value(env, ptr, context, transfer) };
         }
 
+        if self.lending == Lending::Copy && !self.caller_allocated {
+            return unsafe { self.read_value(env, ptr, context, transfer) };
+        }
+
         self.decode_non_null(env, ptr, |ptr| {
             Ok(value::handle_to_unknown(
                 env,
-                Handle::from_glib_borrow(ptr),
+                Handle::from_glib_borrow(ptr).with_declared_bytes(self.size),
             )?)
         })
     }
@@ -288,13 +325,16 @@ impl PtrWriter for BoxedCodec {
             return self.write_inline(slot, value);
         }
         let Some(type_) = self.type_()?.filter(|type_| is_boxed_type(*type_)) else {
-            return write_object_ptr(slot, value, "Boxed field write");
+            return write_object_ptr(slot, value, "Boxed field write", |handle| {
+                Encoder::check_instance(self, handle)
+            });
         };
         if self.ownership.is_borrowed() {
             return store_acquired_slot(
                 slot,
                 value,
                 "Boxed field write",
+                |handle| Encoder::check_instance(self, handle),
                 |new_ptr| unsafe { Boxed::boxed_copy(type_, new_ptr) },
                 Some(ffi::ReleaseKind::BoxedFree(type_)),
             );
@@ -304,6 +344,7 @@ impl PtrWriter for BoxedCodec {
             value,
             init,
             "Boxed field write",
+            |handle| Encoder::check_instance(self, handle),
             |new_ptr| unsafe { Boxed::boxed_copy(type_, new_ptr) },
             |old_ptr| unsafe {
                 glib::gobject_ffi::g_boxed_free(type_.into_glib(), old_ptr);

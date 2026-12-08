@@ -1,0 +1,2082 @@
+import type { ComponentProps, ReactNode } from "react";
+import * as Adw from "@gtkx/gi/adw";
+import * as Gdk from "@gtkx/gi/gdk";
+import * as Gio from "@gtkx/gi/gio";
+import * as GLib from "@gtkx/gi/glib";
+import * as GObject from "@gtkx/gi/gobject";
+import * as Gtk from "@gtkx/gi/gtk";
+import {
+    AdwActionRow,
+    AdwApplication,
+    AdwApplicationWindow,
+    AdwDialog,
+    AdwEntryRow,
+    AdwHeaderBar,
+    AdwSidebar,
+    AdwSidebarItem,
+    AdwSidebarSection,
+    AdwTabBar,
+    AdwTabOverview,
+    AdwTabPage,
+    AdwTabView,
+    AdwWindowTitle,
+} from "@gtkx/jsx/adw";
+import { GSimpleAction } from "@gtkx/jsx/gio";
+import {
+    GtkBox,
+    GtkButton,
+    GtkCallbackAction,
+    GtkCheckButton,
+    GtkDragSource,
+    GtkDropDown,
+    GtkDropTarget,
+    GtkEditableLabel,
+    GtkEntry,
+    GtkEventControllerKey,
+    GtkEventControllerMotion,
+    GtkGestureClick,
+    GtkGestureDrag,
+    GtkGestureLongPress,
+    GtkGestureRotate,
+    GtkGestureSwipe,
+    GtkGestureZoom,
+    GtkLabel,
+    GtkListBox,
+    GtkListBoxRow,
+    GtkListView,
+    GtkMenuButton,
+    GtkMultiSelection,
+    GtkPopover,
+    GtkShortcut,
+    GtkShortcutController,
+    GtkShortcutTrigger,
+    GtkSignalListItemFactory,
+    GtkSingleSelection,
+    GtkSpinButton,
+    GtkStringList,
+    GtkSwitch,
+    GtkTextBuffer,
+    GtkTextTag,
+    GtkTextView,
+    GtkToggleButton,
+} from "@gtkx/jsx/gtk";
+import { rootElement } from "@gtkx/react";
+import {
+    type BoundQueries,
+    cleanup,
+    type PointerInput,
+    queryAllControllers,
+    render,
+    screen,
+    userEvent,
+    waitFor,
+    within,
+} from "@gtkx/testing";
+import { createRef, useState } from "react";
+import { describe, expect, it } from "vitest";
+import {
+    callCounter,
+    type CallCounter,
+    renderClickButton,
+    renderDragAndDropPair,
+    renderGesturedLabel,
+    renderShortcutHost,
+    returningCallCounter,
+    type ShortcutHostOptions,
+} from "./event-render-setup.js";
+import { bufferText } from "./text-buffer-helpers.js";
+
+type KeyProbeOptions = {
+    ancestorPhase?: Gtk.PropagationPhase;
+    ancestorResult?: boolean;
+    fieldPhase?: Gtk.PropagationPhase;
+};
+
+type KeyPressHandler = NonNullable<ComponentProps<typeof GtkEventControllerKey>["onKeyPressed"]>;
+type KeyPress = Parameters<KeyPressHandler>;
+
+type KeyProbe = {
+    ancestorPresses: KeyPress[];
+    fieldPresses: KeyPress[];
+};
+
+type DropCapture<T> = {
+    onDrop: (value: GObject.Value, x: number, y: number) => boolean;
+    calls: [T, number, number][];
+};
+
+const stoppingKeyController = <GtkEventControllerKey onKeyPressed={() => Gdk.EVENT_STOP} />;
+
+const editableText = (entry: Gtk.Widget): string => {
+    if (!(entry instanceof Gtk.Editable)) {
+        throw new TypeError("Element is not editable");
+    }
+
+    return entry.getText();
+};
+
+const setupStringRow = (item: GObject.Object): void => {
+    if (item instanceof Gtk.ListItem) {
+        item.setChild(new Gtk.Label());
+    }
+};
+
+const setupClaimingRow = (item: GObject.Object): void => {
+    if (item instanceof Gtk.ListItem) {
+        const label = new Gtk.Label();
+        const gesture = new Gtk.GestureClick();
+        gesture.on("pressed", () => {
+            gesture.setState(Gtk.EventSequenceState.CLAIMED);
+        });
+        label.addController(gesture);
+        item.setChild(label);
+    }
+};
+
+const bindStringRow = (item: GObject.Object): void => {
+    const label = item instanceof Gtk.ListItem ? item.getChild() : null;
+    const value = item instanceof Gtk.ListItem ? item.getItem() : null;
+
+    if (label instanceof Gtk.Label && value instanceof Gtk.StringObject) {
+        label.setLabel(value.getString());
+    }
+};
+
+const pointerTargetAt = (widget: Gtk.Widget): Gtk.Widget => {
+    let target = widget;
+
+    for (let current: Gtk.Widget | null = widget; current !== null; current = current.getParent()) {
+        target = current.getCanTarget() ? target : (current.getParent() ?? target);
+    }
+
+    return target;
+};
+
+const renderScoped = async (element: ReactNode): Promise<BoundQueries> => {
+    const { container } = await render(element);
+
+    return within(container);
+};
+
+const renderColumn = (children: ReactNode): Promise<BoundQueries> =>
+    renderScoped(<GtkBox orientation={Gtk.Orientation.VERTICAL}>{children}</GtkBox>);
+
+const renderTextBox = async (text?: string): Promise<Gtk.Entry> => {
+    const { findByRole } = await renderScoped(<GtkEntry text={text} />);
+
+    return findByRole(Gtk.AccessibleRole.TEXT_BOX, { as: Gtk.Entry });
+};
+
+const renderTextView = async (): Promise<Gtk.TextView> => {
+    const { findByRole } = await renderScoped(<GtkTextView />);
+
+    return findByRole(Gtk.AccessibleRole.TEXT_BOX, { as: Gtk.TextView });
+};
+
+const typeOverTextViewSelection = async (text: string, length: number): Promise<Gtk.TextView> => {
+    const view = await renderTextView();
+    await userEvent.type(view, text);
+    const buffer = view.getBuffer();
+    buffer.selectRange(buffer.getIterAtOffset(0), buffer.getIterAtOffset(length));
+    await userEvent.type(view, "Z");
+
+    return view;
+};
+
+const renderUnfocusedEntry = async (name: string, text: string): Promise<Gtk.Entry> => {
+    const { findByName } = await renderColumn(
+        <>
+            <GtkButton label="Focused first" />
+            <GtkEntry text={text} name={name} />
+        </>,
+    );
+
+    return findByName(name, { as: Gtk.Entry });
+};
+
+const renderDropDown = async (options: string[]): Promise<Gtk.Widget> => {
+    const { findByRole } = await renderScoped(<GtkDropDown model={Gtk.StringList.new(options)} />);
+
+    return findByRole(Gtk.AccessibleRole.COMBO_BOX);
+};
+
+const actOnPlainButton = async (action: (button: Gtk.Widget) => Promise<unknown>): Promise<unknown> => {
+    const { findByRole } = await renderScoped(<GtkButton label="Test" />);
+
+    return action(await findByRole(Gtk.AccessibleRole.BUTTON, { name: "Test" }));
+};
+
+const renderTwoItemListBox = async (selectionMode?: Gtk.SelectionMode): Promise<Gtk.Widget> => {
+    const { findByRole } = await renderScoped(
+        <GtkListBox selectionMode={selectionMode}>
+            <GtkListBoxRow>
+                <GtkLabel>Item 1</GtkLabel>
+            </GtkListBoxRow>
+            <GtkListBoxRow>
+                <GtkLabel>Item 2</GtkLabel>
+            </GtkListBoxRow>
+        </GtkListBox>,
+    );
+
+    return findByRole(Gtk.AccessibleRole.LIST);
+};
+
+const renderKeyControllerTree = async (
+    ancestorController: ReactNode,
+    fieldController?: ReactNode,
+): Promise<Gtk.Widget> => {
+    const { findByName } = await renderScoped(
+        <GtkBox name="ancestor" controllers={ancestorController}>
+            <GtkEntry name="field" controllers={fieldController} />
+        </GtkBox>,
+    );
+
+    return findByName("field");
+};
+
+const recordPress = (order: string[], label: string) => (): boolean => {
+    order.push(label);
+
+    return Gdk.EVENT_PROPAGATE;
+};
+
+const recordingKeyController = (order: string[], label: string, phase?: Gtk.PropagationPhase): ReactNode => (
+    <GtkEventControllerKey propagationPhase={phase} onKeyPressed={recordPress(order, label)} />
+);
+
+const attachRecordingKeyController = (
+    widget: Gtk.Widget,
+    order: string[],
+    label: string,
+    phase?: Gtk.PropagationPhase,
+): void => {
+    const controller = new Gtk.EventControllerKey();
+
+    if (phase !== undefined) {
+        controller.setPropagationPhase(phase);
+    }
+
+    controller.on("key-pressed", recordPress(order, label));
+    widget.addController(controller);
+};
+
+const getDelegate = (widget: Gtk.Widget): Gtk.Widget => {
+    const delegate = widget instanceof Gtk.Editable ? widget.getDelegate() : null;
+
+    if (delegate === null) {
+        throw new TypeError("Widget has no editable delegate");
+    }
+
+    return delegate;
+};
+
+const keyPressOrder = async (ancestorPhase?: Gtk.PropagationPhase): Promise<string[]> => {
+    const order: string[] = [];
+
+    const field = await renderKeyControllerTree(
+        recordingKeyController(order, "ancestor", ancestorPhase),
+        recordingKeyController(order, "target"),
+    );
+
+    await userEvent.keyboard(field, "{Escape}");
+
+    return order;
+};
+
+const delegateKeyPressOrder = async (phase?: Gtk.PropagationPhase): Promise<string[]> => {
+    const order: string[] = [];
+
+    const field = await renderKeyControllerTree(
+        recordingKeyController(order, "ancestor", phase),
+        recordingKeyController(order, "field", phase),
+    );
+
+    attachRecordingKeyController(getDelegate(field), order, "delegate", phase);
+    await userEvent.keyboard(field, "{Escape}");
+
+    return order;
+};
+
+const pressShortcutFromField = async (options: Omit<ShortcutHostOptions, "trigger">): Promise<CallCounter> => {
+    const { findByName, activations } = await renderShortcutHost({
+        trigger: <GtkShortcutTrigger accelerator="F5" />,
+        ...options,
+    });
+
+    await userEvent.keyboard(await findByName("field"), "{F5}");
+
+    return activations;
+};
+
+const pressShortcutOverStoppingField = (phase: Gtk.PropagationPhase): Promise<CallCounter> =>
+    pressShortcutFromField({ phase, children: <GtkEntry name="field" controllers={stoppingKeyController} /> });
+
+const pressKeyOnProbe = async (input: string, options: KeyProbeOptions = {}): Promise<KeyProbe> => {
+    const ancestorPresses: KeyPress[] = [];
+    const fieldPresses: KeyPress[] = [];
+    const handleAncestorPressed: KeyPressHandler = (...args) => {
+        ancestorPresses.push(args);
+
+        return options.ancestorResult ?? Gdk.EVENT_PROPAGATE;
+    };
+    const handleFieldPressed: KeyPressHandler = (...args) => {
+        fieldPresses.push(args);
+
+        return Gdk.EVENT_PROPAGATE;
+    };
+
+    const field = await renderKeyControllerTree(
+        <GtkEventControllerKey propagationPhase={options.ancestorPhase} onKeyPressed={handleAncestorPressed} />,
+        <GtkEventControllerKey propagationPhase={options.fieldPhase} onKeyPressed={handleFieldPressed} />,
+    );
+
+    await userEvent.keyboard(field, input);
+
+    return { ancestorPresses, fieldPresses };
+};
+
+const renderSelectedEntryPair = async (text: string): Promise<{ source: Gtk.Editable; dest: Gtk.Widget }> => {
+    const { findByName } = await renderColumn(
+        <>
+            <GtkEntry text={text} name="source" />
+            <GtkEntry name="dest" />
+        </>,
+    );
+
+    const source = await findByName("source", { as: Gtk.Entry });
+    const dest = await findByName("dest");
+    source.selectRegion(0, -1);
+
+    return { source, dest };
+};
+
+const record = (events: string[]) => ({
+    onDragBegin: () => {
+        events.push("begin");
+    },
+    onDragUpdate: () => {
+        events.push("update");
+    },
+    onDragEnd: () => {
+        events.push("end");
+    },
+});
+
+const renderDropZone = async (
+    name: string,
+    gtype: GObject.Type,
+    onDrop: ComponentProps<typeof GtkDropTarget>["onDrop"],
+): Promise<Gtk.Widget> => {
+    const { findByName } = await renderScoped(
+        <GtkLabel
+            name={name}
+            controllers={<GtkDropTarget types={[gtype]} actions={Gdk.DragAction.COPY} onDrop={onDrop} />}
+        >
+            Drop here
+        </GtkLabel>,
+    );
+
+    return findByName(name);
+};
+
+const dropHandler = <T,>(read: (value: GObject.Value) => T): DropCapture<T> => {
+    const calls: [T, number, number][] = [];
+
+    return {
+        calls,
+        onDrop: (value, x, y) => {
+            calls.push([read(value), x, y]);
+
+            return true;
+        },
+    };
+};
+
+const renderDragUpdateCapture = async () => {
+    const updates: [number, number][] = [];
+
+    const label = await renderGesturedLabel(
+        "dragged",
+        "Drag me",
+        <GtkGestureDrag
+            onDragUpdate={(offsetX, offsetY) => {
+                updates.push([offsetX, offsetY]);
+            }}
+        />,
+    );
+
+    return { label, updates };
+};
+
+const renderDragSelfCapture = async <T,>(read: (self: Gtk.GestureDrag) => T) => {
+    const values: T[] = [];
+
+    const label = await renderGesturedLabel(
+        "dragged",
+        "Drag me",
+        <GtkGestureDrag
+            onDragUpdate={(_offsetX, _offsetY, self) => {
+                values.push(read(self));
+            }}
+        />,
+    );
+
+    return { label, values };
+};
+
+describe("userEvent.click", () => {
+    it("emits clicked and toggles the state of checkboxes, switches and toggle buttons", async () => {
+        const { clicks, button } = await renderClickButton();
+        await userEvent.click(button);
+
+        await waitFor(() => {
+            expect(clicks.count).toBe(1);
+        });
+
+        const { findByRole } = await renderScoped(
+            <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                <GtkCheckButton label="Option" />
+                <GtkSwitch />
+                <GtkToggleButton label="Toggle" />
+            </GtkBox>,
+        );
+
+        await userEvent.click(await findByRole(Gtk.AccessibleRole.CHECKBOX));
+        await userEvent.click(await findByRole(Gtk.AccessibleRole.SWITCH));
+        await userEvent.click(await findByRole(Gtk.AccessibleRole.TOGGLE_BUTTON));
+        expect(await findByRole(Gtk.AccessibleRole.CHECKBOX)).toBeChecked();
+        expect(await findByRole(Gtk.AccessibleRole.SWITCH)).toBeChecked();
+        expect(await findByRole(Gtk.AccessibleRole.TOGGLE_BUTTON)).toBePressed();
+    });
+
+    it("repeats the emission for a double and a triple click", async () => {
+        const clicks = callCounter();
+        await render(<GtkButton label="Repeat" onClicked={clicks.callback} />);
+        const button = await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Repeat" });
+        await userEvent.dblClick(button);
+        expect(clicks.count).toBe(2);
+        await userEvent.tripleClick(button);
+        expect(clicks.count).toBe(5);
+    });
+
+    it("selects a list row whose class defines activate", async () => {
+        const selections: (Gtk.ListBoxRow | null)[] = [];
+        const { findByRole } = await renderScoped(
+            <GtkListBox
+                onRowSelected={(row) => {
+                    selections.push(row);
+                }}
+            >
+                <AdwActionRow title="Work" />
+            </GtkListBox>,
+        );
+        const list = await findByRole(Gtk.AccessibleRole.LIST, { as: Gtk.ListBox });
+        const row = await findByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Work", as: Adw.ActionRow });
+        expect(within(row).getByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Work", as: Adw.ActionRow })).toBe(row);
+        await userEvent.click(row);
+        expect(list.getSelectedRow()).toBe(row);
+        expect(selections).toEqual([row]);
+    });
+
+    it("delivers a pointer click on a row to a gesture authored on its list", async () => {
+        const presses: [number, number, number][] = [];
+        const releases = callCounter();
+        const activations: string[] = [];
+
+        await render(
+            <GtkListBox
+                onRowActivated={(row) => {
+                    activations.push(row.getName());
+                }}
+                controllers={
+                    <GtkGestureClick
+                        onPressed={(nPress, x, y) => {
+                            presses.push([nPress, x, y]);
+                        }}
+                        onReleased={releases.callback}
+                    />
+                }
+            >
+                <GtkListBoxRow name="first">
+                    <GtkLabel>First</GtkLabel>
+                </GtkListBoxRow>
+                <GtkListBoxRow name="second" accessibleLabel="Second">
+                    <GtkLabel>Second</GtkLabel>
+                </GtkListBoxRow>
+            </GtkListBox>,
+        );
+
+        const row = await screen.findByRole(Gtk.AccessibleRole.LIST_ITEM, { name: "Second", as: Gtk.ListBoxRow });
+        await userEvent.pointer(row, "click");
+        expect(activations).toEqual(["second"]);
+        expect(presses).toHaveLength(1);
+        expect(releases.count).toBe(1);
+        const [, x, y] = presses[0] ?? [];
+        const list = row.getParent();
+
+        if (list === null) {
+            throw new Error("expected the row to be inside its list");
+        }
+
+        const [, bounds] = row.computeBounds(list);
+        expect(x).toBe(bounds.getX() + bounds.getWidth() / 2);
+        expect(y).toBe(bounds.getY() + bounds.getHeight() / 2);
+        expect(y).toBeGreaterThan(bounds.getY());
+    });
+
+    it("reports the primary button and held modifiers to an authored click gesture's handlers", async () => {
+        const events: [string, number, boolean][] = [];
+        const record = (phase: string, gesture: Gtk.GestureClick) => {
+            const isControlHeld = (gesture.getCurrentEventState() & Gdk.ModifierType.CONTROL_MASK) !== 0;
+            events.push([phase, gesture.getCurrentButton(), isControlHeld]);
+        };
+
+        await render(
+            <GtkBox
+                accessibleLabel="Tile"
+                controllers={
+                    <GtkGestureClick
+                        button={0}
+                        onPressed={(_nPress, _x, _y, self) => record("pressed", self)}
+                        onReleased={(_nPress, _x, _y, self) => record("released", self)}
+                    />
+                }
+            />,
+        );
+
+        const tile = await screen.findByLabelText("Tile");
+        await userEvent.click(tile);
+        const user = userEvent.setup();
+        await user.keyboard(tile, "{Control>}");
+        await user.pointer(tile, "click");
+
+        expect(events).toEqual([
+            ["pressed", Gdk.BUTTON_PRIMARY, false],
+            ["released", Gdk.BUTTON_PRIMARY, false],
+            ["pressed", Gdk.BUTTON_PRIMARY, true],
+            ["released", Gdk.BUTTON_PRIMARY, true],
+        ]);
+        const [gesture] = queryAllControllers(tile, Gtk.GestureClick);
+        expect(gesture?.getCurrentButton()).toBe(0);
+    });
+
+    it("delivers right and middle pointer buttons to the gestures listening for them, not to the button's click", async () => {
+        const events: [string, number][] = [];
+        const clicked = callCounter();
+        const record = (phase: string, gesture: Gtk.GestureClick) => events.push([phase, gesture.getCurrentButton()]);
+
+        await render(
+            <GtkButton
+                label="Cell"
+                onClicked={clicked.callback}
+                controllers={
+                    <>
+                        <GtkGestureClick
+                            button={Gdk.BUTTON_SECONDARY}
+                            onPressed={(_nPress, _x, _y, self) => record("secondary pressed", self)}
+                            onReleased={(_nPress, _x, _y, self) => record("secondary released", self)}
+                        />
+                        <GtkGestureClick
+                            button={Gdk.BUTTON_MIDDLE}
+                            onPressed={(_nPress, _x, _y, self) => record("middle pressed", self)}
+                        />
+                    </>
+                }
+            />,
+        );
+
+        const cell = await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Cell" });
+        const user = userEvent.setup();
+        await user.pointer(cell, "[MouseRight]");
+        await user.pointer(cell, "[MouseMiddle]");
+        await user.pointer(cell, "[MouseRight>]");
+        await user.pointer(cell, "[/MouseRight]");
+
+        expect(events).toEqual([
+            ["secondary pressed", Gdk.BUTTON_SECONDARY],
+            ["secondary released", Gdk.BUTTON_SECONDARY],
+            ["middle pressed", Gdk.BUTTON_MIDDLE],
+            ["secondary pressed", Gdk.BUTTON_SECONDARY],
+            ["secondary released", Gdk.BUTTON_SECONDARY],
+        ]);
+        expect(clicked.count).toBe(0);
+    });
+
+    it("stops a pointer button at the gesture that claims its press, as GTK propagation does", async () => {
+        const events: string[] = [];
+        const listen = (name: string, claims: boolean) => (
+            <GtkGestureClick
+                button={Gdk.BUTTON_SECONDARY}
+                onPressed={(_nPress, _x, _y, self) => {
+                    events.push(`${name} pressed`);
+                    if (claims) self.setState(Gtk.EventSequenceState.CLAIMED);
+                }}
+                onReleased={() => events.push(`${name} released`)}
+            />
+        );
+
+        await render(
+            <GtkBox controllers={listen("canvas", false)}>
+                <GtkLabel label="Item" controllers={listen("item", true)} />
+            </GtkBox>,
+        );
+
+        const item = await screen.findByText("Item");
+        const user = userEvent.setup();
+        await user.pointer(item, "[MouseRight]");
+        await user.pointer(item, "[MouseRight>]");
+        await user.pointer(item, "[/MouseRight]");
+
+        expect(events).toEqual(["item pressed", "item released", "item pressed", "item released"]);
+    });
+
+    it("skips click gestures GTK does not run: phase none, or a press from inside a popover", async () => {
+        const presses: string[] = [];
+        const listen = (name: string, button: number, phase = Gtk.PropagationPhase.BUBBLE) => (
+            <GtkGestureClick key={name} button={button} propagationPhase={phase} onPressed={() => presses.push(name)} />
+        );
+
+        await render(
+            <GtkBox
+                controllers={[
+                    listen("outer primary", Gdk.BUTTON_PRIMARY),
+                    listen("outer secondary", Gdk.BUTTON_SECONDARY),
+                ]}
+            >
+                <GtkLabel
+                    label="Idle"
+                    controllers={[
+                        listen("idle primary", Gdk.BUTTON_PRIMARY, Gtk.PropagationPhase.NONE),
+                        listen("idle secondary", Gdk.BUTTON_SECONDARY, Gtk.PropagationPhase.NONE),
+                    ]}
+                />
+                <GtkMenuButton
+                    label="Menu"
+                    popover={
+                        <GtkPopover>
+                            <GtkLabel label="Inside" />
+                        </GtkPopover>
+                    }
+                />
+            </GtkBox>,
+        );
+
+        const idle = await screen.findByText("Idle");
+        await userEvent.click(idle);
+        await userEvent.pointer(idle, "[MouseRight]");
+        expect(presses).toEqual(["outer primary", "outer secondary"]);
+        await userEvent.click(await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Menu" }));
+        const inside = await screen.findByText("Inside");
+        await userEvent.click(inside);
+        await userEvent.pointer(inside, "[MouseRight]");
+        expect(presses).toEqual(["outer primary", "outer secondary"]);
+    });
+
+    it("runs an outside gesture whose propagation limit is none for a press inside a popover, at GTK's point", async () => {
+        const presses: [string, number, number][] = [];
+        const listen = (name: string, button: number, phase: Gtk.PropagationPhase) => (
+            <GtkGestureClick
+                key={name}
+                button={button}
+                propagationPhase={phase}
+                propagationLimit={Gtk.PropagationLimit.NONE}
+                onPressed={(_nPress, x, y) => presses.push([name, x, y])}
+            />
+        );
+
+        const { findByName } = await renderScoped(
+            <GtkBox
+                name="canvas"
+                controllers={[
+                    listen("bubbling primary", Gdk.BUTTON_PRIMARY, Gtk.PropagationPhase.BUBBLE),
+                    listen("capturing secondary", Gdk.BUTTON_SECONDARY, Gtk.PropagationPhase.CAPTURE),
+                ]}
+            >
+                <GtkMenuButton
+                    label="Menu"
+                    popover={
+                        <GtkPopover>
+                            <GtkLabel label="Inside" />
+                        </GtkPopover>
+                    }
+                />
+            </GtkBox>,
+        );
+
+        await userEvent.click(await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Menu" }));
+        const inside = await screen.findByText("Inside");
+        presses.length = 0;
+        await userEvent.click(inside);
+        await userEvent.pointer(inside, "[MouseRight]");
+
+        const [isComputed, bounds] = inside.computeBounds(await findByName("canvas", { as: Gtk.Box }));
+        const x = bounds.getX() + bounds.getWidth() / 2;
+        const y = bounds.getY() + bounds.getHeight() / 2;
+        expect(isComputed).toBe(true);
+        expect(presses).toEqual([
+            ["bubbling primary", x, y],
+            ["capturing secondary", x, y],
+        ]);
+    });
+
+    it("waits for a popover that has just opened to be laid out before pressing inside it", async () => {
+        const presses: [number, number][] = [];
+        const popoverRef = createRef<Gtk.Popover>();
+        const { findByName } = await renderScoped(
+            <GtkBox
+                name="canvas"
+                controllers={[
+                    <GtkGestureClick
+                        key="outside"
+                        propagationLimit={Gtk.PropagationLimit.NONE}
+                        onPressed={(_nPress, x, y) => presses.push([x, y])}
+                    />,
+                ]}
+            >
+                <GtkMenuButton
+                    label="Menu"
+                    popover={
+                        <GtkPopover ref={popoverRef}>
+                            <GtkLabel label="Inside" />
+                        </GtkPopover>
+                    }
+                />
+            </GtkBox>,
+        );
+
+        popoverRef.current?.popup();
+        const inside = screen.getByText("Inside");
+        await userEvent.click(inside);
+
+        const [, bounds] = inside.computeBounds(await findByName("canvas", { as: Gtk.Box }));
+        expect(bounds.getWidth()).toBeGreaterThan(0);
+        expect(presses).toEqual([[bounds.getX() + bounds.getWidth() / 2, bounds.getY() + bounds.getHeight() / 2]]);
+    });
+
+    it("rejects a pointer input it does not know", async () => {
+        const { button } = await renderClickButton();
+        const input: string = "[MouseBack]";
+
+        await expect(userEvent.pointer(button, input as PointerInput)).rejects.toThrow(
+            'Unknown pointer input "[MouseBack]"',
+        );
+    });
+
+    it("activates sidebar rows through click and pointer without driving internal gestures", async () => {
+        let activations = 0;
+        const onActivated = () => {
+            activations += 1;
+        };
+
+        await render(
+            <AdwSidebar onActivated={onActivated}>
+                <AdwSidebarSection>
+                    <AdwSidebarItem title="Files" />
+                </AdwSidebarSection>
+            </AdwSidebar>,
+        );
+
+        const row = await screen.findByRole(Gtk.AccessibleRole.LIST_ITEM, { as: Gtk.ListBoxRow });
+
+        await userEvent.click(row);
+        await userEvent.pointer(row, "click");
+        expect(activations).toBe(2);
+    });
+
+    it("clicks a header bar title without driving the window handle's internal gesture", async () => {
+        await render(<AdwHeaderBar titleWidget={<AdwWindowTitle title="Shopping" />} />);
+        const title = await screen.findByText("Shopping");
+
+        await userEvent.click(title);
+        await userEvent.pointer(title, "click");
+        await userEvent.dblClick(title);
+        expect(title.getRoot()).toBeInstanceOf(Gtk.Window);
+    });
+
+    it("opens a drop-down when the selected item it displays is clicked", async () => {
+        const dropdown = await renderDropDown(["Option A", "Option B"]);
+
+        await userEvent.click(await screen.findByText("Option A"));
+        await userEvent.click(await screen.findByText("Option B"));
+        expect((dropdown as Gtk.DropDown).getSelected()).toBe(1);
+    });
+
+    it("starts editing an editable label when its text is clicked or pointer-clicked", async () => {
+        const label = createRef<Gtk.EditableLabel>();
+        await render(<GtkEditableLabel ref={label} text="Draft" />);
+        await userEvent.click(await screen.findByText("Draft"));
+        expect(label.current?.getEditing()).toBe(true);
+        label.current?.stopEditing(false);
+        await userEvent.pointer(await screen.findByText("Draft"), "click");
+        expect(label.current?.getEditing()).toBe(true);
+    });
+
+    it("selects a tab view page from its tab bar tab and its overview thumbnail", async () => {
+        const overview = createRef<Adw.TabOverview>();
+        const TabbedPages = () => {
+            const [view, setView] = useState<Adw.TabView | null>(null);
+
+            return (
+                <AdwTabOverview ref={overview} view={view}>
+                    <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                        <AdwTabBar view={view} autohide={false} />
+                        <AdwTabView ref={setView}>
+                            <AdwTabPage title="First">
+                                <GtkLabel>First page</GtkLabel>
+                            </AdwTabPage>
+                            <AdwTabPage title="Second">
+                                <GtkLabel>Second page</GtkLabel>
+                            </AdwTabPage>
+                        </AdwTabView>
+                    </GtkBox>
+                </AdwTabOverview>
+            );
+        };
+        await render(<TabbedPages />);
+        const view = await screen.findByRole(Gtk.AccessibleRole.GROUP, { as: Adw.TabView });
+        const first = await screen.findByRole(Gtk.AccessibleRole.TAB, { name: "First" });
+        const second = await screen.findByRole(Gtk.AccessibleRole.TAB, { name: "Second" });
+        await userEvent.click(second);
+        expect(view.getSelectedPage()?.getTitle()).toBe("Second");
+        await userEvent.pointer(first, "click");
+        expect(view.getSelectedPage()?.getTitle()).toBe("First");
+
+        overview.current?.setOpen(true);
+        const thumbnails = await screen.findAllByText("Second");
+        const thumbnail = thumbnails.find((widget) => !widget.isAncestor(second));
+
+        if (thumbnail === undefined) {
+            throw new Error("expected an overview thumbnail title");
+        }
+
+        await expect(userEvent.click(thumbnail)).rejects.toThrow(
+            /a pointer there lands on <Box role="generic">, its nearest ancestor that can/,
+        );
+        await userEvent.click(pointerTargetAt(thumbnail));
+        expect(view.getSelectedPage()?.getTitle()).toBe("Second");
+        expect(overview.current?.getOpen()).toBe(false);
+    });
+
+    it("keeps a list row unselected when a gesture inside it claims the press", async () => {
+        const model = createRef<Gtk.SingleSelection>();
+        await render(
+            <GtkListView
+                model={<GtkSingleSelection ref={model} model={<GtkStringList strings={["Alpha", "Beta"]} />} />}
+                factory={<GtkSignalListItemFactory onSetup={setupClaimingRow} onBind={bindStringRow} />}
+            />,
+        );
+        await userEvent.click(await screen.findByText("Beta"));
+        expect(model.current?.getSelected()).toBe(0);
+    });
+
+    it("extends a list view selection with held Control and Shift like a pointer click", async () => {
+        const model = createRef<Gtk.MultiSelection>();
+        const selected = (): number[] => [0, 1, 2, 3].filter((position) => model.current?.isSelected(position));
+        await render(
+            <GtkListView
+                model={
+                    <GtkMultiSelection
+                        ref={model}
+                        model={<GtkStringList strings={["Alpha", "Beta", "Gamma", "Delta"]} />}
+                    />
+                }
+                factory={<GtkSignalListItemFactory onSetup={setupStringRow} onBind={bindStringRow} />}
+            />,
+        );
+        const user = userEvent.setup();
+        await user.click(await screen.findByText("Alpha"));
+        await user.keyboard(screen.getByText("Gamma"), "{Control>}");
+        await user.click(screen.getByText("Gamma"));
+        expect(selected()).toEqual([0, 2]);
+        const [alphaRow] = screen.getAllByRole(Gtk.AccessibleRole.LIST_ITEM);
+
+        if (alphaRow === undefined) {
+            throw new Error("expected a row for Alpha");
+        }
+
+        await user.pointer(alphaRow, "click");
+        expect(selected()).toEqual([2]);
+        await user.keyboard(screen.getByText("Delta"), "{/Control}{Shift>}");
+        await user.click(screen.getByText("Delta"));
+        expect(selected()).toEqual([0, 1, 2, 3]);
+        await user.keyboard(screen.getByText("Delta"), "{/Shift}");
+        await user.click(screen.getByText("Beta"));
+        expect(selected()).toEqual([1]);
+    });
+});
+
+describe("userEvent.type", () => {
+    it("appends to an entry's text, and honors an initial collapsed or ranged selection", async () => {
+        const appended = await renderTextBox("Initial ");
+        await userEvent.type(appended, "appended");
+        expect(editableText(appended)).toBe("Initial appended");
+        const inserted = await renderTextBox("ac");
+        await userEvent.type(inserted, "b", { initialSelectionStart: 1 });
+        expect(editableText(inserted)).toBe("abc");
+        const replaced = await renderTextBox("Hello World");
+        await userEvent.type(replaced, "Goodbye", { initialSelectionStart: 0, initialSelectionEnd: 5 });
+        expect(editableText(replaced)).toBe("Goodbye World");
+    });
+
+    it("inserts each typed character separately, each in its own text view user action", async () => {
+        const entry = await renderTextBox();
+        const entryTexts: string[] = [];
+
+        entry.connect("changed", () => {
+            entryTexts.push(entry.getText());
+        });
+
+        await userEvent.type(entry, "a😀b");
+        expect(entryTexts).toEqual(["a", "a😀", "a😀b"]);
+        const view = await renderTextView();
+        const buffer = view.getBuffer();
+        const edits: string[] = [];
+
+        buffer.connect("begin-user-action", () => {
+            edits.push("begin");
+        });
+
+        buffer.connect("insert-text", (_location: Gtk.TextIter, text: string) => {
+            edits.push(text);
+        });
+
+        buffer.connect("end-user-action", () => {
+            edits.push("end");
+        });
+
+        await userEvent.type(view, "ab");
+        expect(edits).toEqual(["begin", "a", "end", "begin", "b", "end"]);
+    });
+
+    it("focuses the entry it types into unless shouldFocus is off", async () => {
+        const focused = await renderUnfocusedEntry("unfocused", "Initial ");
+        await userEvent.type(focused, "appended");
+        expect(editableText(focused)).toBe("Initial appended");
+        expect(focused.getDelegate()?.isFocus()).toBe(true);
+        const unfocused = await renderUnfocusedEntry("left-alone", "");
+        await userEvent.type(unfocused, "typed", { shouldFocus: false });
+        expect(editableText(unfocused)).toBe("typed");
+        expect(unfocused.getDelegate()?.isFocus()).toBe(false);
+    });
+
+    it("replaces the text a keyboard, a tab or a program selected", async () => {
+        const entry = await renderTextBox();
+        await userEvent.type(entry, "abcdef");
+        await userEvent.keyboard(entry, "{Control>}a{/Control}");
+        expect(entry.getSelectionBounds()).toEqual([true, 0, 6]);
+        await userEvent.type(entry, "Z");
+        expect(editableText(entry)).toBe("Z");
+        const programmatic = await renderTextBox("abcdef");
+        programmatic.selectRegion(0, 3);
+        await userEvent.type(programmatic, "Z");
+        expect(editableText(programmatic)).toBe("Zdef");
+        const tabbed = await renderUnfocusedEntry("tabbed", "Initial");
+        await userEvent.tab(tabbed);
+        expect(tabbed.getSelectionBounds()).toEqual([true, 0, "Initial".length]);
+        await userEvent.type(tabbed, "typed");
+        expect(editableText(tabbed)).toBe("typed");
+        expect(bufferText(await typeOverTextViewSelection("abcdef", "abcdef".length))).toBe("Z");
+    });
+
+    it("leaves a non-editable entry's and text view's selected text alone", async () => {
+        const entry = await renderTextBox("Locked");
+        entry.setEditable(false);
+        entry.selectRegion(0, "Locked".length);
+        await userEvent.type(entry, "Z");
+        expect(editableText(entry)).toBe("Locked");
+        const view = await renderTextView();
+        await userEvent.type(view, "Locked");
+        view.setEditable(false);
+        const buffer = view.getBuffer();
+        buffer.selectRange(buffer.getIterAtOffset(0), buffer.getIterAtOffset(6));
+        await userEvent.type(view, "Z");
+        expect(bufferText(view)).toBe("Locked");
+    });
+
+    it("undoes a replacement one history entry at a time, in an entry and in a text view", async () => {
+        const entry = await renderTextBox();
+        await userEvent.type(entry, "hello");
+        entry.selectRegion(0, 5);
+        await userEvent.type(entry, "Z");
+        await userEvent.keyboard(entry, "{Control>}z{/Control}");
+        expect(editableText(entry)).toBe("");
+        await userEvent.keyboard(entry, "{Control>}z{/Control}");
+        expect(editableText(entry)).toBe("hello");
+        const multiple = await typeOverTextViewSelection("hello", "hello".length);
+        await userEvent.keyboard(multiple, "{Control>}z{/Control}");
+        expect(bufferText(multiple)).toBe("");
+        await userEvent.keyboard(multiple, "{Control>}z{/Control}");
+        expect(bufferText(multiple)).toBe("hello");
+        const single = await typeOverTextViewSelection("hello", 1);
+        expect(bufferText(single)).toBe("Zello");
+        await userEvent.keyboard(single, "{Control>}z{/Control}");
+        expect(bufferText(single)).toBe("hello");
+    });
+
+    it("presses key descriptors, so Enter submits an entry, an entry row and a spin button", async () => {
+        const activations: string[] = [];
+
+        const { findByRole, findByName } = await renderColumn(
+            <>
+                <GtkEntry name="entry" onActivate={(entry) => activations.push(entry.getText())} />
+                <AdwEntryRow name="row" title="Title" onEntryActivated={(row) => activations.push(row.getText())} />
+                <GtkSpinButton name="spin" adjustment={new Gtk.Adjustment({ upper: 10, stepIncrement: 1 })} />
+            </>,
+        );
+
+        await userEvent.type(await findByName("entry"), "Celebrate{Enter}");
+        await userEvent.type(await findByName("row"), "Party{Enter}");
+        const spin = await findByRole(Gtk.AccessibleRole.SPIN_BUTTON, { as: Gtk.SpinButton });
+        await userEvent.type(spin, "{Backspace}4{Enter}");
+        expect(activations).toEqual(["Celebrate", "Party"]);
+        expect(spin.getValue()).toBe(4);
+    });
+
+    it("edits with Backspace and arrow keys, holds modifiers, and types a doubled brace literally", async () => {
+        const entry = await renderTextBox();
+        await userEvent.type(entry, "{{tex{Backspace}{Backspace}{ArrowLeft}a{End}}");
+        expect(editableText(entry)).toBe("{at}");
+        await userEvent.type(entry, "{Control>}a{/Control}Z");
+        expect(editableText(entry)).toBe("Z");
+        const view = await renderTextView();
+        await userEvent.type(view, "one{Enter}two");
+        expect(bufferText(view)).toBe("one\ntwo");
+    });
+
+    it("moves focus on Tab between the fields it types into, and types on into the newly focused one", async () => {
+        const { findByName } = await renderColumn(
+            <>
+                <GtkEntry name="first" />
+                <GtkEntry name="second" />
+            </>,
+        );
+        const first = await findByName("first", { as: Gtk.Entry });
+        const second = await findByName("second", { as: Gtk.Entry });
+
+        await userEvent.type(first, "Ada{Tab}Lovelacee{Backspace}");
+        expect(second).toHaveFocus();
+        expect(first.getText()).toBe("Ada");
+        expect(second.getText()).toBe("Lovelace");
+    });
+
+    it("throws on an unknown or unclosed key descriptor without typing", async () => {
+        const entry = await renderTextBox();
+        await expect(userEvent.type(entry, "a{Unknown}")).rejects.toThrow();
+        await expect(userEvent.type(entry, "a{Enter")).rejects.toThrow();
+        expect(editableText(entry)).toBe("");
+    });
+
+    it("throws when the widget is not editable", async () => {
+        await expect(actOnPlainButton((button) => userEvent.type(button, "text"))).rejects.toThrow();
+    });
+});
+
+describe("userEvent.clear", () => {
+    it("empties an entry, and does so while a modifier is held without dispatching keys", async () => {
+        const plain = await renderTextBox("Some text");
+        await userEvent.clear(plain);
+        expect(editableText(plain)).toBe("");
+        const presses: number[] = [];
+        const edits: string[] = [];
+
+        const { findByRole } = await renderScoped(
+            <GtkEntry
+                text="abc"
+                controllers={
+                    <GtkEventControllerKey
+                        onKeyPressed={(keyval) => {
+                            presses.push(keyval);
+
+                            return Gdk.EVENT_PROPAGATE;
+                        }}
+                    />
+                }
+            />,
+        );
+
+        const entry = await findByRole(Gtk.AccessibleRole.TEXT_BOX, { as: Gtk.Entry });
+
+        entry.connect("delete-text", () => {
+            edits.push("delete-text");
+        });
+
+        entry.connect("changed", () => {
+            edits.push("changed");
+        });
+
+        const user = userEvent.setup();
+        await user.keyboard(entry, "{Shift>}");
+        await user.clear(entry);
+        await user.keyboard(entry, "{/Shift}");
+        expect(editableText(entry)).toBe("");
+        expect(edits).toEqual(["delete-text", "changed"]);
+        expect(presses).toEqual([Gdk.KEY_Shift_L]);
+    });
+
+    it("throws for a widget that is not editable, refuses edits or blocks the deletion", async () => {
+        await expect(actOnPlainButton((button) => userEvent.clear(button))).rejects.toThrow();
+        const locked = await renderScoped(<GtkEntry text="Locked" editable={false} />);
+        await expect(userEvent.clear(await locked.findByRole(Gtk.AccessibleRole.TEXT_BOX))).rejects.toThrow();
+        const refusing = await renderScoped(<GtkEntry text="abc" />);
+        const blocked = await refusing.findByRole(Gtk.AccessibleRole.TEXT_BOX, { as: Gtk.Entry });
+
+        blocked.connect("delete-text", () => {
+            GObject.signalStopEmissionByName(blocked, "delete-text");
+        });
+
+        await expect(userEvent.clear(blocked)).rejects.toThrow();
+        expect(editableText(blocked)).toBe("abc");
+    });
+
+    it("throws, leaving the text intact, when a tag protects part of a text view", async () => {
+        await render(
+            <GtkTextView
+                buffer={
+                    <GtkTextBuffer>
+                        {"erasable "}
+                        <GtkTextTag name="keep" editable={false}>
+                            prompt
+                        </GtkTextTag>
+                    </GtkTextBuffer>
+                }
+            />,
+        );
+
+        const view = await screen.findByRole(Gtk.AccessibleRole.TEXT_BOX, { as: Gtk.TextView });
+        await expect(userEvent.clear(view)).rejects.toThrow();
+        expect(bufferText(view)).toBe("erasable prompt");
+    });
+});
+
+describe("userEvent.tab", () => {
+    it("moves focus forward, and backward when shift is held", async () => {
+        const { findByRole } = await renderColumn(
+            <>
+                <GtkButton label="First" />
+                <GtkButton label="Second" />
+            </>,
+        );
+
+        const first = await findByRole(Gtk.AccessibleRole.BUTTON, { name: "First" });
+        const second = await findByRole(Gtk.AccessibleRole.BUTTON, { name: "Second" });
+        first.grabFocus();
+        await userEvent.tab(first);
+        expect(second.isFocus()).toBe(true);
+        await userEvent.tab(second, { isShiftHeld: true });
+        expect(first.isFocus()).toBe(true);
+    });
+});
+
+describe("userEvent clipboard", () => {
+    it("copies, cuts and pastes a selection between editables, and pastes explicit text", async () => {
+        const copied = await renderSelectedEntryPair("copy me");
+        await userEvent.copy(copied.source);
+        await userEvent.paste(copied.dest);
+        expect(editableText(copied.dest)).toBe("copy me");
+        const cut = await renderSelectedEntryPair("cut me");
+        await userEvent.cut(cut.source);
+        expect(editableText(cut.source)).toBe("");
+        await userEvent.paste(cut.dest);
+        expect(editableText(cut.dest)).toBe("cut me");
+        await userEvent.paste(cut.source, "pasted literal");
+        expect(editableText(cut.source)).toBe("pasted literal");
+    });
+
+    it("replaces a selection and undoes the paste, in an entry and in a text view", async () => {
+        const { source } = await renderSelectedEntryPair("replace me");
+        await userEvent.paste(source, "pasted");
+        expect(editableText(source)).toBe("pasted");
+        await userEvent.keyboard(source, "{Control>}z{/Control}");
+        expect(editableText(source)).toBe("");
+        await userEvent.keyboard(source, "{Control>}z{/Control}");
+        expect(editableText(source)).toBe("replace me");
+        const view = await renderTextView();
+        await userEvent.type(view, "replace me");
+        const buffer = view.getBuffer();
+        buffer.selectRange(buffer.getIterAtOffset(0), buffer.getIterAtOffset("replace me".length));
+        await userEvent.paste(view, "pasted");
+        expect(bufferText(view)).toBe("pasted");
+        await userEvent.keyboard(view, "{Control>}z{/Control}");
+        expect(bufferText(view)).toBe("replace me");
+    });
+
+    it("throws when the widget is not editable", async () => {
+        await expect(actOnPlainButton((button) => userEvent.copy(button))).rejects.toThrow();
+        await expect(actOnPlainButton((button) => userEvent.paste(button, "text"))).rejects.toThrow();
+    });
+});
+
+describe("userEvent.selectOptions", () => {
+    it("selects by index in a drop-down and in a list box, and deselects from a list box", async () => {
+        const dropdown = await renderDropDown(["Option A", "Option B", "Option C"]);
+        await userEvent.selectOptions(dropdown, 1);
+        expect((dropdown as Gtk.DropDown).getSelected()).toBe(1);
+        const single = await renderTwoItemListBox();
+        await userEvent.selectOptions(single, 0);
+        expect((single as Gtk.ListBox).getSelectedRow()).not.toBeNull();
+        const multiple = await renderTwoItemListBox(Gtk.SelectionMode.MULTIPLE);
+        await userEvent.selectOptions(multiple, [0, 1]);
+        await userEvent.deselectOptions(multiple, 0);
+        expect((multiple as Gtk.ListBox).getSelectedRows()).toHaveLength(1);
+    });
+
+    it("throws for a widget that is not selectable, has no indexed children or takes one option", async () => {
+        await expect(actOnPlainButton((button) => userEvent.selectOptions(button, 0))).rejects.toThrow();
+        await expect(actOnPlainButton((button) => userEvent.deselectOptions(button, 0))).rejects.toThrow();
+        const dropdown = await renderDropDown(["A", "B"]);
+        await expect(userEvent.selectOptions(dropdown, [0, 1])).rejects.toThrow();
+        await expect(userEvent.deselectOptions(dropdown, 0)).rejects.toThrow();
+    });
+
+    it("rejects option labels and positions past the last item without changing the selection", async () => {
+        const dropdown = await renderDropDown(["Option A", "Option B", "Option C"]);
+        await expect(userEvent.selectOptions(dropdown, 3)).rejects.toThrow("positions 0 to 2");
+        await expect(Reflect.apply(userEvent.selectOptions, userEvent, [dropdown, "Option B"])).rejects.toThrow(
+            'got "Option B"',
+        );
+        expect((dropdown as Gtk.DropDown).getSelected()).toBe(0);
+        const list = await renderTwoItemListBox(Gtk.SelectionMode.MULTIPLE);
+        const selectedRows = (list as Gtk.ListBox).getSelectedRows();
+        await expect(userEvent.selectOptions(list, [0, 2])).rejects.toThrow("positions 0 to 1");
+        await expect(userEvent.deselectOptions(list, -1)).rejects.toThrow("positions 0 to 1");
+        expect((list as Gtk.ListBox).getSelectedRows()).toEqual(selectedRows);
+    });
+});
+
+describe("userEvent gestures", () => {
+    it("emit rotate, zoom, swipe and long press on the widget's own gesture controllers", async () => {
+        const angleChanges: [number, number][] = [];
+        const rotateGesture = (
+            <GtkGestureRotate
+                onAngleChanged={(angle, delta) => {
+                    angleChanges.push([angle, delta]);
+                }}
+            />
+        );
+        const rotated = await renderGesturedLabel("rotated", "Rotate me", rotateGesture);
+        await userEvent.rotate(rotated, 1.25);
+        expect(angleChanges.at(-1)).toEqual([1.25, 1.25]);
+        await userEvent.rotate(rotated, 2, 0.5);
+        expect(angleChanges.at(-1)).toEqual([2, 0.5]);
+        const scaleChanges: number[] = [];
+        const zoomGesture = (
+            <GtkGestureZoom
+                onScaleChanged={(scale) => {
+                    scaleChanges.push(scale);
+                }}
+            />
+        );
+        const zoomed = await renderGesturedLabel("zoomed", "Zoom me", zoomGesture);
+        await userEvent.zoom(zoomed, 1.5);
+        expect(scaleChanges).toEqual([1.5]);
+        const swipes: [number, number][] = [];
+        const swiped = await renderGesturedLabel(
+            "swiped",
+            "Swipe me",
+            <GtkGestureSwipe
+                onSwipe={(velocityX, velocityY) => {
+                    swipes.push([velocityX, velocityY]);
+                }}
+            />,
+        );
+        await userEvent.swipe(swiped, 200, -100);
+        expect(swipes).toEqual([[200, -100]]);
+    });
+
+    it("emit a long press at the given coordinates, defaulting to the origin", async () => {
+        const presses: [number, number][] = [];
+
+        const label = await renderGesturedLabel(
+            "long-pressed",
+            "Long press me",
+            <GtkGestureLongPress
+                onPressed={(x, y) => {
+                    presses.push([x, y]);
+                }}
+            />,
+        );
+
+        await userEvent.longPress(label, 50, 75);
+        expect(presses[0]).toEqual([50, 75]);
+        await userEvent.longPress(label);
+        expect(presses[1]).toEqual([0, 0]);
+    });
+
+    it("dispatch to the nearest ancestor carrying the gesture, in that ancestor's coordinates", async () => {
+        const presses: [number, number][] = [];
+        const swipes: [number, number][] = [];
+        const { findByName } = await renderScoped(
+            <GtkBox
+                orientation={Gtk.Orientation.VERTICAL}
+                controllers={[
+                    <GtkGestureSwipe
+                        key="swipe"
+                        onSwipe={(velocityX, velocityY) => {
+                            swipes.push([velocityX, velocityY]);
+                        }}
+                    />,
+                    <GtkGestureLongPress
+                        key="long-press"
+                        onPressed={(x, y) => {
+                            presses.push([x, y]);
+                        }}
+                    />,
+                ]}
+            >
+                <GtkBox
+                    controllers={
+                        <GtkGestureLongPress
+                            propagationPhase={Gtk.PropagationPhase.NONE}
+                            onPressed={() => {
+                                presses.push([-1, -1]);
+                            }}
+                        />
+                    }
+                >
+                    <GtkLabel name="nested-gesture" marginStart={10} marginTop={20}>
+                        Nested
+                    </GtkLabel>
+                </GtkBox>
+            </GtkBox>,
+        );
+        const label = await findByName("nested-gesture");
+        await userEvent.longPress(label, 1, 2);
+        expect(presses).toEqual([[11, 22]]);
+        await userEvent.swipe(label, 5, 6);
+        expect(swipes).toEqual([[5, 6]]);
+    });
+
+    it("throws when the widget carries no matching gesture controller", async () => {
+        await render(<GtkLabel name="no-gesture">No gesture</GtkLabel>);
+        const label = await screen.findByName("no-gesture");
+        await expect(userEvent.rotate(label, 1)).rejects.toThrow();
+        await expect(userEvent.drop(label, "x")).rejects.toThrow();
+    });
+});
+
+describe("userEvent.drag", () => {
+    it("emits drag-begin, one drag-update per step and drag-end, interpolating the offsets", async () => {
+        const events: string[] = [];
+        const recorded = await renderGesturedLabel("dragged", "Drag me", <GtkGestureDrag {...record(events)} />);
+        await userEvent.drag(recorded, 30, -15);
+        expect(events).toEqual(["begin", "update", "update", "end"]);
+        const single = await renderDragUpdateCapture();
+        await userEvent.drag(single.label, 30, -15, { steps: 1 });
+        expect(single.updates).toEqual([[30, -15]]);
+        const stepped = await renderDragUpdateCapture();
+        await userEvent.drag(stepped.label, 40, -20, { steps: 4 });
+
+        expect(stepped.updates).toEqual([
+            [10, -5],
+            [20, -10],
+            [30, -15],
+            [40, -20],
+        ]);
+    });
+
+    it("emits explicit intermediate offsets before the final one", async () => {
+        const { label, updates } = await renderDragUpdateCapture();
+
+        await userEvent.drag(label, 40, -20, {
+            offsets: [
+                { x: 5, y: 0 },
+                { x: 25, y: -10 },
+            ],
+        });
+
+        expect(updates).toEqual([
+            [5, 0],
+            [25, -10],
+            [40, -20],
+        ]);
+    });
+
+    it("reports a realistic start point and offset to the handlers", async () => {
+        const started = await renderDragSelfCapture((self) => self.getStartPoint());
+        await userEvent.drag(started.label, 30, -15, { startX: 50, startY: 25 });
+        expect(started.values[0]).toEqual([true, 50, 25]);
+        const offset = await renderDragSelfCapture((self) => self.getOffset());
+        await userEvent.drag(offset.label, 40, -20);
+
+        expect(offset.values).toEqual([
+            [true, 20, -10],
+            [true, 40, -20],
+        ]);
+    });
+});
+
+describe("controller fan-out", () => {
+    it("delivers a click to every gesture controller alongside the widget's own, at its center", async () => {
+        const clicks = callCounter();
+        const presses: [number, number, number][] = [];
+        const releases = callCounter();
+
+        await render(
+            <GtkButton
+                label="Fan out"
+                onClicked={clicks.callback}
+                controllers={
+                    <GtkGestureClick
+                        onPressed={(nPress, x, y) => {
+                            presses.push([nPress, x, y]);
+                        }}
+                        onReleased={releases.callback}
+                    />
+                }
+            />,
+        );
+
+        const button = await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Fan out" });
+        await userEvent.click(button);
+        expect(clicks.count).toBe(1);
+        expect(presses).toHaveLength(1);
+        expect(releases.count).toBe(1);
+        const [, x, y] = presses[0] ?? [];
+        expect(x).toBe(button.getWidth() / 2);
+        expect(y).toBe(button.getHeight() / 2);
+        expect(x).toBeGreaterThan(0);
+    });
+
+    it("delivers hover and drag sequences to every controller of their kind", async () => {
+        const firstEnter = callCounter();
+        const secondEnter = callCounter();
+        const firstLeave = callCounter();
+        const secondLeave = callCounter();
+
+        const hovered = await renderGesturedLabel(
+            "hovered",
+            "Hover me",
+            <>
+                <GtkEventControllerMotion onEnter={firstEnter.callback} onLeave={firstLeave.callback} />
+                <GtkEventControllerMotion onEnter={secondEnter.callback} onLeave={secondLeave.callback} />
+            </>,
+        );
+
+        await userEvent.hover(hovered);
+        await userEvent.unhover(hovered);
+        expect(firstEnter.count).toBe(1);
+        expect(secondEnter.count).toBe(1);
+        expect(firstLeave.count).toBe(1);
+        expect(secondLeave.count).toBe(1);
+        const firstEvents: string[] = [];
+        const secondEvents: string[] = [];
+
+        const dragged = await renderGesturedLabel(
+            "multi-dragged",
+            "Drag me",
+            <>
+                <GtkGestureDrag {...record(firstEvents)} />
+                <GtkGestureDrag {...record(secondEvents)} />
+            </>,
+        );
+
+        await userEvent.drag(dragged, 30, -15);
+        expect(firstEvents).toEqual(["begin", "update", "update", "end"]);
+        expect(secondEvents).toEqual(firstEvents);
+    });
+
+    it("delivers key events to every key controller", async () => {
+        const firstPressed = returningCallCounter(Gdk.EVENT_PROPAGATE);
+        const secondPressed = returningCallCounter(Gdk.EVENT_PROPAGATE);
+
+        const { findByName } = await renderScoped(
+            <GtkEntry
+                name="multi-key"
+                controllers={
+                    <>
+                        <GtkEventControllerKey onKeyPressed={firstPressed.callback} />
+                        <GtkEventControllerKey onKeyPressed={secondPressed.callback} />
+                    </>
+                }
+            />,
+        );
+
+        await userEvent.keyboard(await findByName("multi-key"), "{F5}");
+        expect(firstPressed.count).toBe(1);
+        expect(secondPressed.count).toBe(1);
+    });
+});
+
+describe("userEvent.drop", () => {
+    it("emits drop with a marshalled payload at the given coordinates", async () => {
+        const handleString = dropHandler((value) => value.getString());
+        const target = await renderDropZone("drop-zone", GObject.TYPE_STRING, handleString.onDrop);
+        await userEvent.drop(target, "payload", { x: 10, y: 20 });
+        expect(handleString.calls).toEqual([["payload", 10, 20]]);
+        const handleNumber = dropHandler((value) => value.getDouble());
+        await userEvent.drop(await renderDropZone("number-zone", GObject.TYPE_DOUBLE, handleNumber.onDrop), 42);
+        expect(handleNumber.calls[0]?.[0]).toBe(42);
+        const handleBoolean = dropHandler((value) => value.getBoolean());
+        await userEvent.drop(await renderDropZone("bool-zone", GObject.TYPE_BOOLEAN, handleBoolean.onDrop), true);
+        expect(handleBoolean.calls[0]?.[0]).toBe(true);
+    });
+
+    it("forwards a pre-built GObject.Value unchanged", async () => {
+        const handleDrop = dropHandler((value) => value.getString());
+        const target = await renderDropZone("value-zone", GObject.TYPE_STRING, handleDrop.onDrop);
+        const value = new GObject.Value();
+        value.init(GObject.TYPE_STRING);
+        value.setString("preserved");
+        await userEvent.drop(target, value);
+        expect(handleDrop.calls[0]?.[0]).toBe("preserved");
+    });
+});
+
+describe("userEvent.dragAndDrop", () => {
+    it("delivers boxed colors and texture objects from prepared content", async () => {
+        const color = new Gdk.RGBA();
+        color.red = 0.25;
+        color.green = 0.5;
+        color.blue = 0.75;
+        color.alpha = 1;
+        const handleColor = dropHandler((value) => value.getBoxed());
+        const colorPair = await renderDragAndDropPair({
+            onDrop: handleColor.onDrop,
+            onPrepare: () => Gdk.ContentProvider.newForValue(color),
+            types: [GObject.typeFromName("GdkRGBA")],
+        });
+        await userEvent.dragAndDrop(colorPair.source, colorPair.target);
+        expect(handleColor.calls[0]?.[0]).toBeInstanceOf(Gdk.RGBA);
+        expect(handleColor.calls[0]?.[0]).toMatchObject({ red: 0.25, green: 0.5, blue: 0.75, alpha: 1 });
+
+        const texture = Gdk.MemoryTexture.new(1, 1, Gdk.MemoryFormat.R8G8B8A8, GLib.Bytes.new([255, 0, 0, 255]), 4);
+        const textureValue = new GObject.Value();
+        textureValue.init(Gdk.Texture);
+        textureValue.setObject(texture);
+        const handleTexture = dropHandler((value) => value.getObject());
+        const texturePair = await renderDragAndDropPair({
+            onDrop: handleTexture.onDrop,
+            onPrepare: () => Gdk.ContentProvider.newForValue(textureValue),
+            types: [GObject.typeFromName("GdkTexture")],
+        });
+        await userEvent.dragAndDrop(texturePair.source, texturePair.target);
+        expect(handleTexture.calls[0]?.[0]).toBe(texture);
+    });
+
+    it.each(["prepared", ""])("drops the source's prepared content %j", async (text) => {
+        const handleDrop = dropHandler((value) => value.getString());
+        const ends = callCounter();
+        const { source, target } = await renderDragAndDropPair({
+            onDrop: handleDrop.onDrop,
+            onPrepare: () => Gdk.ContentProvider.newForValue(text),
+            onDragEnd: ends.callback,
+        });
+        await userEvent.dragAndDrop(source, target, undefined, { x: 2, y: 3 });
+        expect(handleDrop.calls).toEqual([[text, 2, 3]]);
+        expect(ends.count).toBe(1);
+    });
+
+    it("drops a configured source value in a format accepted by the target", async () => {
+        const handleDrop = dropHandler((value) => value.getInt());
+        const { source, target } = await renderDragAndDropPair({
+            onDrop: handleDrop.onDrop,
+            content: Gdk.ContentProvider.newUnion([
+                Gdk.ContentProvider.newForValue("text"),
+                Gdk.ContentProvider.newForValue(42),
+            ]),
+            types: [GObject.TYPE_INT],
+        });
+        await userEvent.dragAndDrop(source, target);
+        expect(handleDrop.calls[0]?.[0]).toBe(42);
+    });
+
+    it("ends a drag without delivering a format or an action the target does not accept", async () => {
+        const drops = callCounter();
+        const ends = callCounter();
+        const onDrop = () => {
+            drops.callback();
+
+            return true;
+        };
+        const unaccepted = await renderDragAndDropPair({
+            onDrop,
+            onPrepare: () => Gdk.ContentProvider.newForValue(true),
+            onDragEnd: ends.callback,
+        });
+        await userEvent.dragAndDrop(unaccepted.source, unaccepted.target);
+        const moved = await renderDragAndDropPair({
+            onDrop,
+            sourceActions: Gdk.DragAction.MOVE,
+            onPrepare: () => Gdk.ContentProvider.newForValue("moved"),
+            onDragEnd: ends.callback,
+        });
+        await userEvent.dragAndDrop(moved.source, moved.target);
+        await userEvent.dragAndDrop(moved.source, moved.target, "explicit");
+        expect(drops.count).toBe(0);
+        expect(ends.count).toBe(3);
+    });
+
+    it("throws when the source has no content", async () => {
+        const { source, target } = await renderDragAndDropPair({ onDrop: () => true });
+        await expect(userEvent.dragAndDrop(source, target)).rejects.toThrow();
+    });
+
+    it("ends the source drag when its begin handler throws", async () => {
+        const ends = callCounter();
+        const { source, target } = await renderDragAndDropPair({
+            onDrop: () => true,
+            onPrepare: () => Gdk.ContentProvider.newForValue("prepared"),
+            onDragBegin: () => {
+                throw new Error("Drag setup failed");
+            },
+            onDragEnd: ends.callback,
+        });
+        await expect(userEvent.dragAndDrop(source, target)).rejects.toThrow();
+        expect(ends.count).toBe(1);
+    });
+
+    it("runs the source drag lifecycle around the target drop", async () => {
+        const handleDrop = dropHandler((value) => value.getString());
+        const begins = callCounter();
+        const ends = callCounter();
+        const { source, target } = await renderDragAndDropPair({
+            onDrop: handleDrop.onDrop,
+            onDragBegin: begins.callback,
+            onDragEnd: ends.callback,
+        });
+        await userEvent.dragAndDrop(source, target, "payload");
+        expect(handleDrop.calls[0]?.[0]).toBe("payload");
+        expect(begins.count).toBe(1);
+        expect(ends.count).toBe(1);
+    });
+
+    it("drags from and drops onto the nearest ancestors carrying the controllers", async () => {
+        const handleDrop = dropHandler((value) => value.getString());
+        const { findByName } = await renderScoped(
+            <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                <GtkBox
+                    controllers={
+                        <GtkDragSource
+                            actions={Gdk.DragAction.COPY}
+                            onPrepare={() => Gdk.ContentProvider.newForValue("cell")}
+                        />
+                    }
+                >
+                    <GtkLabel name="nested-source">Source</GtkLabel>
+                </GtkBox>
+                <GtkBox
+                    controllers={
+                        <GtkDropTarget
+                            types={[GObject.TYPE_STRING]}
+                            actions={Gdk.DragAction.COPY}
+                            onDrop={handleDrop.onDrop}
+                        />
+                    }
+                >
+                    <GtkLabel name="nested-target" marginStart={4}>
+                        Target
+                    </GtkLabel>
+                </GtkBox>
+            </GtkBox>,
+        );
+        const source = await findByName("nested-source");
+        const target = await findByName("nested-target");
+        await userEvent.dragAndDrop(source, target, undefined, { x: 1, y: 2 });
+        expect(handleDrop.calls).toEqual([["cell", 5, 2]]);
+        await userEvent.drop(target, "direct");
+        expect(handleDrop.calls[1]).toEqual(["direct", 4, 0]);
+    });
+
+    it("drops on tab bar tabs and overview thumbnails through their extra drop target", async () => {
+        const drops: [string, string | null, Gdk.DragAction][] = [];
+        const overview = createRef<Adw.TabOverview>();
+        const extraDropTarget = {
+            actions: Gdk.DragAction.COPY | Gdk.DragAction.MOVE,
+            types: [GObject.TYPE_STRING],
+        };
+        const onExtraDragDrop = (
+            page: Adw.TabPage,
+            value: GObject.Value,
+            self: Adw.TabBar | Adw.TabOverview,
+        ): boolean => {
+            drops.push([page.getTitle(), value.getString(), self.getExtraDragPreferredAction()]);
+
+            return true;
+        };
+        const TabbedDrops = () => {
+            const [view, setView] = useState<Adw.TabView | null>(null);
+
+            return (
+                <AdwTabOverview
+                    ref={overview}
+                    view={view}
+                    extraDropTarget={extraDropTarget}
+                    onExtraDragDrop={onExtraDragDrop}
+                >
+                    <GtkBox orientation={Gtk.Orientation.VERTICAL}>
+                        <AdwTabBar
+                            view={view}
+                            autohide={false}
+                            extraDropTarget={extraDropTarget}
+                            onExtraDragDrop={onExtraDragDrop}
+                        />
+                        <AdwTabView ref={setView}>
+                            <AdwTabPage title="First">
+                                <GtkBox>
+                                    <GtkLabel
+                                        controllers={
+                                            <GtkDragSource
+                                                actions={Gdk.DragAction.MOVE}
+                                                onPrepare={() => Gdk.ContentProvider.newForValue("dragged")}
+                                            />
+                                        }
+                                    >
+                                        First page
+                                    </GtkLabel>
+                                    <GtkLabel
+                                        controllers={
+                                            <GtkDragSource
+                                                actions={Gdk.DragAction.LINK}
+                                                onPrepare={() => Gdk.ContentProvider.newForValue("linked")}
+                                            />
+                                        }
+                                    >
+                                        Link
+                                    </GtkLabel>
+                                </GtkBox>
+                            </AdwTabPage>
+                            <AdwTabPage title="Second">
+                                <GtkLabel>Second page</GtkLabel>
+                            </AdwTabPage>
+                        </AdwTabView>
+                    </GtkBox>
+                </AdwTabOverview>
+            );
+        };
+        await render(<TabbedDrops />);
+        const second = await screen.findByRole(Gtk.AccessibleRole.TAB, { name: "Second" });
+        await userEvent.dragAndDrop(await screen.findByText("First page"), second);
+        await userEvent.dragAndDrop(await screen.findByText("First page"), second, "explicit");
+        await userEvent.dragAndDrop(await screen.findByText("Link"), second);
+        await userEvent.drop(second, "dropped");
+        overview.current?.setOpen(true);
+        const thumbnail = (await screen.findAllByText("Second")).find((widget) => !widget.isAncestor(second));
+
+        if (thumbnail === undefined) {
+            throw new Error("expected an overview thumbnail title");
+        }
+
+        await userEvent.drop(pointerTargetAt(thumbnail), "thumbnail");
+        expect(drops).toEqual([
+            ["Second", "dragged", Gdk.DragAction.MOVE],
+            ["Second", "explicit", Gdk.DragAction.MOVE],
+            ["Second", "dropped", Gdk.DragAction.COPY],
+            ["Second", "thumbnail", Gdk.DragAction.COPY],
+        ]);
+    });
+
+    it("throws when the source has no DragSource controller", async () => {
+        const { source, target } = await renderDragAndDropPair({ onDrop: () => true, hasDragSource: false });
+        await expect(userEvent.dragAndDrop(source, target, "payload")).rejects.toThrow();
+    });
+});
+
+describe("userEvent.keyboard: shortcuts", () => {
+    it("activates keyval and alternative triggers, and ignores keys that do not match", async () => {
+        const keyval = await renderShortcutHost({ trigger: <GtkShortcutTrigger accelerator="F5" /> });
+        await userEvent.keyboard(keyval.host, "{F5}");
+        expect(keyval.activations.count).toBe(1);
+        await userEvent.keyboard(keyval.host, "{F9}");
+        expect(keyval.activations.count).toBe(1);
+
+        const alternative = await renderShortcutHost({
+            trigger: <GtkShortcutTrigger accelerator="F6|F7" />,
+        });
+
+        await userEvent.keyboard(alternative.host, "{F6}");
+        await userEvent.keyboard(alternative.host, "{F7}");
+        expect(alternative.activations.count).toBe(2);
+    });
+
+    it("retains a held modifier across calls until it is released", async () => {
+        const { host, activations } = await renderShortcutHost({
+            trigger: <GtkShortcutTrigger accelerator="<Shift>F5" />,
+        });
+
+        await userEvent.keyboard(host, "{Shift>}");
+        await userEvent.keyboard(host, "{F5}");
+        expect(activations.count).toBe(1);
+        await userEvent.keyboard(host, "{/Shift}");
+        await userEvent.keyboard(host, "{F5}");
+        expect(activations.count).toBe(1);
+    });
+
+    it("releases the default instance's held modifier and button at cleanup", async () => {
+        const previous = await renderShortcutHost({ trigger: <GtkShortcutTrigger accelerator="F5" /> });
+        await userEvent.keyboard(previous.host, "{Shift>}");
+        const pressed = await renderClickButton("Pressed");
+        await userEvent.pointer(pressed.button, "[MouseLeft>]");
+        await cleanup();
+
+        const { host, activations } = await renderShortcutHost({ trigger: <GtkShortcutTrigger accelerator="F5" /> });
+        await userEvent.keyboard(host, "{F5}");
+        const { button, clicks } = await renderClickButton("Next");
+        await userEvent.pointer(button, "[MouseLeft>]");
+        await userEvent.pointer(button, "[/MouseLeft]");
+
+        expect(activations.count).toBe(1);
+        expect(clicks.count).toBe(1);
+    });
+
+    it("honors the shortcut's scope and the sensitivity of its host", async () => {
+        const sibling = <GtkEntry name="field" />;
+        const global = await pressShortcutFromField({ scope: Gtk.ShortcutScope.GLOBAL, sibling });
+        const local = await pressShortcutFromField({ scope: Gtk.ShortcutScope.LOCAL, sibling });
+        const insensitive = await pressShortcutFromField({
+            scope: Gtk.ShortcutScope.GLOBAL,
+            isSensitive: false,
+            sibling,
+        });
+
+        expect(global.count).toBe(1);
+        expect(local.count).toBe(0);
+        expect(insensitive.count).toBe(0);
+    });
+
+    it("keeps keys inside an open dialog from its window's shortcuts and application accelerators", async () => {
+        const searches = returningCallCounter(true);
+        const statistics = callCounter();
+        const view = (isDialogOpen: boolean): ReactNode => (
+            <AdwApplication
+                applicationId="org.gtkx.dialogshortcuts"
+                flags={Gio.ApplicationFlags.NON_UNIQUE}
+                actionAccels={[{ detailedActionName: "win.statistics", accels: ["<Control>i"] }]}
+            >
+                <AdwApplicationWindow
+                    title="Main"
+                    actions={<GSimpleAction name="statistics" onActivate={statistics.callback} />}
+                    controllers={
+                        <GtkShortcutController
+                            scope={Gtk.ShortcutScope.GLOBAL}
+                            shortcuts={
+                                <GtkShortcut
+                                    trigger={<GtkShortcutTrigger accelerator="<Control>f" />}
+                                    action={<GtkCallbackAction callback={searches.callback} />}
+                                />
+                            }
+                        />
+                    }
+                >
+                    {isDialogOpen && (
+                        <AdwDialog title="Edit">
+                            <GtkEntry name="field" />
+                        </AdwDialog>
+                    )}
+                </AdwApplicationWindow>
+            </AdwApplication>
+        );
+
+        const { rerender } = await render(view(true), { container: rootElement });
+        await userEvent.keyboard(await screen.findByName("field"), "{Control>}f{/Control}{Control>}i{/Control}");
+        expect(searches.count).toBe(0);
+        expect(statistics.count).toBe(0);
+
+        await rerender(view(false));
+        const window = screen.getByRole(Gtk.AccessibleRole.WINDOW, { name: "Main" });
+        await userEvent.keyboard(window, "{Control>}f{/Control}{Control>}i{/Control}");
+        expect(searches.count).toBe(1);
+        expect(statistics.count).toBe(1);
+    });
+
+    it("runs a global-scope shortcut at the root, behind the key controllers above its host", async () => {
+        const order: string[] = [];
+
+        const activations = await pressShortcutFromField({
+            scope: Gtk.ShortcutScope.GLOBAL,
+            isHandled: false,
+            treeControllers: recordingKeyController(order, "above host"),
+            children: <GtkEntry name="field" />,
+        });
+
+        expect(order).toEqual(["above host"]);
+        expect(activations.count).toBe(1);
+    });
+
+    it("runs a capture-phase shortcut ahead of the target's key controllers, and a bubble one behind", async () => {
+        const capture = await pressShortcutOverStoppingField(Gtk.PropagationPhase.CAPTURE);
+        const bubble = await pressShortcutOverStoppingField(Gtk.PropagationPhase.BUBBLE);
+
+        expect(capture.count).toBe(1);
+        expect(bubble.count).toBe(0);
+    });
+
+    it("does not continue an Enter press into a newly focused default button", async () => {
+        const sidebarRef = createRef<Adw.Sidebar>();
+        const buttonRef = createRef<Gtk.Button>();
+        let activations = 0;
+        let defaultActivations = 0;
+        let clicks = 0;
+        const onClicked = () => {
+            clicks += 1;
+        };
+        const enter = Gtk.ShortcutTrigger.parseString("Return");
+        const handleDefault = () => {
+            defaultActivations += 1;
+            const button = buttonRef.current;
+
+            if (button === null) {
+                return false;
+            }
+
+            button.emit("clicked");
+
+            return true;
+        };
+        const activateDefault = Gtk.CallbackAction.new(handleDefault);
+        const onActivated = () => {
+            activations += 1;
+            const button = buttonRef.current;
+            const root = button?.getRoot();
+            sidebarRef.current?.setVisible(false);
+
+            if (button !== null && root instanceof Gtk.Window) {
+                root.setDefaultWidget(button);
+                button.grabFocus();
+            }
+        };
+
+        await render(
+            <GtkBox
+                orientation={Gtk.Orientation.VERTICAL}
+                controllers={
+                    <GtkShortcutController shortcuts={<GtkShortcut trigger={enter} action={activateDefault} />} />
+                }
+            >
+                <AdwSidebar ref={sidebarRef} mode={Adw.SidebarMode.PAGE} selected={0} onActivated={onActivated}>
+                    <AdwSidebarSection>
+                        <AdwSidebarItem title="Navigate" />
+                    </AdwSidebarSection>
+                </AdwSidebar>
+                <GtkButton ref={buttonRef} label="Run" onClicked={onClicked} />
+            </GtkBox>,
+        );
+
+        const row = await screen.findByRole(Gtk.AccessibleRole.LIST_ITEM, {
+            name: "Navigate",
+            as: Gtk.ListBoxRow,
+        });
+        const shortcutController = new Gtk.ShortcutController();
+        shortcutController.addShortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parseString("Return"),
+                Gtk.CallbackAction.new(() => {
+                    onActivated();
+
+                    return false;
+                }),
+            ),
+        );
+        row.addController(shortcutController);
+
+        row.grabFocus();
+        await userEvent.keyboard(row, "{Enter}");
+        expect(activations).toBe(1);
+        expect(defaultActivations).toBe(0);
+        expect(clicks).toBe(0);
+    });
+});
+
+describe("userEvent.keyboard: key controller propagation", () => {
+    it("delivers presses and releases, with the held modifiers, to an ancestor's key controller", async () => {
+        const pressed = await pressKeyOnProbe("{Escape}");
+
+        expect(pressed.ancestorPresses).toContainEqual([Gdk.KEY_Escape, 0, 0, expect.any(Gtk.EventControllerKey)]);
+
+        const releases: [number, number, Gdk.ModifierType][] = [];
+        const field = await renderKeyControllerTree(
+            <GtkEventControllerKey
+                onKeyReleased={(keyval, keycode, state) => {
+                    releases.push([keyval, keycode, state]);
+                }}
+            />,
+        );
+        await userEvent.keyboard(field, "{Escape}");
+        expect(releases).toEqual([[Gdk.KEY_Escape, 0, 0]]);
+        const modified = await pressKeyOnProbe("{Control>}s{/Control}");
+
+        expect(modified.ancestorPresses).toContainEqual([
+            Gdk.KEY_s,
+            0,
+            Gdk.ModifierType.CONTROL_MASK,
+            expect.any(Gtk.EventControllerKey),
+        ]);
+    });
+
+    it("skips a controller whose phase is none, and adds none to a widget that carries none", async () => {
+        const probe = await pressKeyOnProbe("{Escape}", { fieldPhase: Gtk.PropagationPhase.NONE });
+        expect(probe.fieldPresses).toHaveLength(0);
+        expect(probe.ancestorPresses).toHaveLength(1);
+        const field = await renderKeyControllerTree(null);
+        await userEvent.keyboard(field, "{Escape}");
+        expect(queryAllControllers(field, Gtk.EventControllerKey)).toHaveLength(0);
+    });
+
+    it("runs capture before the target, bubble after it, and stops at the first handler", async () => {
+        expect(await keyPressOrder(Gtk.PropagationPhase.CAPTURE)).toEqual(["ancestor", "target"]);
+        expect(await keyPressOrder()).toEqual(["target", "ancestor"]);
+
+        const probe = await pressKeyOnProbe("{Escape}", {
+            ancestorPhase: Gtk.PropagationPhase.CAPTURE,
+            ancestorResult: Gdk.EVENT_STOP,
+        });
+
+        expect(probe.ancestorPresses).toHaveLength(1);
+        expect(probe.fieldPresses).toHaveLength(0);
+    });
+
+    it("starts at the window's focus widget when the target contains it", async () => {
+        const order: string[] = [];
+        const field = await renderKeyControllerTree(
+            recordingKeyController(order, "ancestor"),
+            recordingKeyController(order, "focus"),
+        );
+        const ancestor = field.getParent();
+
+        if (ancestor === null) {
+            throw new TypeError("Field has no parent");
+        }
+
+        field.grabFocus();
+        await userEvent.keyboard(ancestor, "{Escape}");
+        expect(order).toEqual(["focus", "ancestor"]);
+    });
+});
+
+describe("userEvent.keyboard: editable delegate", () => {
+    it("orders the delegate's key controller against the widget's own by phase", async () => {
+        expect(await delegateKeyPressOrder()).toEqual(["delegate", "field", "ancestor"]);
+        expect(await delegateKeyPressOrder(Gtk.PropagationPhase.CAPTURE)).toEqual(["ancestor", "field", "delegate"]);
+        const order: string[] = [];
+        const phase = Gtk.PropagationPhase.TARGET;
+        const field = await renderKeyControllerTree(null, recordingKeyController(order, "field", phase));
+        attachRecordingKeyController(getDelegate(field), order, "delegate", phase);
+        await userEvent.keyboard(field, "{Escape}");
+        expect(order).toEqual(["delegate"]);
+    });
+
+    it("lets the delegate's built-in key binding consume the press before an ancestor's controller", async () => {
+        const keyPresses = returningCallCounter(Gdk.EVENT_PROPAGATE);
+
+        await render(
+            <GtkBox name="ancestor" controllers={<GtkEventControllerKey onKeyPressed={keyPresses.callback} />}>
+                <GtkEntry name="field" text="hello" />
+            </GtkBox>,
+        );
+
+        const field = await screen.findByName("field", { as: Gtk.Entry });
+        field.setPosition(5);
+        await userEvent.keyboard(field, "{ArrowLeft}");
+        expect(field.getPosition()).toBe(4);
+        expect(keyPresses.count).toBe(0);
+    });
+
+    it("activates an editable widget on Return alone", async () => {
+        const activations = callCounter();
+        await render(<GtkEntry name="field" onActivate={activations.callback} />);
+        const field = await screen.findByName("field");
+        await userEvent.keyboard(field, "{Escape}");
+        expect(activations.count).toBe(0);
+        await userEvent.keyboard(field, "{Enter}");
+        expect(activations.count).toBe(1);
+    });
+});

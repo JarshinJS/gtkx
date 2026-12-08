@@ -1,104 +1,92 @@
 import type * as GObject from "@gtkx/gi/gobject";
-import type { ReactElement, ReactNode, RefObject } from "react";
+import type { ReactNode } from "react";
 import * as Gtk from "@gtkx/gi/gtk";
-import { GtkColumnView, GtkGridView, GtkListView, GtkSignalListItemFactory } from "@gtkx/jsx/gtk";
-import { render } from "@gtkx/testing";
-import { createRef } from "react";
+import { GtkSignalListItemFactory } from "@gtkx/jsx/gtk";
+import { createPortal } from "@gtkx/react";
+import { useState, useSyncExternalStore } from "react";
 
-type ViewOptions = {
-    isSingleClickActivating?: boolean;
-    onActivate?: () => void;
+type ItemEntry = { host: Gtk.ListItem | Gtk.ListHeader; key: string; item: GObject.Object | null };
+type ItemRenderer = (item: GObject.Object) => ReactNode;
+
+type ItemStore = {
+    getSnapshot: () => ItemEntry[];
+    subscribe: (listener: () => void) => () => void;
+    setup: (object: GObject.Object) => void;
+    bind: (object: GObject.Object) => void;
+    unbind: (object: GObject.Object) => void;
+    teardown: (object: GObject.Object) => void;
 };
 
-type ListViewOptions = ViewOptions & {
-    model: ReactElement;
-    factory?: ReactElement;
-};
+const createItemStore = (): ItemStore => {
+    let entries: ItemEntry[] = [];
+    let nextKey = 0;
+    const listeners: Set<() => void> = new Set();
 
-const ITEM_NAMES = ["alpha", "beta", "gamma"];
-const BUTTON_LABEL = "Open";
+    const update = (next: ItemEntry[]): void => {
+        entries = next;
 
-const setupChild = (object: GObject.Object, createChild: () => Gtk.Widget): void => {
-    if (object instanceof Gtk.ListItem) {
-        object.setChild(createChild());
-    }
-};
-
-const setupListItem = (object: GObject.Object): void => {
-    setupChild(object, () => new Gtk.Label());
-};
-
-const setupButtonItem = (object: GObject.Object): void => {
-    setupChild(object, () => new Gtk.Button({ label: BUTTON_LABEL }));
-};
-
-const getItemChild = (object: GObject.Object): Gtk.Widget | null =>
-    object instanceof Gtk.ListItem ? object.getChild() : null;
-
-const bindListItem = (object: GObject.Object): void => {
-    const child = getItemChild(object);
-    const item = object instanceof Gtk.ListItem ? object.getItem() : null;
-
-    if (child instanceof Gtk.Label && item instanceof Gtk.StringObject) {
-        child.setLabel(item.getString());
-    }
-};
-
-const itemFactory = (): ReactElement => <GtkSignalListItemFactory onSetup={setupListItem} onBind={bindListItem} />;
-
-const buttonFactory = (onClicked: () => void): ReactElement => {
-    const bindButtonItem = (object: GObject.Object): void => {
-        const child = getItemChild(object);
-
-        if (child instanceof Gtk.Button) {
-            child.connect("clicked", onClicked);
+        for (const listener of listeners) {
+            listener();
         }
     };
 
-    return <GtkSignalListItemFactory onSetup={setupButtonItem} onBind={bindButtonItem} />;
+    const setup = (object: GObject.Object): void => {
+        if (object instanceof Gtk.ListItem || object instanceof Gtk.ListHeader) {
+            update([...entries, { host: object, key: String(nextKey++), item: null }]);
+        }
+    };
+
+    const updateItem = (object: GObject.Object, item: GObject.Object | null): void => {
+        update(entries.map((entry) => (entry.host === object ? { ...entry, item } : entry)));
+    };
+
+    const bind = (object: GObject.Object): void => {
+        if (object instanceof Gtk.ListItem || object instanceof Gtk.ListHeader) {
+            updateItem(object, object.getItem());
+        }
+    };
+
+    const unbind = (object: GObject.Object): void => {
+        updateItem(object, null);
+    };
+
+    const teardown = (object: GObject.Object): void => {
+        update(entries.filter((entry) => entry.host !== object));
+    };
+
+    return {
+        getSnapshot: () => entries,
+        subscribe: (listener) => {
+            listeners.add(listener);
+
+            return () => {
+                listeners.delete(listener);
+            };
+        },
+        setup,
+        bind,
+        unbind,
+        teardown,
+    };
 };
 
-const viewProps = (options: ViewOptions): Record<string, unknown> => ({
-    singleClickActivate: options.isSingleClickActivating ?? false,
-    ...(options.onActivate !== undefined && { onActivate: options.onActivate }),
-});
+function ItemFactory({ renderItem }: { renderItem: ItemRenderer }): ReactNode {
+    const [store] = useState(createItemStore);
+    const entries = useSyncExternalStore(store.subscribe, store.getSnapshot);
 
-const renderListView = async (options: ListViewOptions): Promise<RefObject<Gtk.ListView | null>> => {
-    const ref = createRef<Gtk.ListView>();
-
-    await render(
-        <GtkListView
-            ref={ref}
-            model={options.model}
-            factory={options.factory ?? itemFactory()}
-            {...viewProps(options)}
-        />,
+    return (
+        <>
+            <GtkSignalListItemFactory
+                onSetup={store.setup}
+                onBind={store.bind}
+                onUnbind={store.unbind}
+                onTeardown={store.teardown}
+            />
+            {entries.map((entry) =>
+                createPortal(entry.item === null ? null : renderItem(entry.item), entry.host, entry.key),
+            )}
+        </>
     );
+}
 
-    return ref;
-};
-
-const renderGridView = async (model: ReactElement): Promise<RefObject<Gtk.GridView | null>> => {
-    const ref = createRef<Gtk.GridView>();
-    await render(<GtkGridView ref={ref} model={model} factory={itemFactory()} />);
-
-    return ref;
-};
-
-const renderColumnView = async (
-    model: ReactElement,
-    columns: ReactNode,
-    options: ViewOptions = {},
-): Promise<RefObject<Gtk.ColumnView | null>> => {
-    const ref = createRef<Gtk.ColumnView>();
-
-    await render(
-        <GtkColumnView ref={ref} model={model} {...viewProps(options)}>
-            {columns}
-        </GtkColumnView>,
-    );
-
-    return ref;
-};
-
-export { BUTTON_LABEL, ITEM_NAMES, buttonFactory, itemFactory, renderColumnView, renderGridView, renderListView };
+export { ItemFactory };

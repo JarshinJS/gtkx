@@ -1,205 +1,99 @@
-/// <reference types="vite/client" />
+/**
+ * Ambient types for asset imports with the `?resource`, `?icon`, `?font`, `?url`, `?raw` and `?inline`
+ * queries, and for CSS imports.
+ *
+ * @packageDocumentation
+ */
+/// <reference types="vite/types/importMeta.d.ts" />
 /// <reference types="@gtkx/react/env" />
 
-declare module "#data/*.aac" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
+/**
+ * Bundles a file of any type as a GResource. `?resource=/exact/path` chooses its resource path.
+ *
+ * @module
+ */
+declare module "*?resource" {
+    /** GResource path of the bundled asset. */
+    const path: string;
+    export { path };
+    export default path;
 }
 
-declare module "#data/*.avif" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
+/**
+ * Bundles an icon into the app's private icon theme. `?icon=name` chooses its name; the file name is the default.
+ *
+ * @module
+ */
+declare module "*?icon" {
+    /** Icon-theme name of the bundled asset. */
+    const iconName: string;
+    export default iconName;
 }
 
-declare module "#data/*.data" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.eot" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.flac" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.gif" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.gpa" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.ico" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.jpeg" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.jpg" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.mp3" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.mp4" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.ogg" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.otf" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.png" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.svg" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.ttf" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.wav" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.webm" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.webp" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.woff" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "#data/*.woff2" {
-    /** `resource://` URI of the bundled asset, accepted anywhere GTK takes a URI. */
-    const resourceUri: string;
-    /** GResource path of the bundled asset, for use with the `Gio.resources*` lookup functions. */
-    export const path: string;
-    export default resourceUri;
-}
-
-declare module "*.data" {
+/**
+ * Bundles a font with the app and makes its family available to Pango.
+ *
+ * @module
+ */
+declare module "*?font" {
     /**
-     * URL of the emitted asset: a dev server URL under `gtkx dev`, an absolute filesystem path once built.
-     * Import it under `#data/` instead for a GResource path and a `resource://` URI.
+     * Font family name of the bundled font. Importing the module bundles the font file with the application and
+     * puts it where fontconfig finds it, so the family is available to Pango without any runtime registration.
      */
-    const assetUrl: string;
-    export default assetUrl;
+    const fontFamily: string;
+    export default fontFamily;
 }
 
-declare module "*.gpa" {
-    /**
-     * URL of the emitted asset: a dev server URL under `gtkx dev`, an absolute filesystem path once built.
-     * Import it under `#data/` instead for a GResource path and a `resource://` URI.
-     */
-    const assetUrl: string;
-    export default assetUrl;
-}
-
+/**
+ * Provides a stylesheet's file path without installing the stylesheet.
+ *
+ * @module
+ */
 declare module "*.css?url" {
     /**
-     * URL of the emitted stylesheet, imported without installing it on the default display: a dev server URL
-     * under `gtkx dev`, an absolute filesystem path once built.
+     * Absolute filesystem path of the source stylesheet under `gtkx dev` or the emitted stylesheet once built,
+     * imported without installing it on the default display.
      */
     const styleSheetUrl: string;
     export default styleSheetUrl;
 }
+
+/**
+ * Provides a file's path on disk.
+ *
+ * @module
+ */
+declare module "*?url" {
+    /** Absolute filesystem path of the source file under `gtkx dev` and Vitest, or of the emitted copy once built. */
+    const url: string;
+    export default url;
+}
+
+/**
+ * Imports a file's text.
+ *
+ * @module
+ */
+declare module "*?raw" {
+    /** Text content of the file. */
+    const text: string;
+    export default text;
+}
+
+/**
+ * Inlines a file into the bundle.
+ *
+ * @module
+ */
+declare module "*?inline" {
+    /** Content of the file inlined into the bundle: a stylesheet's text, or a data URL for any other file. */
+    const content: string;
+    export default content;
+}
+
+/**
+ * Installs a stylesheet's rules globally for the app's lifetime.
+ *
+ * @module
+ */
+declare module "*.css" {}

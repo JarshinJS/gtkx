@@ -4,7 +4,7 @@ import { GtkBox, GtkButton, GtkCheckButton, GtkLabel } from "@gtkx/jsx/gtk";
 import { createRoot, rootElement } from "@gtkx/react";
 import { act, render, screen, userEvent } from "@gtkx/testing";
 import { createRef, useLayoutEffect, useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 const adjustCommittedLabel = (label: Gtk.Label | null): void => {
     if (!label) {
@@ -14,7 +14,7 @@ const adjustCommittedLabel = (label: Gtk.Label | null): void => {
     label.setLabel(`${label.getLabel()}-adjusted`);
 };
 
-describe("layout effects during commit (1)", () => {
+describe("layout effects during commit", () => {
     it("reads and writes a widget imperatively from a layout effect", async () => {
         const labelRef = createRef<Gtk.Label>();
 
@@ -36,7 +36,10 @@ describe("layout effects during commit (1)", () => {
     });
 
     it("keeps signals flowing after a layout effect spawns a synchronous re-render", async () => {
-        const onClicked = vi.fn();
+        let clickCount = 0;
+        const onClicked = (): void => {
+            clickCount += 1;
+        };
 
         const Trigger = () => {
             const [armed, setArmed] = useState(false);
@@ -50,24 +53,19 @@ describe("layout effects during commit (1)", () => {
 
         await render(<Trigger />);
         await userEvent.click(await screen.findByText("armed"));
-        expect(onClicked).toHaveBeenCalledTimes(1);
+        expect(clickCount).toBe(1);
     });
-});
 
-describe("layout effects during commit (2)", () => {
     it("keeps one root's signals flowing while another root is inside its commit window", async () => {
         const containerA: RootElement = { ...rootElement };
         const containerB: RootElement = { ...rootElement };
         const rootA = createRoot(containerA);
         const rootB = createRoot(containerB);
         const checkB = createRef<Gtk.CheckButton>();
-        const onToggledB = vi.fn();
-
-        await act(() => {
-            rootB.render(<GtkCheckButton ref={checkB} label="b" onToggled={onToggledB} />);
-        });
-
-        onToggledB.mockClear();
+        let toggledCount = 0;
+        const onToggledB = (): void => {
+            toggledCount += 1;
+        };
 
         const CrossRootEmitter = () => {
             useLayoutEffect(() => {
@@ -77,15 +75,23 @@ describe("layout effects during commit (2)", () => {
             return <GtkLabel>a</GtkLabel>;
         };
 
-        await act(() => {
-            rootA.render(<CrossRootEmitter />);
-        });
+        try {
+            await act(() => {
+                rootB.render(<GtkCheckButton ref={checkB} label="b" onToggled={onToggledB} />);
+            });
 
-        expect(onToggledB).toHaveBeenCalledTimes(1);
+            toggledCount = 0;
 
-        await act(() => {
-            rootA.unmount();
-            rootB.unmount();
-        });
+            await act(() => {
+                rootA.render(<CrossRootEmitter />);
+            });
+
+            expect(toggledCount).toBe(1);
+        } finally {
+            await act(() => {
+                rootA.unmount();
+                rootB.unmount();
+            });
+        }
     });
 });

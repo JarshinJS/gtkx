@@ -1,13 +1,20 @@
+import { tIndirect, tPointerValue } from "../../analysis/descriptor.js";
+import { isIndirectScalarParameter, isPointerValueParameter } from "../../analysis/scalar-pointer.js";
 import { camelCase, escapeIdentifierStart, sourceStringLiteral } from "@gtkx/utils";
 import type { GirFunction } from "../../gir/function.js";
 import type { GirType } from "../../gir/type.js";
 import type { ModuleContext } from "../../writer/context.js";
+import { renderBlock } from "../../writer/emit.js";
 import {
+    isEmptyWhenNull,
     isSkippedPrimaryReturn,
+    preserveNullableArray,
     renderCallbackType,
+    renderByValueRecordDescriptor,
     renderDescriptor,
     renderSelfDescriptor,
     shouldOmitPrimaryReturn,
+    transferOwnership,
 } from "../../analysis/descriptor-render.js";
 import {
     arrayLengthSources,
@@ -20,31 +27,52 @@ import {
     parameterIdentifier,
 } from "../../analysis/param-structure.js";
 import { renderParameterTsType, renderTsType } from "../../analysis/ts-type.js";
-import { primitiveCategoryFor } from "../../analysis/type-shape.js";
+import { primitiveCategoryFor, underlyingType } from "../../analysis/type-shape.js";
 import { type GirParameter, isCallerAllocatedOut, isInoutParameter, isOutParameter } from "../../gir/parameter.js";
-import { hasUnknownArrayLength, type TypeId } from "../../gir/type-id.js";
+import type { TypeId } from "../../gir/type-id.js";
 import { areClosuresInvoked } from "./closure-invocation.js";
 import { itemComparatorArgDescriptors, itemComparatorTsType } from "./item-comparators.js";
 import {
+    isBytesType,
     isClosureType,
     isCollectibleCallerOut,
     isFixedArrayCallerOut,
+    isSizedArrayCallerOut,
+    isGArrayCallerOut,
     isHandlePassedInPlace,
     isHandlePassing,
     isValueType,
     renderCallerOutInstance,
 } from "./param-marshal.js";
 
-type PromisifiedStep = { hasSeenOptional: boolean; expression: string | undefined };
-
 type InputParameterOptions = {
     shouldSkip: (parameter: GirParameter) => boolean;
     isOptionalExtra: (parameter: GirParameter) => boolean;
+    isNullableExtra: (parameter: GirParameter) => boolean;
+    direction: TypeDirection;
+};
+
+type TypeDirection = "from-native" | "to-native";
+
+type ParameterAnnotationOptions = {
+    isForcedNullable?: boolean;
+    direction?: TypeDirection;
+};
+
+type ReturnedTsTypeOptions = {
+    isNullable: boolean;
+    transferOwnership: GirParameter["transferOwnership"];
+    direction: TypeDirection;
+};
+
+type MethodReturnTypeOptions = {
+    primaryTypeOverride?: string;
+    excludedParameters?: ReadonlySet<GirParameter>;
+    direction?: TypeDirection;
 };
 
 type CallExpressionOptions = {
     fn: GirFunction;
-    isForcedNullable?: boolean | undefined;
 };
 
 type MarshalledArgumentOptions = {
@@ -59,7 +87,11 @@ type PromisifyContext = {
     context: ModuleContext;
     asyncFn: GirFunction;
     closureIndices: Set<number>;
-    lengthSources: Map<number, number>;
+    lengthSources: Map<number, number[]>;
+};
+
+type AdaptedPromisifyContext = PromisifyContext & {
+    cancellableIndex: number;
 };
 
 type WriteMethodBodyOptions = {
@@ -95,7 +127,7 @@ type PlanArgsContext = {
     fn: GirFunction;
     instanceOffset: number;
     argIndex: ArgIndexOptions;
-    lengthSources: Map<number, number>;
+    lengthSources: Map<number, number[]>;
     closureIndices: Set<number>;
     folded: Set<number>;
 };
@@ -103,17 +135,76 @@ type PlanArgsContext = {
 const memberName = (girName: string): string => escapeIdentifierStart(camelCase(girName));
 const methodExportName = (fn: GirFunction): string => memberName(fn.name);
 
+const isNullableInput = (parameter: GirParameter): boolean => parameter.nullable || parameter.optional;
+
 const arrayLengthArgument = (source: GirParameter, sourceIndex: number): string => {
     const identifier = parameterIdentifier(source, sourceIndex);
 
-    return source.nullable || source.optional ? `(${identifier}?.length ?? 0)` : `${identifier}.length`;
+    return isNullableInput(source) ? `(${identifier}?.length ?? 0)` : `${identifier}.length`;
 };
 
-const renderMethodSignature = (context: ModuleContext, fn: GirFunction): string =>
-    renderInputParameters(context, fn, {
-        shouldSkip: () => false,
-        isOptionalExtra: () => false,
+const listFormat = new Intl.ListFormat("en");
+
+const renderSharedLengthGuard = (fn: GirFunction, indices: number[]): string[] => {
+    const arrays = indices.flatMap((index) => {
+        const parameter = fn.parameters[index];
+
+        return parameter === undefined || isOutParameter(parameter)
+            ? []
+            : [{ name: parameterIdentifier(parameter, index), length: arrayLengthArgument(parameter, index) }];
     });
+    const count = arrays.at(-1);
+
+    if (count === undefined || arrays.length < 2) {
+        return [];
+    }
+
+    const condition = arrays
+        .slice(0, -1)
+        .map(({ length }) => `${length} !== ${count.length}`)
+        .join(" || ");
+    const names = listFormat.format(arrays.map(({ name }) => name));
+    const lengths = listFormat.format(arrays.map(({ length }) => `\${${length}}`));
+
+    return [
+        renderBlock(
+            `if (${condition})`,
+            `throw new RangeError(\`${names} must have the same length, got ${lengths}\`);`,
+        ),
+    ];
+};
+
+const renderSharedLengthGuards = (context: ModuleContext, fn: GirFunction): string[] =>
+    [...arrayLengthSources(context.library, fn).values()].flatMap((indices) => renderSharedLengthGuard(fn, indices));
+
+const withNullableReceiver = (context: ModuleContext, fn: GirFunction, parameters: string): string => {
+    if (fn.instance?.nullable !== true) {
+        return parameters;
+    }
+
+    const receiver = `this: ${renderTsType(context, fn.instance.type, true)}`;
+
+    return parameters === "" ? receiver : `${receiver}, ${parameters}`;
+};
+
+const instanceHandleExpression = (instance: GirParameter): string =>
+    instance.nullable ? "this == null ? null : getHandle(this)" : "getHandle(this)";
+
+const renderMethodSignature = (
+    context: ModuleContext,
+    fn: GirFunction,
+    excludedParameters: ReadonlySet<GirParameter> = new Set(),
+    direction: TypeDirection = "to-native",
+): string => {
+    const parameters = renderInputParameters(context, fn, {
+        shouldSkip: (parameter) => excludedParameters.has(parameter),
+        isOptionalExtra: () => false,
+        isNullableExtra: () => false,
+        direction,
+    });
+
+    return withNullableReceiver(context, fn, parameters);
+};
 
 const closureAnnotation = (context: ModuleContext, base: string): string => {
     context.addRuntimeTypeImport("ClosureCallback");
@@ -130,61 +221,93 @@ const requiresClosureAnnotation = (context: ModuleContext, fn: GirFunction, para
 const isValueRead = (parameter: GirParameter): boolean =>
     !isInoutParameter(parameter) && parameter.cType?.includes("const ") === true;
 
-const parameterAnnotation = (context: ModuleContext, fn: GirFunction, parameter: GirParameter): string => {
+const isBytesRead = (parameter: GirParameter): boolean => parameter.direction === "in";
+
+const parameterAnnotation = (
+    context: ModuleContext,
+    fn: GirFunction,
+    parameter: GirParameter,
+    options: ParameterAnnotationOptions = {},
+): string => {
+    const { isForcedNullable = false, direction = "to-native" } = options;
     const comparator = itemComparatorTsType(context, fn, parameter);
 
     if (comparator !== undefined) {
         return comparator;
     }
 
-    const base = renderParameterTsType(context, parameter.type, parameter.nullable, isValueRead(parameter));
+    const isNullable = parameter.nullable || isForcedNullable;
+    const base =
+        direction === "to-native"
+            ? renderParameterTsType(context, parameter.type, {
+                  isNullable,
+                  isValueWidened: isValueRead(parameter),
+                  isBytesWidened: isBytesRead(parameter),
+                  canAcceptTypedArrayViews: parameter.transferOwnership === "none",
+              })
+            : renderTsType(context, parameter.type, isNullable);
 
     return requiresClosureAnnotation(context, fn, parameter) ? closureAnnotation(context, base) : base;
 };
 
-const isParameterOptional = (parameter: GirParameter, isOptionalExtra: (parameter: GirParameter) => boolean): boolean =>
-    parameter.optional || isOptionalExtra(parameter);
+const omittableParameters = (
+    parameters: GirParameter[],
+    isOptional: (parameter: GirParameter) => boolean,
+): Set<GirParameter> => {
+    const lastRequired = parameters.findLastIndex((parameter) => !isOptional(parameter) && !parameter.nullable);
+    const firstOmittable = parameters.findIndex((parameter, index) => index > lastRequired && isOptional(parameter));
 
-const formatParameterPart = (name: string, annotation: string, isOptional: boolean): string =>
-    isOptional ? `${name}?: ${annotation}` : `${name}: ${annotation}`;
+    return new Set(firstOmittable < 0 ? [] : parameters.slice(firstOmittable));
+};
 
 const renderInputParameters = (context: ModuleContext, fn: GirFunction, options: InputParameterOptions): string => {
-    const parts: string[] = [];
-    let hasSeenOptional = false;
+    const parameters = inputParameters(context.library, fn).filter(({ parameter }) => !options.shouldSkip(parameter));
+    const isOptional = (parameter: GirParameter): boolean => parameter.optional || options.isOptionalExtra(parameter);
+    const omittable = omittableParameters(
+        parameters.map(({ parameter }) => parameter),
+        isOptional,
+    );
 
-    for (const { parameter, index } of inputParameters(context.library, fn)) {
-        if (options.shouldSkip(parameter)) {
-            continue;
-        }
+    return parameters
+        .map(({ parameter, index }) => {
+            const name = parameterIdentifier(parameter, index);
+            const isPositionalOptional = isOptional(parameter) && !omittable.has(parameter);
+            const annotation = parameterAnnotation(context, fn, parameter, {
+                isForcedNullable: options.isNullableExtra(parameter) || isPositionalOptional,
+                direction: options.direction,
+            });
 
-        const name = parameterIdentifier(parameter, index);
+            if (omittable.has(parameter)) {
+                return `${name}?: ${annotation}`;
+            }
 
-        if (isParameterOptional(parameter, options.isOptionalExtra)) {
-            hasSeenOptional = true;
-        }
-
-        const annotation = parameterAnnotation(context, fn, parameter);
-        parts.push(formatParameterPart(name, annotation, hasSeenOptional));
-    }
-
-    return parts.join(", ");
+            return isPositionalOptional ? `${name}: ${annotation} | undefined` : `${name}: ${annotation}`;
+        })
+        .join(", ");
 };
 
 const isInPlaceInout = (context: ModuleContext, parameter: GirParameter): boolean =>
-    context.library.isInoutInPlace && isInoutParameter(parameter) && isHandlePassedInPlace(context, parameter);
+    isInoutParameter(parameter) && isHandlePassedInPlace(context, parameter);
 
 const isReturnedOutParameter = (context: ModuleContext, parameter: GirParameter): boolean =>
     isOutParameter(parameter) ||
     (isCallerAllocatedOut(parameter) &&
-        (isCollectibleCallerOut(context, parameter) || isFixedArrayCallerOut(context, parameter))) ||
-        (isInoutParameter(parameter) && !isInPlaceInout(context, parameter));
+        (isCollectibleCallerOut(context, parameter) ||
+            isFixedArrayCallerOut(context, parameter) ||
+            isSizedArrayCallerOut(context, parameter) ||
+            isGArrayCallerOut(context, parameter))) ||
+    (isInoutParameter(parameter) && !isInPlaceInout(context, parameter));
 
-const returnedOutParameters = (context: ModuleContext, fn: GirFunction): InputParameter[] => {
+const returnedOutParameters = (
+    context: ModuleContext,
+    fn: GirFunction,
+    excludedParameters: ReadonlySet<GirParameter> = new Set(),
+): InputParameter[] => {
     const folded = foldedLengthIndices(context.library, fn);
     const result: InputParameter[] = [];
 
     for (const [index, parameter] of fn.parameters.entries()) {
-        if (isReturnedOutParameter(context, parameter) && !folded.has(index)) {
+        if (isReturnedOutParameter(context, parameter) && !folded.has(index) && !excludedParameters.has(parameter)) {
             result.push({ parameter, index });
         }
     }
@@ -193,79 +316,99 @@ const returnedOutParameters = (context: ModuleContext, fn: GirFunction): InputPa
 };
 
 const isUnwrappedValue = (context: ModuleContext, ref: TypeId | undefined): boolean =>
-    context.library.isValueUnwrapped && ref !== undefined && isValueType(context, ref);
+    ref !== undefined && isValueType(context, ref);
 
-const renderReturnedTsType = (context: ModuleContext, ref: TypeId | undefined, isNullable: boolean): string =>
-    isUnwrappedValue(context, ref) ? "unknown" : renderTsType(context, ref, isNullable);
+const renderReturnedTsType = (
+    context: ModuleContext,
+    ref: TypeId | undefined,
+    options: ReturnedTsTypeOptions,
+): string => {
+    if (isUnwrappedValue(context, ref)) {
+        return "unknown";
+    }
+
+    const { isNullable, transferOwnership, direction } = options;
+
+    return direction === "to-native"
+        ? renderParameterTsType(context, ref, {
+              isNullable,
+              isValueWidened: false,
+              canAcceptTypedArrayViews: transferOwnership === "none",
+          })
+        : renderTsType(context, ref, isNullable);
+};
 
 const isUnpackedOutParameter = (context: ModuleContext, parameter: GirParameter): boolean =>
     isCallerAllocatedOut(parameter) &&
     isCollectibleCallerOut(context, parameter) &&
     isUnwrappedValue(context, parameter.type);
 
-const renderOutTsType = (context: ModuleContext, parameter: GirParameter): string =>
-    isUnpackedOutParameter(context, parameter)
-        ? "unknown"
-        : renderTsType(context, parameter.type, parameter.nullable);
+const renderOutTsType = (context: ModuleContext, parameter: GirParameter, direction: TypeDirection): string => {
+    if (isUnpackedOutParameter(context, parameter)) {
+        return "unknown";
+    }
 
-const renderMethodReturnType = (context: ModuleContext, fn: GirFunction): string => {
-    const outs = returnedOutParameters(context, fn);
+    if (direction === "to-native") {
+        return renderParameterTsType(context, parameter.type, {
+            isNullable: parameter.nullable,
+            isValueWidened: false,
+            canAcceptTypedArrayViews: parameter.transferOwnership === "none",
+        });
+    }
 
-    const primary = shouldOmitPrimaryReturn(context.library, fn.returnValue)
-        ? undefined
-        : renderReturnedTsType(context, fn.returnValue.type, fn.returnValue.nullable);
+    return renderTsType(context, parameter.type, isNullableResult(context, parameter));
+};
+
+const isNullableResult = (context: ModuleContext, value: { type?: TypeId | undefined; nullable: boolean }): boolean =>
+    value.nullable && !isEmptyWhenNull(underlyingType(context.library, value.type));
+
+const primaryReturnType = (
+    context: ModuleContext,
+    fn: GirFunction,
+    override: string | undefined,
+    direction: TypeDirection,
+): string | undefined => {
+    if (shouldOmitPrimaryReturn(context.library, fn.returnValue)) {
+        return undefined;
+    }
+
+    const isNullable = direction === "to-native" ? fn.returnValue.nullable : isNullableResult(context, fn.returnValue);
+
+    if (override === undefined) {
+        return renderReturnedTsType(context, fn.returnValue.type, {
+            isNullable,
+            transferOwnership: fn.returnValue.transferOwnership,
+            direction,
+        });
+    }
+
+    return isNullable ? `${override} | null` : override;
+};
+
+const renderMethodReturnType = (
+    context: ModuleContext,
+    fn: GirFunction,
+    options: MethodReturnTypeOptions = {},
+): string => {
+    const { primaryTypeOverride, excludedParameters = new Set<GirParameter>(), direction = "from-native" } = options;
+    const outs = returnedOutParameters(context, fn, excludedParameters);
+    const primary = primaryReturnType(context, fn, primaryTypeOverride, direction);
 
     if (outs.length === 0) {
         return primary ?? "void";
     }
 
-    const outTypes = outs.map(({ parameter }) => renderOutTsType(context, parameter));
+    const outTypes = outs.map(({ parameter }) => renderOutTsType(context, parameter, direction));
 
     return foldOutParamShape(primary, outTypes);
 };
 
-const classifyPromisifiedParameter = (
-    promisify: PromisifyContext,
-    parameter: GirParameter,
-    index: number,
-    state: { cancellableIndex: number; hasSeenOptional: boolean },
-): PromisifiedStep => {
-    if (parameter.isVarargs) {
-        return { hasSeenOptional: state.hasSeenOptional, expression: undefined };
-    }
-
-    if (index === state.cancellableIndex) {
-        return { hasSeenOptional: true, expression: undefined };
-    }
-
-    if (shouldSkipPromisifiedParameter(promisify, parameter, index)) {
-        return { hasSeenOptional: state.hasSeenOptional, expression: undefined };
-    }
-
-    const hasSeenOptional = state.hasSeenOptional || parameter.optional;
-
-    return { hasSeenOptional, expression: promisifiedArgument(promisify, parameter, index, hasSeenOptional) };
-};
-
-const collectPromisifiedArguments = (promisify: PromisifyContext, cancellableIndex: number): string[] => {
-    const expressions: string[] = [];
-    let hasSeenOptional = false;
-
-    for (const [index, parameter] of promisify.asyncFn.parameters.entries()) {
-        const step = classifyPromisifiedParameter(promisify, parameter, index, {
-            cancellableIndex,
-            hasSeenOptional,
-        });
-
-        hasSeenOptional = step.hasSeenOptional;
-
-        if (step.expression !== undefined) {
-            expressions.push(step.expression);
-        }
-    }
-
-    return expressions;
-};
+const collectPromisifiedArguments = (promisify: PromisifyContext, cancellableIndex: number): string[] =>
+    promisify.asyncFn.parameters.flatMap((parameter, index) =>
+        parameter.isVarargs || index === cancellableIndex || shouldSkipPromisifiedParameter(promisify, parameter, index)
+            ? []
+            : [promisifiedArgument(promisify, parameter, index)],
+    );
 
 const renderCancellableExpression = (parameters: GirParameter[], cancellableIndex: number): string => {
     if (cancellableIndex < 0) {
@@ -277,9 +420,15 @@ const renderCancellableExpression = (parameters: GirParameter[], cancellableInde
     return parameter === undefined ? "null" : parameterIdentifier(parameter, cancellableIndex);
 };
 
+/* Unlike other throwing finish functions, these return FALSE without an error when the search finds no match. */
+const RESULT_BOOLEAN_FINISH_FUNCTIONS: Set<string | undefined> = new Set([
+    "gtk_source_search_context_backward_finish",
+    "gtk_source_search_context_forward_finish",
+]);
+
 const shouldTrimFinishBoolean = (context: ModuleContext, finishFn: GirFunction): boolean =>
-    context.library.isFinishTrimmed &&
     finishFn.throws &&
+    !RESULT_BOOLEAN_FINISH_FUNCTIONS.has(finishFn.cIdentifier) &&
     !shouldOmitPrimaryReturn(context.library, finishFn.returnValue) &&
     primitiveCategoryFor(context.library, finishFn.returnValue.type) === "boolean" &&
     returnedOutParameters(context, finishFn).length > 0;
@@ -303,10 +452,26 @@ const renderPromisifiedBody = (
     asyncFn: GirFunction,
     finishTarget: { fn: GirFunction; expression: string },
     bindingExpression: string,
+): string =>
+    [
+        ...renderSharedLengthGuards(context, asyncFn),
+        renderPromisifiedCall(context, asyncFn, finishTarget, bindingExpression),
+    ].join("\n");
+
+const renderPromisifiedCall = (
+    context: ModuleContext,
+    asyncFn: GirFunction,
+    finishTarget: { fn: GirFunction; expression: string },
+    bindingExpression: string,
 ): string => {
+    const cancellableIndex = findCancellableIndex(context, asyncFn.parameters);
+
+    if (cancellableIndex < 0 || hasSideCallback(context, asyncFn)) {
+        return renderAdaptedPromisifiedBody(context, asyncFn, finishTarget, bindingExpression);
+    }
+
     context.addRuntimeImport("promisify");
     const finish = promisifiedFinishExpression(context, finishTarget.fn, finishTarget.expression);
-    const cancellableIndex = findCancellableIndex(context, asyncFn.parameters);
 
     const promisifyContext: PromisifyContext = {
         context,
@@ -319,7 +484,7 @@ const renderPromisifiedBody = (
 
     if (asyncFn.instance !== undefined) {
         context.addRuntimeImport("getHandle");
-        leadingExpressions.push("getHandle(this)");
+        leadingExpressions.push(instanceHandleExpression(asyncFn.instance));
     }
 
     leadingExpressions.push(...collectPromisifiedArguments(promisifyContext, cancellableIndex));
@@ -329,31 +494,109 @@ const renderPromisifiedBody = (
     return `return promisify(${bindingExpression}, ${finish}, ${cancellableExpression}${leadingArguments});`;
 };
 
-const finishCallExpression = (asyncFn: GirFunction, finishFn: GirFunction, ownerName: string): string =>
-    asyncFn.instance !== undefined && finishFn.instance === undefined
-        ? `${ownerName}.${methodExportName(finishFn)}.bind(${ownerName})`
-        : `this.${methodExportName(finishFn)}.bind(this)`;
+const hasSideCallback = (context: ModuleContext, fn: GirFunction): boolean =>
+    fn.parameters.some((parameter) => isSideCallbackParameter(context, parameter));
+
+const adaptedArgument = (
+    promisify: AdaptedPromisifyContext,
+    parameter: GirParameter,
+    index: number,
+): string | undefined => {
+    if (
+        parameter.isVarargs ||
+        promisify.closureIndices.has(index) ||
+        (isOutParameter(parameter) && !isCallerAllocatedOut(parameter))
+    ) {
+        return undefined;
+    }
+
+    if (isAsyncReadyCallback(promisify.context, parameter)) {
+        return "__callback";
+    }
+
+    if (index === promisify.cancellableIndex) {
+        return "__cancellable";
+    }
+
+    return promisifiedArgument(promisify, parameter, index);
+};
+
+const collectAdaptedArguments = (promisify: AdaptedPromisifyContext): string[] =>
+    promisify.asyncFn.parameters.flatMap((parameter, index) => {
+        const expression = adaptedArgument(promisify, parameter, index);
+
+        return expression === undefined ? [] : [expression];
+    });
+
+const adaptedArguments = (context: ModuleContext, asyncFn: GirFunction, cancellableIndex: number): string[] => {
+    const promisify: AdaptedPromisifyContext = {
+        context,
+        asyncFn,
+        cancellableIndex,
+        closureIndices: closureAndDestroyIndices(asyncFn),
+        lengthSources: arrayLengthSources(context.library, asyncFn),
+    };
+    const expressions = collectAdaptedArguments(promisify);
+
+    if (asyncFn.instance !== undefined) {
+        context.addRuntimeImport("getHandle");
+        expressions.unshift(instanceHandleExpression(asyncFn.instance));
+    }
+
+    return expressions;
+};
+
+const renderAdaptedPromisifiedBody = (
+    context: ModuleContext,
+    asyncFn: GirFunction,
+    finishTarget: { fn: GirFunction; expression: string },
+    bindingExpression: string,
+): string => {
+    context.addRuntimeImport("promisify");
+    const finish = promisifiedFinishExpression(context, finishTarget.fn, finishTarget.expression);
+    const cancellableIndex = findCancellableIndex(context, asyncFn.parameters);
+    const cancellableExpression = renderCancellableExpression(asyncFn.parameters, cancellableIndex);
+    const callArguments = adaptedArguments(context, asyncFn, cancellableIndex).join(", ");
+    const adapter = `(__cancellable, __callback) => ${bindingExpression}(${callArguments})`;
+
+    return `return promisify(${adapter}, ${finish}, ${cancellableExpression});`;
+};
+
+const finishCallExpression = (asyncFn: GirFunction, finishFn: GirFunction, ownerName: string): string => {
+    if (asyncFn.instance !== undefined && finishFn.instance === undefined) {
+        return `${ownerName}.${methodExportName(finishFn)}.bind(${ownerName})`;
+    }
+
+    const receiver = asyncFn.instance?.nullable === true ? `(this ?? ${ownerName}.prototype)` : "this";
+
+    return `${receiver}.${methodExportName(finishFn)}.bind(this)`;
+};
 
 const shouldSkipPromisifiedParameter = (promisify: PromisifyContext, parameter: GirParameter, index: number): boolean =>
-    isCallbackParameter(promisify.context, parameter) ||
+    isAsyncReadyCallback(promisify.context, parameter) ||
     promisify.closureIndices.has(index) ||
     (isOutParameter(parameter) && !isCallerAllocatedOut(parameter));
 
-const promisifiedArgument = (
-    promisify: PromisifyContext,
-    parameter: GirParameter,
-    index: number,
-    hasSeenOptional: boolean,
-): string => {
+const sideCallbackArgument = (parameter: GirParameter, index: number): string => {
+    const name = parameterIdentifier(parameter, index);
+
+    return `${name} ?? (() => {})`;
+};
+
+const promisifiedArgument = (promisify: PromisifyContext, parameter: GirParameter, index: number): string => {
     const { context, asyncFn, lengthSources } = promisify;
-    const sourceIndex = lengthSources.get(index);
+    const sourceIndex = lengthSources.get(index)?.at(-1);
     const source = sourceIndex === undefined ? undefined : asyncFn.parameters[sourceIndex];
 
     if (sourceIndex !== undefined && source !== undefined) {
         return arrayLengthArgument(source, sourceIndex);
     }
 
-    return parameterCallExpression(context, parameter, index, { fn: asyncFn, isForcedNullable: hasSeenOptional });
+    if (isSideCallbackParameter(context, parameter)) {
+        return sideCallbackArgument(parameter, index);
+    }
+
+    return parameterCallExpression(context, parameter, index, { fn: asyncFn });
 };
 
 const findCancellableIndex = (context: ModuleContext, parameters: GirParameter[]): number =>
@@ -365,18 +608,23 @@ const renderPromisifiedSignature = (
     finishFn: GirFunction,
 ): { signature: string; returnType: string } => {
     const signature = renderInputParameters(context, asyncFn, {
-        shouldSkip: (parameter) => isCallbackParameter(context, parameter),
-        isOptionalExtra: (parameter) => isCancellable(context, parameter),
+        shouldSkip: (parameter) => isAsyncReadyCallback(context, parameter),
+        isOptionalExtra: (parameter) =>
+            isCancellable(context, parameter) || isSideCallbackParameter(context, parameter),
+        isNullableExtra: (parameter) => isSideCallbackParameter(context, parameter),
+        direction: "to-native",
     });
 
     const finishReturn = shouldTrimFinishBoolean(context, finishFn)
         ? foldOutParamShape(
-                undefined,
-                returnedOutParameters(context, finishFn).map(({ parameter }) => renderOutTsType(context, parameter)),
-            )
+              undefined,
+              returnedOutParameters(context, finishFn).map(({ parameter }) =>
+                  renderOutTsType(context, parameter, "from-native"),
+              ),
+          )
         : renderMethodReturnType(context, finishFn);
 
-    return { signature, returnType: `Promise<${finishReturn}>` };
+    return { signature: withNullableReceiver(context, asyncFn, signature), returnType: `Promise<${finishReturn}>` };
 };
 
 const isCancellable = (context: ModuleContext, parameter: GirParameter): boolean =>
@@ -392,6 +640,21 @@ const isCallbackParameter = (context: ModuleContext, parameter: GirParameter): b
     return context.library.typeFor(ref)?.kind === "callback";
 };
 
+const isSideCallbackParameter = (context: ModuleContext, parameter: GirParameter): boolean =>
+    isCallbackParameter(context, parameter) && !isAsyncReadyCallback(context, parameter);
+
+const isAsyncReadyCallback = (context: ModuleContext, parameter: GirParameter): boolean => {
+    const ref = parameter.type;
+    const name = ref === undefined ? undefined : context.library.nameFor(ref);
+
+    return (
+        ref !== undefined &&
+        context.library.typeFor(ref)?.kind === "callback" &&
+        name?.namespaceName === "Gio" &&
+        name.typeName === "AsyncReadyCallback"
+    );
+};
+
 const renderMethodBody = (context: ModuleContext, fn: GirFunction, options: WriteMethodBodyOptions): string => {
     const { bindingExpression, returnTypeOverride } = options;
 
@@ -401,8 +664,9 @@ const renderMethodBody = (context: ModuleContext, fn: GirFunction, options: Writ
 
     const callExpression = `${bindingExpression}(${inputs.join(", ")})`;
     const annotation = returnTypeOverride ?? renderMethodReturnType(context, fn);
+    const call = annotation === "void" ? `${callExpression};` : `return ${callExpression} as ${annotation};`;
 
-    return annotation === "void" ? `${callExpression};` : `return ${callExpression} as ${annotation};`;
+    return [...renderSharedLengthGuards(context, fn), call].join("\n");
 };
 
 const paramDescriptorLiteral = (descriptor: string, options: ParamDescriptorOptions): string => {
@@ -434,11 +698,16 @@ const paramDescriptorLiteral = (descriptor: string, options: ParamDescriptorOpti
 const renderReturnDescriptor = (context: ModuleContext, fn: GirFunction): ReturnDescriptorPlan => {
     const instanceOffset = fn.instance === undefined ? 0 : 1;
 
-    const descriptor = renderDescriptor(context, fn.returnValue.type, fn.returnValue.transferOwnership, {
-        argIndexOffset: instanceOffset,
-        argIndexMap: emittedArgIndices(fn, instanceOffset),
-        isNewlyCreated: fn.instance === undefined,
-    });
+    const descriptor = preserveNullableArray(
+        context,
+        fn.returnValue,
+        renderDescriptor(context, fn.returnValue.type, fn.returnValue.transferOwnership, {
+            argIndexOffset: instanceOffset,
+            argIndexMap: emittedArgIndices(fn, instanceOffset),
+            isNewlyCreated: fn.instance === undefined,
+            isReceived: true,
+        }),
+    );
 
     return {
         descriptor,
@@ -455,7 +724,7 @@ const planCallArgs = (context: ModuleContext, fn: GirFunction): CallArgPlan[] =>
 
         plan.push({
             paramLiteral: `{ type: ${renderSelfDescriptor(context, fn.instance)} }`,
-            inputExpr: "getHandle(this)",
+            inputExpr: instanceHandleExpression(fn.instance),
         });
     }
 
@@ -484,7 +753,7 @@ const planCallArgs = (context: ModuleContext, fn: GirFunction): CallArgPlan[] =>
 const isSkippedPlanParameter = (parameter: GirParameter, index: number, closureIndices: Set<number>): boolean =>
     parameter.isVarargs || closureIndices.has(index);
 
-const isRequiredParameter = (parameter: GirParameter): boolean => !parameter.nullable && !parameter.optional;
+const isRequiredParameter = (parameter: GirParameter): boolean => !isNullableInput(parameter);
 
 const planParameter = (
     context: ModuleContext,
@@ -510,7 +779,7 @@ const planParameter = (
         return planInoutArgument(context, parameter, index, planContext);
     }
 
-    const sourceIndex = lengthSources.get(index);
+    const sourceIndex = lengthSources.get(index)?.at(-1);
 
     if (sourceIndex !== undefined) {
         return planLengthArgument(context, parameter, sourceIndex, planContext);
@@ -526,7 +795,7 @@ const planInoutArgument = (
     planContext: PlanArgsContext,
 ): CallArgPlan => {
     const { fn, folded, lengthSources } = planContext;
-    const lengthSourceIndex = lengthSources.get(index);
+    const lengthSourceIndex = lengthSources.get(index)?.at(-1);
     const lengthSourceParam = lengthSourceIndex === undefined ? undefined : fn.parameters[lengthSourceIndex];
 
     const lengthSource =
@@ -564,23 +833,28 @@ const planOutParam = (
     argIndex: ArgIndexOptions,
     isConsumed: boolean,
 ): CallArgPlan => {
-    const descriptor = renderDescriptor(context, parameter.type, parameter.transferOwnership, {
-        ...argIndex,
-        cursor: parameter.cursor,
-        hasOutIndirection: true,
-    });
+    const descriptor = preserveNullableArray(
+        context,
+        parameter,
+        renderDescriptor(context, parameter.type, parameter.transferOwnership, {
+            ...argIndex,
+            hasOutIndirection: true,
+            isReceived: true,
+        }),
+    );
 
     return {
-        paramLiteral: paramDescriptorLiteral(descriptor, { direction: "out", isConsumed }),
+        paramLiteral: paramDescriptorLiteral(
+            isIndirectScalarParameter(context.library, parameter)
+                ? tIndirect(descriptor, transferOwnership(parameter.transferOwnership))
+                : descriptor,
+            { direction: "out", isConsumed },
+        ),
         inputExpr: undefined,
     };
 };
 
-const planCallerOut = (
-    context: ModuleContext,
-    parameter: GirParameter,
-    argIndex: ArgIndexOptions,
-): CallArgPlan => {
+const planCallerOut = (context: ModuleContext, parameter: GirParameter, argIndex: ArgIndexOptions): CallArgPlan => {
     if (isCollectibleCallerOut(context, parameter)) {
         context.addRuntimeImport("getHandle");
 
@@ -594,7 +868,15 @@ const planCallerOut = (
         };
     }
 
-    if (isFixedArrayCallerOut(context, parameter)) {
+    if (isGArrayCallerOut(context, parameter)) {
+        const descriptor = renderDescriptor(context, parameter.type, parameter.transferOwnership, argIndex);
+        return {
+            paramLiteral: paramDescriptorLiteral(`{ ...${descriptor}, isCallerAllocated: true }`, { direction: "out" }),
+            inputExpr: undefined,
+        };
+    }
+
+    if (isFixedArrayCallerOut(context, parameter) || isSizedArrayCallerOut(context, parameter)) {
         const descriptor = renderDescriptor(context, parameter.type, "none", {
             ...argIndex,
             isCallerAllocated: true,
@@ -632,7 +914,7 @@ const planInoutParam = (
             paramLiteral: paramDescriptorLiteral(descriptor, {
                 direction: "inout",
                 isCallerAllocated: true,
-                isConsumed: isConsumed || context.library.isInoutInPlace,
+                isConsumed: true,
                 isRequired: isRequiredParameter(parameter),
             }),
             inputExpr: parameterIdentifier(parameter, index),
@@ -670,16 +952,21 @@ const planInParam = (
         parameter.type,
         parameter,
         itemComparatorArgDescriptors(context, fn, parameter),
+        planContext.argIndex.argIndexOffset,
     );
 
-    const descriptor =
+    const base =
         callback ??
-        renderDescriptor(
+        renderByValueRecordDescriptor(
             context,
-            parameter.type,
-            parameter.transferOwnership,
-            planContext.argIndex,
+            parameter,
+            renderDescriptor(context, parameter.type, parameter.transferOwnership, planContext.argIndex),
         );
+    const descriptor = isIndirectScalarParameter(context.library, parameter)
+        ? tIndirect(base, transferOwnership(parameter.transferOwnership))
+        : isPointerValueParameter(context.library, parameter)
+          ? tPointerValue(base)
+          : base;
 
     return {
         paramLiteral: paramDescriptorLiteral(descriptor, { isRequired: isRequiredParameter(parameter) }),
@@ -709,25 +996,34 @@ const valueArgument = (context: ModuleContext, name: string, isNullable: boolean
     return `${helper}(${name})`;
 };
 
+const bytesArgument = (context: ModuleContext, name: string, isNullable: boolean): string => {
+    context.addRuntimeImport("getHandle");
+    const bytes = `getHandle(${name} instanceof Uint8Array ? ${context.qualify("GLib", "Bytes")}.new(${name}) : ${name})`;
+
+    return isNullable ? `${name} == null ? null : ${bytes}` : bytes;
+};
+
 const hashtableArgument = (
     context: ModuleContext,
     valueRef: TypeId,
     name: string,
     isValueMarshalled: boolean,
 ): string => {
+    context.addRuntimeImport("toHashTableEntries");
+
     if (isValueMarshalled && isValueType(context, valueRef)) {
         context.addRuntimeImport("toValueHandle");
 
-        return `${name} ? globalThis.Array.from(${name}).map(([k, v]) => [k, toValueHandle(v)]) : null`;
+        return `toHashTableEntries(${name})?.map(([k, v]) => [k, toValueHandle(v)]) ?? null`;
     }
 
     if (isHandlePassing(context, valueRef)) {
         context.addRuntimeImport("getHandle");
 
-        return `${name} ? globalThis.Array.from(${name}).map(([k, v]) => [k, ${nullableHandleExpression("v")}]) : null`;
+        return `toHashTableEntries(${name})?.map(([k, v]) => [k, ${nullableHandleExpression("v")}]) ?? null`;
     }
 
-    return `${name} ? globalThis.Array.from(${name}) : null`;
+    return `toHashTableEntries(${name})`;
 };
 
 const mapItemExpression = (name: string, isNullable: boolean, helper: string): string =>
@@ -758,7 +1054,7 @@ const collectionArgument = (options: MarshalledArgumentOptions & { type: GirType
 
 const mappableElement = (context: ModuleContext, type: GirType | undefined): TypeId | undefined => {
     if (type?.kind === "carray") {
-        return hasUnknownArrayLength(type) ? undefined : mappableRef(context, type.element);
+        return mappableRef(context, type.element);
     }
 
     return type?.kind === "list" ? mappableRef(context, type.element) : undefined;
@@ -773,7 +1069,7 @@ const parameterCallExpression = (
     index: number,
     options: CallExpressionOptions,
 ): string => {
-    const { fn, isForcedNullable = false } = options;
+    const { fn } = options;
     const name = parameterIdentifier(parameter, index);
     const ref = parameter.type;
 
@@ -781,10 +1077,14 @@ const parameterCallExpression = (
         return name;
     }
 
-    const isNullable = parameter.nullable || parameter.optional || isForcedNullable;
+    const isNullable = isNullableInput(parameter);
 
     if (requiresClosureMarshal(context, fn, ref)) {
         return closureArgument(context, name, isNullable);
+    }
+
+    if (isBytesRead(parameter) && isBytesType(context, ref)) {
+        return bytesArgument(context, name, isNullable);
     }
 
     const marshalled = marshalledArgument({

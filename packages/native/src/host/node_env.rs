@@ -1,13 +1,16 @@
 use std::cell::Cell;
 
+use napi::bindgen_prelude::JsObjectValue as _;
 use napi::{Env, Status, sys};
 
-use super::panic_handler::guard_ffi_boundary;
+use super::callback_error::CallbackErrorScope;
+use super::release_queue;
 
 thread_local! {
     static NODE_ENV: Cell<sys::napi_env> = const { Cell::new(std::ptr::null_mut()) };
     static ASYNC_CONTEXT: Cell<sys::napi_async_context> = const { Cell::new(std::ptr::null_mut()) };
     static RESOURCE_REF: Cell<sys::napi_ref> = const { Cell::new(std::ptr::null_mut()) };
+    static ASYNC_DESTROY_ABORTS_IN_CLEANUP: Cell<bool> = const { Cell::new(false) };
 }
 
 fn check(status: sys::napi_status, what: &str) -> napi::Result<()> {
@@ -43,10 +46,13 @@ unsafe fn install_dispatch_context(raw: sys::napi_env) -> napi::Result<()> {
         )?;
 
         let mut resource_ref: sys::napi_ref = std::ptr::null_mut();
-        check(
+        if let Err(error) = check(
             sys::napi_create_reference(raw, resource, 1, &raw mut resource_ref),
             "retain the dispatch resource object",
-        )?;
+        ) {
+            sys::napi_async_destroy(raw, async_context);
+            return Err(error);
+        }
 
         ASYNC_CONTEXT.set(async_context);
         RESOURCE_REF.set(resource_ref);
@@ -60,11 +66,46 @@ pub fn install(env: Env) -> napi::Result<()> {
         return Ok(());
     }
 
+    let async_destroy_aborts_in_cleanup = env.get_global()?.has_named_property("Deno")?;
     let raw = env.raw();
     unsafe { install_dispatch_context(raw) }?;
     NODE_ENV.set(raw);
+    ASYNC_DESTROY_ABORTS_IN_CLEANUP.set(async_destroy_aborts_in_cleanup);
+
+    // Registered before the runloop's own hook and therefore, since Node drains them
+    // last-registered-first, run after it: nothing may reach the async context or the resource
+    // reference once the environment they belong to is gone.
+    if let Err(error) = env.add_env_cleanup_hook((), |()| uninstall()) {
+        uninstall();
+        return Err(error);
+    }
 
     Ok(())
+}
+
+fn uninstall() {
+    let raw = NODE_ENV.get();
+    if raw.is_null() {
+        return;
+    }
+
+    release_queue::retire();
+    crate::value::wrapper::retire_borrows();
+    let async_context = ASYNC_CONTEXT.replace(std::ptr::null_mut());
+    let resource_ref = RESOURCE_REF.replace(std::ptr::null_mut());
+    // SAFETY: `raw` is this thread's environment, which created the context and reference that
+    // were just taken out of their slots, so each is released once.
+    unsafe {
+        // TODO: Deno's `napi_async_destroy` calls into JavaScript, which aborts the process inside
+        // a cleanup hook, where no handle scope is open
+        // (https://github.com/gtkx-org/gtkx/issues/1094). Remove the check once a Deno release
+        // can destroy an async context from a cleanup hook.
+        if !ASYNC_DESTROY_ABORTS_IN_CLEANUP.get() {
+            sys::napi_async_destroy(raw, async_context);
+        }
+        sys::napi_delete_reference(raw, resource_ref);
+    }
+    NODE_ENV.set(std::ptr::null_mut());
 }
 
 pub fn is_installed_on_current_thread() -> bool {
@@ -73,7 +114,7 @@ pub fn is_installed_on_current_thread() -> bool {
 
 pub fn try_env() -> Option<Env> {
     let raw = NODE_ENV.with(Cell::get);
-    if raw.is_null() {
+    if raw.is_null() || release_queue::is_retiring() {
         None
     } else {
         Some(Env::from_raw(raw))
@@ -89,17 +130,10 @@ pub fn env() -> Env {
 }
 
 pub fn invoke_on_install_thread(context: &'static str, work: impl FnOnce() + Send + 'static) {
-    let pending = Cell::new(Some(work));
-    let source = glib::idle_source_new(Some(context), glib::Priority::DEFAULT, move || {
-        if let Some(work) = pending.take() {
-            guard_ffi_boundary(context, work);
-        }
-        glib::ControlFlow::Break
-    });
-    source.attach(Some(&glib::MainContext::default()));
+    release_queue::invoke_current(context, work);
 }
 
-pub fn run_dispatch_scope(dispatch: impl FnOnce()) {
+pub fn run_dispatch_scope<R>(dispatch: impl FnOnce() -> R) -> R {
     let raw = env().raw();
 
     unsafe {
@@ -117,7 +151,10 @@ pub fn run_dispatch_scope(dispatch: impl FnOnce()) {
             &raw mut callback_scope,
         ) == sys::Status::napi_ok;
 
-        dispatch();
+        let result = {
+            let _errors = CallbackErrorScope::open_reporting(Env::from_raw(raw));
+            dispatch()
+        };
 
         report_pending_exception(raw);
 
@@ -125,10 +162,11 @@ pub fn run_dispatch_scope(dispatch: impl FnOnce()) {
             sys::napi_close_callback_scope(raw, callback_scope);
         }
         sys::napi_close_handle_scope(raw, handle_scope);
+        result
     }
 }
 
-fn report_pending_exception(raw: sys::napi_env) {
+pub(crate) fn report_pending_exception(raw: sys::napi_env) {
     unsafe {
         let mut pending = false;
         if sys::napi_is_exception_pending(raw, &raw mut pending) != sys::Status::napi_ok || !pending
@@ -158,41 +196,5 @@ pub fn raise_fatal(message: &str) {
         }
         sys::napi_fatal_exception(raw, napi::JsError::from(error).into_value(raw));
         sys::napi_close_handle_scope(raw, handle_scope);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn run_installed<R>(f: impl FnOnce() -> R) -> R {
-    test_support::run(|| {
-        install(test_support::fake_env()).expect("installing the local node env should succeed");
-        f()
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_environment_is_only_visible_on_its_install_thread() {
-        run_installed(|| {
-            assert!(is_installed_on_current_thread());
-            assert!(try_env().is_some());
-
-            let observed_off_thread = std::thread::spawn(|| {
-                (
-                    is_installed_on_current_thread(),
-                    try_env().is_none(),
-                    std::panic::catch_unwind(|| {
-                        let _ = env();
-                    })
-                    .is_err(),
-                )
-            })
-            .join()
-            .expect("the probe thread should not crash");
-
-            assert_eq!(observed_off_thread, (false, true, true));
-        });
     }
 }

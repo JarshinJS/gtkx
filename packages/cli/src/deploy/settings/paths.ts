@@ -1,52 +1,102 @@
-import { type Stats, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
-import type { DeployConfig, DeployPaths } from "../types.js";
-import { resolveDataDir } from "../../internal/data-dir.js";
-import { findSchemaFiles } from "../../settings/schema.js";
+import type { ApplicationConfig, Config } from "@gtkx/config";
+import { isPathInside, isPathWithin } from "@gtkx/utils";
+import { lstatSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import type { DeployArchName, DeployConfig, DeployPaths } from "../types.js";
+import { DEFAULT_DEPLOY_OUT_DIR } from "../../internal/deploy-out-dir.js";
+import { resolveApplicationIcon } from "../../internal/icon-path.js";
+import {
+    hasSymlinkComponent,
+    type OutputDirectoryTransaction,
+    outputStagingDir,
+    prepareOutputDirectory,
+    readRegularFile,
+} from "../../internal/output-directory.js";
 
 type PathsRequest = {
     root: string;
     deploy: DeployConfig;
+    applicationIcon: Config["applicationIcon"];
+    applicationId: ApplicationConfig["applicationId"];
     outDirOverride: string | undefined;
+    arch: DeployArchName;
 };
 
-type ResolvedIcons = {
-    iconsDir: string | null;
-    iconFile: string | null;
-};
-
-const DEFAULT_OUT_DIR = "build";
 const DIST_DIR = "dist";
-const ICONS_DIR = "icons";
+const DEPLOY_MARKER_FILENAME = ".gtkx-deploy.json";
+const DEPLOY_MARKER = `${JSON.stringify({ generator: "gtkx-deploy", formatVersion: 1 })}\n`;
 const LICENSE_CANDIDATES = ["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", "COPYING.md"];
 
-const isInside = (parent: string, candidate: string): boolean => {
-    const rel = relative(parent, candidate);
+const isDeployMarker = (path: string): boolean => {
+    return readRegularFile(path) === DEPLOY_MARKER;
+};
 
-    return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+const isReusableDeployDirectory = (path: string): boolean => {
+    const entry = lstatSync(path, { throwIfNoEntry: false });
+
+    if (entry === undefined) {
+        return true;
+    }
+
+    return (
+        entry.isDirectory() && (readdirSync(path).length === 0 || isDeployMarker(join(path, DEPLOY_MARKER_FILENAME)))
+    );
+};
+
+const deployOutputError = (root: string, configured: string): Error =>
+    new Error(
+        `Cannot use "${configured}" as the deploy output directory: choose an empty directory or an ` +
+            `earlier GTKX deploy directory below ${root}`,
+    );
+
+const assertSafeDeployOutDir = (root: string, outDir: string, configured: string): void => {
+    const dist = join(root, DIST_DIR);
+    const staging = outputStagingDir(root);
+
+    if (isPathWithin(staging, outDir)) {
+        throw new Error(
+            `Cannot use "${configured}" as the deploy output directory: GTKX reserves ` +
+                `${relative(root, staging)} for generated files`,
+        );
+    }
+
+    if (
+        outDir === dist ||
+        !isPathInside(root, outDir) ||
+        isPathInside(dist, outDir) ||
+        hasSymlinkComponent(root, outDir)
+    ) {
+        throw deployOutputError(root, configured);
+    }
 };
 
 const resolveOutDir = ({ root, deploy, outDirOverride }: PathsRequest): string => {
-    const configured = outDirOverride ?? deploy.outDir ?? DEFAULT_OUT_DIR;
+    const configured = outDirOverride ?? deploy.outDir ?? DEFAULT_DEPLOY_OUT_DIR;
     const outDir = resolve(root, configured);
+    assertSafeDeployOutDir(root, outDir, configured);
 
-    if (!isInside(root, outDir)) {
-        throw new Error(`Cannot use "${configured}" as the deploy output directory: it is outside ${root}`);
+    if (!isReusableDeployDirectory(outDir)) {
+        throw deployOutputError(root, configured);
     }
 
     return outDir;
 };
 
-const getStats = (path: string): Stats | undefined => {
+const prepareDeployOutDir = (root: string, outDir: string): OutputDirectoryTransaction => {
+    const transaction = prepareOutputDirectory(root, outDir);
+
     try {
-        return statSync(path, { throwIfNoEntry: false });
-    } catch {
-        return undefined;
+        writeFileSync(join(outDir, DEPLOY_MARKER_FILENAME), DEPLOY_MARKER, { flag: "wx" });
+
+        return transaction;
+    } catch (error) {
+        transaction[Symbol.dispose]();
+        throw error;
     }
 };
 
-const existingFile = (path: string): string | null => (getStats(path)?.isFile() === true ? path : null);
-const existingDir = (path: string): string | null => (getStats(path)?.isDirectory() === true ? path : null);
+const existingFile = (path: string): string | null =>
+    statSync(path, { throwIfNoEntry: false })?.isFile() === true ? path : null;
 
 const resolveLicenseFile = (root: string, configured: string | undefined): string | null => {
     if (configured !== undefined) {
@@ -62,54 +112,25 @@ const resolveLicenseFile = (root: string, configured: string | undefined): strin
     return LICENSE_CANDIDATES.map((name) => existingFile(join(root, name))).find((path) => path !== null) ?? null;
 };
 
-const configuredIcons = (root: string, configured: string): ResolvedIcons => {
-    const path = resolve(root, configured);
-
-    if (!isInside(root, path)) {
-        throw new Error(`Cannot use "${configured}" as the icon path: it is outside ${root}`);
-    }
-
-    if (existingDir(path) !== null) {
-        return { iconsDir: path, iconFile: null };
-    }
-
-    if (existingFile(path) === null) {
-        throw new Error(`Cannot read the icon path "${configured}": no such file or directory under ${root}`);
-    }
-
-    return { iconsDir: null, iconFile: path };
-};
-
-const defaultIcons = (root: string, dataDir: string | null): ResolvedIcons => ({
-    iconsDir: dataDir === null ? null : existingDir(join(root, dataDir, ICONS_DIR)),
-    iconFile: null,
-});
-
-const resolveIcons = (root: string, dataDir: string | null, configured: string | undefined): ResolvedIcons =>
-    configured === undefined ? defaultIcons(root, dataDir) : configuredIcons(root, configured);
-
 const resolvePaths = (request: PathsRequest): DeployPaths => {
     const { root, deploy } = request;
     const outDir = resolveOutDir(request);
-    const dataDir = resolveDataDir(root);
-    const { iconsDir, iconFile } = resolveIcons(root, dataDir, deploy.icons);
+    const archDir = join(outDir, request.arch);
 
     return {
         root,
         dist: join(root, DIST_DIR),
         outDir,
-        metadata: join(outDir, "metadata"),
-        runtime: join(outDir, "runtime"),
-        stage: join(outDir, "stage"),
-        overlay: join(outDir, "overlay"),
-        targets: join(outDir, "targets"),
+        metadata: join(archDir, "metadata"),
+        runtime: join(archDir, "runtime"),
+        stage: join(archDir, "stage"),
+        overlay: join(archDir, "overlay"),
+        targets: join(archDir, "targets"),
         output: join(outDir, "out"),
-        dataDir,
-        iconsDir,
-        iconFile,
+        applicationIcon: resolveApplicationIcon(root, request.applicationId, request.applicationIcon),
         licenseFile: resolveLicenseFile(root, deploy.licenseFile),
-        schemaFiles: dataDir === null ? [] : findSchemaFiles(join(root, dataDir)),
+        schemaFiles: [],
     };
 };
 
-export { isInside, resolvePaths };
+export { prepareDeployOutDir, resolvePaths };

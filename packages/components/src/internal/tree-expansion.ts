@@ -1,9 +1,10 @@
 import type { CollectionIndex } from "./collection-index.js";
 import type { SlotMap } from "./slots.js";
 import type { VisibleOrder } from "./tree-order.js";
-import { encodePart } from "./keys.js";
+import type { Relocate } from "./level-splice.js";
+import { decodePartAt, encodePart } from "./keys.js";
 import { getSlotKey, trackPath, trackPaths } from "./slots.js";
-import { buildVisibleOrder } from "./tree-order.js";
+import { walkVisible } from "./tree-order.js";
 
 type TreeExpansion = {
     index: CollectionIndex;
@@ -14,7 +15,7 @@ type TreeExpansion = {
     isSyncing: boolean;
 };
 
-function dropLevel(expansion: TreeExpansion, path: string, pending: string[]): void {
+function dropSubtree(expansion: TreeExpansion, path: string): void {
     expansion.expanded.delete(path);
     const level = expansion.slots.get(path);
 
@@ -25,19 +26,7 @@ function dropLevel(expansion: TreeExpansion, path: string, pending: string[]): v
     expansion.slots.delete(path);
 
     for (const slot of level) {
-        pending.push(path + encodePart(String(slot)));
-    }
-}
-
-function dropSubtree(expansion: TreeExpansion, path: string): void {
-    const pending: string[] = [path];
-
-    while (pending.length > 0) {
-        const current = pending.pop();
-
-        if (current !== undefined) {
-            dropLevel(expansion, current, pending);
-        }
+        dropSubtree(expansion, path + encodePart(String(slot)));
     }
 }
 
@@ -46,7 +35,7 @@ function createTreeExpansion(index: CollectionIndex): TreeExpansion {
 }
 
 function orderFor(expansion: TreeExpansion): VisibleOrder {
-    expansion.order ??= buildVisibleOrder(expansion.index, expansion.slots);
+    expansion.order ??= walkVisible({ index: expansion.index, slots: expansion.slots });
 
     return expansion.order;
 }
@@ -87,6 +76,46 @@ function pruneSlots(expansion: TreeExpansion, levelPath: string, isPruned: (slot
     expansion.order = null;
 }
 
+function relocatePath(path: string, levelPath: string, relocate: Relocate): string | null {
+    if (path.length === levelPath.length || !path.startsWith(levelPath)) {
+        return path;
+    }
+
+    const part = decodePartAt(path, levelPath.length);
+
+    if (part === null) {
+        return path;
+    }
+
+    const slot = relocate(Number(part));
+
+    if (slot === undefined) {
+        return null;
+    }
+
+    return levelPath + encodePart(String(slot)) + path.slice(levelPath.length + encodePart(part).length);
+}
+
+function relocateSlots(expansion: TreeExpansion, levelPath: string, relocate: Relocate): void {
+    if (expansion.expanded.size === 0) {
+        return;
+    }
+
+    const expanded: Set<string> = new Set();
+
+    for (const path of expansion.expanded) {
+        const relocated = relocatePath(path, levelPath, relocate);
+
+        if (relocated !== null) {
+            expanded.add(relocated);
+        }
+    }
+
+    expansion.expanded = expanded;
+    expansion.slots = trackPaths(expanded);
+    expansion.order = null;
+}
+
 function markExpanded(expansion: TreeExpansion, path: string, isExpanded: boolean): void {
     if (isExpanded) {
         expansion.expanded.add(path);
@@ -111,5 +140,6 @@ export {
     markExpanded,
     orderFor,
     pruneSlots,
+    relocateSlots,
     type TreeExpansion,
 };

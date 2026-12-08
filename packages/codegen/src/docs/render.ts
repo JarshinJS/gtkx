@@ -1,6 +1,7 @@
 import { sanitizeTypeIdentifier, sortStringsBy } from "@gtkx/utils";
 import type { GirAnnotations } from "../gir/annotations.js";
 import type { GirClass } from "../gir/class.js";
+import { enumMemberKey } from "../gir/enum.js";
 import type { GirFunction } from "../gir/function.js";
 import type { Library } from "../gir/library.js";
 import type { GirNamespace } from "../gir/namespace.js";
@@ -8,20 +9,32 @@ import type { GirCallable } from "../gir/parameter.js";
 import type { GirProperty } from "../gir/property.js";
 import type { TypeId } from "../gir/type-id.js";
 import type { JsDocDeprecation, JsDocParam, JsDocSpec } from "../writer/doc-tags.js";
-import { collectInheritedMethods, conflictRename } from "../analysis/inheritance.js";
-import { renderHandlerParameters, renderHandlerResultType } from "../analysis/param-structure.js";
+import {
+    renderHandlerResultType,
+    renderSignalHandlerParameters,
+    signalHandlerCallable,
+} from "../analysis/param-structure.js";
 import { recordTypeTarget, renderBaseType, type TsTypeTarget } from "../analysis/ts-type.js";
+import { callableNote, callableSpec } from "../store/gi/callable-doc.js";
 import {
     dedupeCallables,
+    instanceMemberNote,
     instanceMemberSpec,
     instanceScope,
+    matchStaticFinishFunction,
     renderInstanceMethodSignature,
+    renderStaticSignature,
 } from "../store/gi/callables.js";
-import { annotationSpec, handlerSpec, selfHandlerSpec } from "../store/gi/doc-spec.js";
+import { annotationSpec, selfHandlerSpec, signalHandlerSpec } from "../store/gi/doc-spec.js";
 import { methodExportName } from "../store/gi/method.js";
 import { ModuleContext } from "../writer/context.js";
 import { stripDocMedia } from "../writer/doc-tags.js";
 import { gtkDocToMarkdown } from "../writer/gtk-doc.js";
+import {
+    isFenceLine,
+    stripManualMemoryManagement,
+    stripStandaloneMemoryManagement,
+} from "../writer/memory-management.js";
 
 type SignatureEntry = {
     name: string;
@@ -32,26 +45,56 @@ type SignatureEntry = {
 
 type OriginSignatureEntry = SignatureEntry & { origin: string | undefined };
 
+type SectionMember = {
+    name: string;
+    summary: string;
+    block: string;
+    origin: string | undefined;
+};
+
+type PageSection = {
+    title: string;
+    intro: string;
+    members: SectionMember[];
+};
+
 type MetaDocEntry = {
     name: string;
     meta: string;
     doc: string;
     tags?: JsDocSpec | undefined;
+    origin?: string | undefined;
 };
 
 type PropertyMetaOptions = {
+    library: Library;
     type: string;
     property: GirProperty;
     accessNotes: string[];
     origin: string | undefined;
 };
 
+type StaticSectionOptions = {
+    title: string;
+    intro: string;
+    context: ModuleContext;
+    callables: GirFunction[];
+    siblings: GirFunction[];
+    returnTypeOverride?: string;
+};
+
 const DOCS_DEFAULT_VALUES: Record<string, string> = { TRUE: "true", FALSE: "false", NULL: "null" };
-const FENCE_LINE = /^\s*(```|~~~)/;
+const DECIMAL_LITERAL = /^-?\d+\.\d+$/;
 const HEADING_LINE = /^#{1,5}\s/;
-const LEADING_NAMESPACES = ["Gtk", "Adw"];
+const LEADING_NAMESPACES = ["Adw", "Gtk"];
 const DOCS_SIGNATURE_NAMESPACE = "$docs";
 const WHITESPACE_RUN = /\s+/g;
+
+class DocsSignatureContext extends ModuleContext {
+    override qualifyType(namespaceName: string, name: string): string {
+        return this.qualify(namespaceName, name);
+    }
+}
 
 const docsTarget = (library: Library): TsTypeTarget =>
     recordTypeTarget(
@@ -76,21 +119,45 @@ const renderDocsHandlerResultType = (library: Library, signal: GirCallable): str
     });
 
 const renderDocsHandlerParameters = (library: Library, signal: GirCallable): string[] =>
-    renderHandlerParameters(signal.parameters, (ref, nullable) => renderDocsType(library, ref, nullable));
+    renderSignalHandlerParameters(library, signal, (ref, nullable) => renderDocsType(library, ref, nullable));
 
 const renderDocsSignalSignature = (library: Library, signal: GirCallable, selfType: string): string => {
-    const params = [...renderDocsHandlerParameters(library, signal), `self: ${selfType}`];
+    const handler = signalHandlerCallable(library, signal);
+    const params = [...renderDocsHandlerParameters(library, handler), `self: ${selfType}`];
 
-    return `(${params.join(", ")}) => ${renderDocsHandlerResultType(library, signal)}`;
+    return `(${params.join(", ")}) => ${renderDocsHandlerResultType(library, handler)}`;
 };
 
-const renderDocsSignalHandlerType = (library: Library, signal: GirCallable): string =>
-    `(${renderDocsHandlerParameters(library, signal).join(", ")}) => ${renderDocsHandlerResultType(library, signal)}`;
+const renderDocsSignalHandlerType = (library: Library, signal: GirCallable): string => {
+    const handler = signalHandlerCallable(library, signal);
 
-const docsDefaultValue = (value: string): string => DOCS_DEFAULT_VALUES[value] ?? value;
+    return `(${renderDocsHandlerParameters(library, handler).join(", ")}) => ${renderDocsHandlerResultType(library, handler)}`;
+};
+
+const enumDefaultValue = (library: Library, property: GirProperty, value: string): string | undefined => {
+    const resolved = property.type === undefined ? undefined : library.typeFor(property.type);
+
+    if (resolved?.kind !== "enum") {
+        return undefined;
+    }
+
+    const typeName = renderDocsType(library, property.type, false);
+    const members = value
+        .split("|")
+        .map((identifier) => resolved.value.members.find((member) => member.cIdentifier === identifier.trim()));
+
+    return members.every((member) => member !== undefined)
+        ? members.map((member) => `${typeName}.${enumMemberKey(member.name)}`).join(" | ")
+        : undefined;
+};
+
+const docsDefaultValue = (library: Library, property: GirProperty, value: string): string =>
+    enumDefaultValue(library, property, value) ??
+    DOCS_DEFAULT_VALUES[value] ??
+    (DECIMAL_LITERAL.test(value) ? String(Number(value)) : value);
 
 const demoteLine = (line: string, isInFence: boolean): { text: string; isInFence: boolean } => {
-    if (FENCE_LINE.test(line)) {
+    if (isFenceLine(line)) {
         return { text: line, isInFence: !isInFence };
     }
 
@@ -114,8 +181,19 @@ const demoteHeadings = (markdown: string): string => {
     return lines.join("\n");
 };
 
+const convertDocMarkdown = (doc: string, sanitize: (markdown: string) => string): string => {
+    const markdown = gtkDocToMarkdown(doc);
+    const withoutMedia = stripDocMedia(markdown);
+    const demoted = demoteHeadings(withoutMedia);
+
+    return sanitize(demoted);
+};
+
 const docMarkdown = (doc: string | undefined): string =>
-    doc === undefined || doc.length === 0 ? "" : demoteHeadings(stripDocMedia(gtkDocToMarkdown(doc))).trim();
+    doc === undefined || doc.length === 0 ? "" : convertDocMarkdown(doc, stripStandaloneMemoryManagement);
+
+const valueDocMarkdown = (doc: string | undefined): string =>
+    doc === undefined || doc.length === 0 ? "" : convertDocMarkdown(doc, stripManualMemoryManagement);
 
 const stripMarkdown = (markdown: string): string =>
     markdown
@@ -127,10 +205,15 @@ const stripMarkdown = (markdown: string): string =>
         .trim();
 
 const inlineMarkdown = (doc: string | undefined): string => docMarkdown(doc).replaceAll(WHITESPACE_RUN, " ").trim();
+const inlineValueMarkdown = (doc: string | undefined): string =>
+    valueDocMarkdown(doc).replaceAll(WHITESPACE_RUN, " ").trim();
 const plainText = (doc: string | undefined): string => stripMarkdown(docMarkdown(doc));
 
-const firstSentence = (doc: string | undefined): string => {
-    const text = plainText(doc);
+const callableDocMarkdown = (doc: string | undefined, note: string | undefined): string =>
+    [docMarkdown(doc), note ?? ""].filter((text) => text.length > 0).join("\n\n");
+
+const markdownSummary = (markdown: string): string => {
+    const text = stripMarkdown(markdown);
 
     if (text.length === 0) {
         return "";
@@ -141,6 +224,8 @@ const firstSentence = (doc: string | undefined): string => {
 
     return sentence.length > 220 ? `${sentence.slice(0, 217)}...` : sentence;
 };
+
+const firstSentence = (doc: string | undefined): string => markdownSummary(docMarkdown(doc));
 
 const elementSlug = (className: string): string =>
     className
@@ -163,7 +248,7 @@ const joinSections = (sections: string[]): string =>
 
 const paramNotes = (params: JsDocParam[] | undefined): string[] => {
     const entries = (params ?? [])
-        .map((param) => ({ name: param.name, text: inlineMarkdown(param.doc) }))
+        .map((param) => ({ name: param.name, text: inlineValueMarkdown(param.doc) }))
         .filter((entry) => entry.text.length > 0);
 
     if (entries.length === 0) {
@@ -200,7 +285,7 @@ const tagNotes = (spec: JsDocSpec | undefined): string[] => {
 
     return [
         ...paramNotes(spec.params),
-        ...labelledNote("**Returns**", docMarkdown(spec.returns)),
+        ...labelledNote("**Returns**", valueDocMarkdown(spec.returns)),
         ...labelledNote("**Throws**", inlineMarkdown(spec.throws)),
         ...deprecationNote(spec.deprecated),
         ...sinceNote(spec.since),
@@ -219,8 +304,8 @@ const deprecationMeta = (annotations: GirAnnotations): string[] => {
 
 const annotationNotes = (annotations: GirAnnotations): string[] => tagNotes(annotationSpec(annotations));
 
-const signalTags = (signal: GirCallable, isSelfIncluded: boolean): JsDocSpec =>
-    isSelfIncluded ? selfHandlerSpec(signal) : handlerSpec(signal, signal.parameters);
+const signalTags = (library: Library, signal: GirCallable, isSelfIncluded: boolean): JsDocSpec =>
+    isSelfIncluded ? selfHandlerSpec(library, signal) : signalHandlerSpec(library, signal);
 
 const metaBlock = (entry: MetaDocEntry): string => {
     const lines = [`### \`${entry.name}\``, "", entry.meta];
@@ -234,14 +319,31 @@ const metaBlock = (entry: MetaDocEntry): string => {
     return lines.join("\n");
 };
 
-const sortedMetaBlocks = (entries: MetaDocEntry[]): string[] =>
-    sortStringsBy(entries, (item) => item.name).map((item) => metaBlock(item));
+const sectionMember = <Entry extends { name: string; doc: string; origin?: string | undefined }>(
+    entry: Entry,
+    render: (entry: Entry) => string,
+): SectionMember => ({
+    name: entry.name,
+    summary: markdownSummary(entry.doc),
+    block: render(entry),
+    origin: entry.origin,
+});
 
-const propertyMetaLine = ({ type, property, accessNotes, origin }: PropertyMetaOptions): string => {
+const metaMembers = (entries: MetaDocEntry[]): SectionMember[] =>
+    sortStringsBy(entries, (item) => item.name).map((item) => sectionMember(item, metaBlock));
+
+const sortedMetaBlocks = (entries: MetaDocEntry[]): string[] => metaMembers(entries).map((member) => member.block);
+
+const sectionBlocks = (section: PageSection): string[] =>
+    section.members.length === 0
+        ? []
+        : [section.title, section.intro, ...section.members.map((member) => member.block)];
+
+const propertyMetaLine = ({ library, type, property, accessNotes, origin }: PropertyMetaOptions): string => {
     const meta = [`\`${type}\``];
 
     if (property.defaultValue !== undefined) {
-        meta.push(`default \`${docsDefaultValue(property.defaultValue)}\``);
+        meta.push(`default \`${docsDefaultValue(library, property, property.defaultValue)}\``);
     }
 
     if (property.constructOnly) {
@@ -272,6 +374,47 @@ const signatureBlock = (name: string, signature: string, notes: string[]): strin
 const signatureEntryBlock = (entry: SignatureEntry, leadingNotes: string[] = []): string =>
     signatureBlock(entry.name, entry.signature, [...leadingNotes, entry.doc, ...tagNotes(entry.tags)]);
 
+const staticEntry = (options: StaticSectionOptions, callable: GirFunction): SignatureEntry | undefined => {
+    const signature = renderStaticSignature(options.context, callable, {
+        returnTypeOverride: options.returnTypeOverride,
+        siblings: options.siblings,
+    });
+
+    if (signature === undefined) {
+        return undefined;
+    }
+
+    const finishFn = matchStaticFinishFunction(options.context, callable, options.siblings);
+
+    return {
+        name: signature.name,
+        signature: signature.signature,
+        doc: callableDocMarkdown(callable.doc, callableNote(options.context, callable, finishFn)),
+        tags: callableSpec(options.context, callable, { finishFn }),
+    };
+};
+
+const signatureMembers = (entries: SignatureEntry[]): SectionMember[] =>
+    sortStringsBy(entries, (item) => item.name).map((item) =>
+        sectionMember(item, (entry) => signatureEntryBlock(entry)),
+    );
+
+const staticSection = (options: StaticSectionOptions): PageSection => {
+    const entries: SignatureEntry[] = [];
+
+    for (const callable of dedupeCallables(options.callables)) {
+        const entry = staticEntry(options, callable);
+
+        if (entry !== undefined) {
+            entries.push(entry);
+        }
+    }
+
+    return { title: options.title, intro: options.intro, members: signatureMembers(entries) };
+};
+
+const staticSectionBlocks = (options: StaticSectionOptions): string[] => sectionBlocks(staticSection(options));
+
 const namespaceOrder = (name: string): string => {
     const index = LEADING_NAMESPACES.indexOf(name);
 
@@ -279,35 +422,31 @@ const namespaceOrder = (name: string): string => {
 };
 
 const docsSignatureContext = (namespace: GirNamespace, library: Library): ModuleContext =>
-    new ModuleContext({ ...namespace, name: DOCS_SIGNATURE_NAMESPACE }, library);
+    new DocsSignatureContext({ ...namespace, name: DOCS_SIGNATURE_NAMESPACE }, library);
+
+const originSignatureMembers = (entries: OriginSignatureEntry[]): SectionMember[] =>
+    sortStringsBy(entries, (item) => item.name).map((item) =>
+        sectionMember(item, (entry) =>
+            signatureEntryBlock(entry, entry.origin === undefined ? [] : [`From \`${entry.origin}\`.`]),
+        ),
+    );
 
 const originSignatureBlocks = (entries: OriginSignatureEntry[]): string[] =>
-    sortStringsBy(entries, (item) => item.name).map((item) =>
-        signatureEntryBlock(item, item.origin === undefined ? [] : [`From \`${item.origin}\`.`]),
-    );
+    originSignatureMembers(entries).map((member) => member.block);
 
 const qualifiedClassName = (namespaceName: string, className: string): string =>
     `${namespaceName}.${sanitizeTypeIdentifier(className)}`;
 
 const classMethodEntries = (library: Library, namespace: GirNamespace, klass: GirClass): SignatureEntry[] => {
-    const realContext = new ModuleContext(namespace, library);
     const signatureContext = docsSignatureContext(namespace, library);
-    const className = sanitizeTypeIdentifier(klass.name);
-    const inherited = collectInheritedMethods(realContext, klass);
 
-    return instanceMethodEntries(signatureContext, klass, (method) =>
-        conflictRename(realContext, method, inherited, className),
-    );
+    return instanceMethodEntries(signatureContext, klass);
 };
 
 const methodsSectionBlocks = (entries: SignatureEntry[], intro: string): string[] =>
     entries.length === 0 ? [] : ["## Methods", intro, ...entries.map((item) => signatureEntryBlock(item))];
 
-const instanceMethodEntries = (
-    signatureContext: ModuleContext,
-    klass: GirClass,
-    rename: (fn: GirFunction) => string | undefined,
-): SignatureEntry[] => {
+const instanceMethodEntries = (signatureContext: ModuleContext, klass: GirClass): SignatureEntry[] => {
     const deduped = dedupeCallables(klass.methods);
 
     const scope = instanceScope(sanitizeTypeIdentifier(klass.name), {
@@ -319,17 +458,16 @@ const instanceMethodEntries = (
     const entries: SignatureEntry[] = [];
 
     for (const method of deduped) {
-        const nameOverride = rename(method);
-        const rendered = renderInstanceMethodSignature(signatureContext, method, scope, nameOverride);
+        const rendered = renderInstanceMethodSignature(signatureContext, method, scope);
 
         if (rendered === undefined) {
             continue;
         }
 
         entries.push({
-            name: nameOverride ?? methodExportName(method),
+            name: methodExportName(method),
             signature: signatureText(rendered),
-            doc: docMarkdown(method.doc),
+            doc: callableDocMarkdown(method.doc, instanceMemberNote(signatureContext, method, scope)),
             tags: instanceMemberSpec(signatureContext, method, scope),
         });
     }
@@ -348,17 +486,23 @@ export {
     renderDocsSignalSignature,
     renderDocsSignalHandlerType,
     annotationNotes,
+    callableDocMarkdown,
     deprecationMeta,
     docMarkdown,
     firstSentence,
     elementSlug,
+    metaMembers,
+    originSignatureMembers,
+    sectionBlocks,
+    signatureMembers,
+    staticSection,
     implementsLine,
     joinSections,
     plainText,
     propertyMetaLine,
     signalTags,
     signatureBlock,
-    signatureEntryBlock,
+    staticSectionBlocks,
     sortedMetaBlocks,
     namespaceOrder,
     docsSignatureContext,
@@ -370,4 +514,6 @@ export {
     type MetaDocEntry,
     type SignatureEntry,
     type OriginSignatureEntry,
+    type PageSection,
+    type SectionMember,
 };

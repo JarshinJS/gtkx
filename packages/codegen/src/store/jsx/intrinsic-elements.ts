@@ -4,13 +4,9 @@ import type { Library } from "../../gir/library.js";
 import type { GirNamespace } from "../../gir/namespace.js";
 import { ancestorChain } from "../../gir/ancestry.js";
 
-/** A GIR class paired with the GLib type name it is bound under. */
 type GlibNamedClass = {
-    /** GLib type name, such as `"GtkButton"`, falling back to the C type when the GIR declares none. */
     glibName: string;
-    /** Parsed class the name belongs to. */
     klass: GirClass;
-    /** Namespace declaring the class. */
     namespace: GirNamespace;
 };
 
@@ -91,10 +87,8 @@ const getGlibName = (klass: GirClass): string | undefined => klass.glibTypeName 
 const giNamespaceAlias = (namespaceName: string): string => `${namespaceName}$`;
 const hasNoContainerProps: HasContainerProps = () => false;
 
-const hasInterfacePropsBody = (
-    klass: GirClass,
-    hasContainerProps: HasContainerProps = hasNoContainerProps,
-): boolean => klass.properties.length > 0 || klass.signals.length > 0 || hasContainerProps(getGlibName(klass));
+const hasInterfacePropsBody = (klass: GirClass, hasContainerProps: HasContainerProps = hasNoContainerProps): boolean =>
+    klass.properties.length > 0 || klass.signals.length > 0 || hasContainerProps(getGlibName(klass));
 
 const qualifiedInterfaceKey = (iface: ResolvedQualifiedInterface): string =>
     `${iface.namespace.name}.${iface.klass.name}`;
@@ -241,7 +235,6 @@ const collectIntrinsicElementClasses = (library: Library): GlibNamedClass[] => {
 
 export {
     signalHandlerName,
-    iterateClassesWithGlibName,
     implementedInterfaces,
     getGlibName,
     giNamespaceAlias,

@@ -1,42 +1,44 @@
+import type { Application } from "@gtkx/gi/gio";
 import type * as GObject from "@gtkx/gi/gobject";
-import type * as Gtk from "@gtkx/gi/gtk";
-import {
-    type AnyClass,
-    type ApplicationClass,
-    type CommandLineApplication,
-    createApplication,
-    getClassType,
-    TYPE_INVALID,
-    typeFromName,
-    typeIsA,
-} from "@gtkx/runtime";
-import { getOrInsert, isDeepEqual, kebabCase, structuredClone, unsanitizeIdentifier } from "@gtkx/utils";
+import * as Gtk from "@gtkx/gi/gtk";
+import { getClassType, getInstanceType, TYPE_INVALID, typeIsA, typeName, typeParent } from "@gtkx/runtime";
+import { constructFitted } from "@gtkx/runtime/internal";
+import { isDeepEqual, pickBy } from "@gtkx/utils";
+import { keepingFocus } from "./focus.js";
+import { typeInfoFor } from "./metadata.js";
 import type { DetachInfo, ElementBehavior, PlaceInfo, Props } from "./registry.js";
-import { getPropertyName } from "./metadata.js";
 import { applyWrite } from "./signals.js";
-import { hasSameText } from "./text.js";
+import { hasSameText, TEXT_PROP, writeEditableText } from "./text.js";
+
+type SlotDetachInfo<C extends GObject.Object> = Omit<DetachInfo, "remaining"> & { remaining: readonly C[] };
 
 type SlotHooks<P extends GObject.Object, C extends GObject.Object> = {
+    accepts?: ((parent: P) => boolean) | undefined;
     attach: (parent: P, child: C, info: PlaceInfo) => unknown;
-    detach?: (parent: P, child: C, info: DetachInfo) => void;
+    detach?: (parent: P, child: C, info: SlotDetachInfo<C>) => void;
     reorder?: (parent: P, child: C, info: PlaceInfo) => unknown;
     resolve?: (parent: P, child: C) => GObject.Object | null;
 };
 
 type ValueApply<P extends GObject.Object, V> = (object: P, value: V) => void;
 
-type ListHooks<P extends GObject.Object, I, H> = {
-    add?: (parent: P, item: I) => H;
-    remove?: (parent: P, item: I, handle: H) => void;
+type ListHooks<P extends GObject.Object, I> = {
+    add: (parent: P, item: I) => void;
+    remove?: (parent: P, item: I) => void;
     clear?: (parent: P) => void;
 };
 
-type ListEntry = { item: unknown; handle: unknown };
-type ListState = { snapshot: unknown[]; entries: ListEntry[] };
-type DeferredState = { desired: unknown; isPresent: boolean; isScheduled: boolean; disconnect: (() => void) | null };
-type CanApply<P extends GObject.Object, V> = (object: P, value: V) => boolean;
+type KeyedListHooks<P extends GObject.Object, I> = {
+    key: (item: I) => string;
+    add: (parent: P, item: I) => void;
+    update: (parent: P, item: I) => void;
+    remove: (parent: P, item: I) => void;
+};
+
 type ChildSetter = GObject.Object & { setChild: (child: Gtk.Widget | null) => void };
 type ContentSetter<C extends Gtk.Widget> = GObject.Object & { setContent: (content: C | null) => void };
+type MatchingKey<P, F> = keyof P & string & { [K in keyof P]: P[K] extends F ? K : never }[keyof P];
+type MethodKey<P, A> = MatchingKey<P, (argument: A) => unknown>;
 
 type BoxLike = GObject.Object & {
     remove: (child: Gtk.Widget) => void;
@@ -44,47 +46,171 @@ type BoxLike = GObject.Object & {
     reorderChildAfter: (child: Gtk.Widget, sibling: Gtk.Widget | null) => void;
 };
 
-type RowCache = WeakMap<GObject.Object, Gtk.Widget>;
-
 type IndexedChildHost<C extends GObject.Object> = GObject.Object & {
     remove: (child: C) => void;
     insert: (child: C, position: number) => unknown;
 };
 
-const childTypeCache: Map<string, bigint> = new Map();
+type RowHost = Gtk.Widget & { remove: (row: Gtk.Widget) => void };
+type RowClass = typeof Gtk.ListBoxRow | typeof Gtk.FlowBoxChild;
 
-const childTypeFor = (name: string): bigint => getOrInsert(childTypeCache, name, typeFromName);
+type ChildClass<C extends GObject.Object> =
+    | (abstract new (...args: never[]) => C)
+    | { [Symbol.hasInstance]: (value: unknown) => value is C };
+
+const childClassType = (cls: ChildClass<GObject.Object>): bigint =>
+    typeof cls === "function" ? getClassType(cls) : TYPE_INVALID;
+
+const isChildInstance = <C extends GObject.Object>(child: GObject.Object, cls: ChildClass<C>): child is C => {
+    if (child instanceof cls) {
+        return true;
+    }
+
+    const type = childClassType(cls);
+
+    return type !== TYPE_INVALID && typeIsA(getInstanceType(child), type);
+};
+
+type SlotMatcher = {
+    slotName: string;
+    childClass: ChildClass<GObject.Object> | undefined;
+    matches: (parent: GObject.Object, child: GObject.Object) => boolean;
+};
+
+const slotMatchers: WeakMap<ElementBehavior, SlotMatcher> = new WeakMap();
+const childTypeDepths: WeakMap<SlotMatcher, number> = new WeakMap();
+
+const typeDepth = (type: bigint): number => {
+    let depth = 0;
+
+    for (let current = type; current !== TYPE_INVALID; current = typeParent(current)) {
+        depth++;
+    }
+
+    return depth;
+};
+
+const childTypeDepth = (matcher: SlotMatcher): number =>
+    childTypeDepths.getOrInsertComputed(matcher, () =>
+        matcher.childClass === undefined ? 0 : typeDepth(childClassType(matcher.childClass)),
+    );
+
+const slotAccepting = (
+    behavior: ElementBehavior,
+    parent: GObject.Object,
+    child: GObject.Object,
+): string | undefined => {
+    const matcher = slotMatchers.get(behavior);
+
+    return matcher?.matches(parent, child) === true ? matcher.slotName : undefined;
+};
+
+const slotChildTypeNames = (behaviors: readonly ElementBehavior[], slotName: string): string[] => [
+    ...new Set(
+        behaviors.flatMap((behavior) => {
+            const matcher = slotMatchers.get(behavior);
+
+            return matcher?.slotName === slotName && matcher.childClass !== undefined
+                ? (typeName(childClassType(matcher.childClass)) ?? [])
+                : [];
+        }),
+    ),
+];
+
+const slotAcceptsType = (behavior: ElementBehavior, type: bigint): boolean => {
+    const childClass = slotMatchers.get(behavior)?.childClass;
+
+    if (childClass === undefined) {
+        return true;
+    }
+
+    const classType = childClassType(childClass);
+
+    return classType === TYPE_INVALID || typeIsA(type, classType);
+};
+
+const claimingSlot = (
+    behaviors: readonly ElementBehavior[],
+    slotName: string,
+    parent: GObject.Object,
+    child: GObject.Object,
+): ElementBehavior | undefined => {
+    let claiming: ElementBehavior | undefined;
+    let claimingDepth = -1;
+
+    for (const behavior of behaviors) {
+        const matcher = slotMatchers.get(behavior);
+
+        if (
+            matcher?.slotName === slotName &&
+            matcher.matches(parent, child) &&
+            childTypeDepth(matcher) > claimingDepth
+        ) {
+            claiming = behavior;
+            claimingDepth = childTypeDepth(matcher);
+        }
+    }
+
+    return claiming;
+};
+
+const singleChildBehaviors: WeakSet<ElementBehavior> = new WeakSet();
+
+const holdingOneChild = (behavior: ElementBehavior): ElementBehavior => {
+    singleChildBehaviors.add(behavior);
+
+    return behavior;
+};
+
+const holdsOneChild = (behavior: ElementBehavior): boolean => singleChildBehaviors.has(behavior);
+
+const commitAttachingBehaviors: WeakSet<ElementBehavior> = new WeakSet();
+
+/**
+ * Marks `behavior` as attaching children that the parent's own disposal leaves in place, as `setParent` does. Such a
+ * child placed in an element React has not committed is attached when React commits that element, so a render React
+ * abandons leaves no child attached to its objects.
+ */
+const attachingOnCommit = (behavior: ElementBehavior): ElementBehavior => {
+    commitAttachingBehaviors.add(behavior);
+
+    return behavior;
+};
+
+const attachesOnCommit = (behavior: ElementBehavior): boolean => commitAttachingBehaviors.has(behavior);
+
+const slotNameOf = (behavior: ElementBehavior): string | undefined => slotMatchers.get(behavior)?.slotName;
 
 const childMatcher =
-    (name: string): ((child: GObject.Object) => boolean) =>
-        (child) => {
-            const type = childTypeFor(name);
-
-            return type === TYPE_INVALID || typeIsA(getClassType(child.constructor as AnyClass), type);
-        };
+    <C extends GObject.Object>(cls: ChildClass<C> | undefined): ((child: GObject.Object) => child is C) =>
+    (child): child is C =>
+        cls !== undefined && isChildInstance(child, cls);
 
 const slotAttach =
     <P extends GObject.Object, C extends GObject.Object>(
         slotName: string,
-        isMatch: (child: GObject.Object) => boolean,
+        isMatch: (parent: GObject.Object, child: GObject.Object) => child is C,
         attach: SlotHooks<P, C>["attach"],
     ): NonNullable<ElementBehavior["attach"]> =>
-        (object, child, info) => {
-            if (info.slot !== slotName || !isMatch(child)) {
-                return;
-            }
+    (object, child, info) => {
+        if (info.slot !== slotName || !isMatch(object, child)) {
+            return;
+        }
 
-            return attach(object as P, child as C, info) ?? true;
-        };
+        return attach(object as P, child, info) ?? true;
+    };
 
 const slot = <P extends GObject.Object, C extends GObject.Object>(
     slotName: string,
-    childType: string,
+    childClass: ChildClass<C> | undefined,
     hooks: SlotHooks<P, C>,
 ): ElementBehavior => {
-    const matches = childMatcher(childType);
-    const { attach, detach, reorder, resolve } = hooks;
+    const isChild = childMatcher(childClass);
+    const { accepts, attach, detach, reorder, resolve } = hooks;
+    const matches = (parent: GObject.Object, child: GObject.Object): child is C =>
+        isChild(child) && accepts?.(parent as P) !== false;
     const behavior: ElementBehavior = { attach: slotAttach(slotName, matches, attach) };
+    slotMatchers.set(behavior, { slotName, childClass, matches });
 
     if (reorder !== undefined) {
         behavior.reorder = (object, child, info) => reorder(object as P, child as C, info) ?? true;
@@ -92,7 +218,7 @@ const slot = <P extends GObject.Object, C extends GObject.Object>(
 
     if (detach !== undefined) {
         behavior.detach = (object, child, info) => {
-            detach(object as P, child as C, info);
+            detach(object as P, child as C, info as SlotDetachInfo<C>);
         };
     }
 
@@ -106,62 +232,47 @@ const slot = <P extends GObject.Object, C extends GObject.Object>(
 const value = <P extends GObject.Object, V>(
     prop: string,
     apply: ValueApply<P, V>,
+    defaultValue?: V,
 ): ElementBehavior<P> => ({
     update: (object, prev, next) => {
-        if (!Object.is(prev[prop], next[prop]) && next[prop] !== undefined) {
-            apply(object, next[prop] as V);
+        const nextValue = next[prop] === undefined ? defaultValue : next[prop];
+
+        if (nextValue !== undefined && !Object.is(prev[prop], next[prop])) {
+            applyWrite(prop, () => apply(object, nextValue as V));
         }
 
         return [prop];
     },
 });
 
-const teardownList = <P extends GObject.Object, I, H>(
-    object: P,
-    entries: ListEntry[],
-    hooks: ListHooks<P, I, H>,
-): void => {
+const clearList = <P extends GObject.Object, I>(object: P, items: I[], hooks: ListHooks<P, I>): void => {
     if (hooks.clear !== undefined) {
         hooks.clear(object);
 
         return;
     }
 
-    for (const entry of entries) {
-        hooks.remove?.(object, entry.item as I, entry.handle as H);
+    for (const item of items) {
+        hooks.remove?.(object, item);
     }
 };
 
-const listUpdate = <P extends GObject.Object, I, H>(
-    prop: string,
-    hooks: ListHooks<P, I, H>,
-): NonNullable<ElementBehavior<P>["update"]> => {
-    const { add } = hooks;
-
-    return (object, _prev, next, context) => {
-        const state = context as ListState;
-        const raw = next[prop];
-        const items: unknown[] = Array.isArray(raw) ? raw : [];
-
-        if (isDeepEqual(state.snapshot, items)) {
-            return [prop];
-        }
-
-        teardownList(object, state.entries, hooks);
-        state.entries = items.map((item) => ({ item, handle: add?.(object, item as I) }));
-        state.snapshot = structuredClone(items);
-
-        return [prop];
-    };
-};
-
-const list = <P extends GObject.Object, I, H = void>(
-    prop: string,
-    hooks: ListHooks<P, I, H>,
-): ElementBehavior<P> => {
+const list = <P extends GObject.Object, I>(prop: string, hooks: ListHooks<P, I>): ElementBehavior<P> => {
     const behavior: ElementBehavior<P> = {
-        initialize: (): ListState => ({ snapshot: [], entries: [] }),
-        update: listUpdate(prop, hooks),
+        update: (object, prev, next) => {
+            const previous = (prev[prop] as I[] | null | undefined) ?? [];
+            const current = (next[prop] as I[] | null | undefined) ?? [];
+
+            if (!isDeepEqual(previous, current)) {
+                clearList(object, previous, hooks);
+
+                for (const item of current) {
+                    hooks.add(object, item);
+                }
+            }
+
+            return [prop];
+        },
     };
 
     if (hooks.remove === undefined && hooks.clear === undefined) {
@@ -171,127 +282,76 @@ const list = <P extends GObject.Object, I, H = void>(
     return behavior;
 };
 
-const settleDeferred = <P extends GObject.Object, V>(
-    object: GObject.Object,
-    state: DeferredState,
-    prop: string,
-    canApply: CanApply<P, V> | undefined,
-): void => {
-    if (!state.isPresent || Object.is(Reflect.get(object, prop), state.desired)) {
-        return;
-    }
+const sharedKeyPrefix = <I>(previous: I[], current: I[], key: (item: I) => string): number => {
+    const mismatch = current.findIndex((item, index) => {
+        const before = previous[index];
 
-    if (canApply !== undefined && !canApply(object as P, state.desired as V)) {
-        return;
-    }
-
-    applyWrite(prop, () => {
-        Reflect.set(object, prop, state.desired);
+        return before === undefined || key(before) !== key(item);
     });
+
+    return mismatch === -1 ? current.length : mismatch;
 };
 
-const scheduleSettle = <P extends GObject.Object, V>(
-    object: GObject.Object,
-    state: DeferredState,
-    prop: string,
-    canApply: CanApply<P, V> | undefined,
-): void => {
-    if (state.isScheduled) {
-        return;
-    }
+const keyedList = <P extends GObject.Object, I>(prop: string, hooks: KeyedListHooks<P, I>): ElementBehavior<P> => ({
+    update: (object, prev, next) => {
+        const previous = (prev[prop] as I[] | null | undefined) ?? [];
+        const current = (next[prop] as I[] | null | undefined) ?? [];
 
-    state.isScheduled = true;
+        if (!isDeepEqual(previous, current)) {
+            const kept = sharedKeyPrefix(previous, current, hooks.key);
 
-    queueMicrotask(() => {
-        state.isScheduled = false;
+            for (const item of previous.slice(kept)) {
+                hooks.remove(object, item);
+            }
 
-        if (state.disconnect !== null) {
-            settleDeferred(object, state, prop, canApply);
+            for (const [index, item] of current.entries()) {
+                if (index >= kept) {
+                    hooks.add(object, item);
+                } else if (!isDeepEqual(previous[index], item)) {
+                    hooks.update(object, item);
+                }
+            }
         }
-    });
-};
-
-const watchDrift = <P extends GObject.Object, V>(
-    object: GObject.Object,
-    state: DeferredState,
-    prop: string,
-    canApply: CanApply<P, V> | undefined,
-): void => {
-    if (state.disconnect !== null) {
-        return;
-    }
-
-    const signal = `notify::${getPropertyName(object, prop) ?? unsanitizeIdentifier(kebabCase(prop))}`;
-
-    const handler = (): undefined => {
-        scheduleSettle(object, state, prop, canApply);
-    };
-
-    object.on(signal, handler);
-
-    state.disconnect = (): void => {
-        object.off(signal, handler);
-    };
-};
-
-const deferred = <P extends GObject.Object, V>(
-    prop: string,
-    canApply?: CanApply<P, V>,
-): ElementBehavior<P> => ({
-    deferred: [prop],
-    initialize: (): DeferredState => ({ desired: undefined, isPresent: false, isScheduled: false, disconnect: null }),
-    update: (_object, _prev, next, context) => {
-        const state = context as DeferredState;
-        state.desired = next[prop];
-        state.isPresent = next[prop] !== undefined;
 
         return [prop];
     },
-    flush: (object, context) => {
-        const state = context as DeferredState;
-        settleDeferred(object, state, prop, canApply);
-        watchDrift(object, state, prop, canApply);
-    },
-    teardown: (_object, context) => {
-        const state = context as DeferredState;
-        state.disconnect?.();
-        state.disconnect = null;
-    },
 });
 
-const controlledText = (prop: string): ElementBehavior =>
-    value(prop, (object, next) => {
-        if (!hasSameText(object, prop, next)) {
-            applyWrite(prop, () => {
-                Reflect.set(object, prop, next);
-            });
-        }
-    });
+const controlledText: ElementBehavior<Gtk.Editable> = value<Gtk.Editable, string>(TEXT_PROP, (editable, next) => {
+    if (!hasSameText(editable, TEXT_PROP, next)) {
+        writeEditableText(editable, next);
+    }
+});
 
-const childSetterSlot = <P extends ChildSetter>(): ElementBehavior<P> =>
-    slot<P, Gtk.Widget>("children", "GtkWidget", {
-        attach: (parent, child) => {
-            parent.setChild(child);
-        },
-        detach: (parent) => {
-            parent.setChild(null);
-        },
-    });
+const childSetterSlot = <P extends ChildSetter>(accepts?: (parent: P) => boolean): ElementBehavior<P> =>
+    holdingOneChild(
+        slot<P, Gtk.Widget>("children", Gtk.Widget, {
+            accepts,
+            attach: (parent, child) => {
+                parent.setChild(child);
+            },
+            detach: (parent, _child, info) => {
+                parent.setChild(info.remaining.at(-1) ?? null);
+            },
+        }),
+    );
 
 const contentSetterSlot = <P extends ContentSetter<C>, C extends Gtk.Widget = Gtk.Widget>(
-    childType = "GtkWidget",
+    childClass: ChildClass<C>,
 ): ElementBehavior<P> =>
-    slot<P, C>("children", childType, {
-        attach: (parent, child) => {
-            parent.setContent(child);
-        },
-        detach: (parent) => {
-            parent.setContent(null);
-        },
-    });
+    holdingOneChild(
+        slot<P, C>("children", childClass, {
+            attach: (parent, child) => {
+                parent.setContent(child);
+            },
+            detach: (parent, _child, info) => {
+                parent.setContent(info.remaining.at(-1) ?? null);
+            },
+        }),
+    );
 
 const boxSlot = <P extends BoxLike>(): ElementBehavior<P> =>
-    slot<P, Gtk.Widget>("children", "GtkWidget", {
+    slot<P, Gtk.Widget>("children", Gtk.Widget, {
         attach: (box, child, info) => box.insertChildAfter(child, info.sibling as Gtk.Widget | null),
         detach: (box, child) => {
             box.remove(child);
@@ -301,18 +361,47 @@ const boxSlot = <P extends BoxLike>(): ElementBehavior<P> =>
         },
     });
 
-const addRemoveSlot = <C extends GObject.Object, P extends GObject.Object>(
+const callMethod = <P extends GObject.Object, A>(parent: P, method: MethodKey<P, A>, argument: A): unknown =>
+    (parent[method] as (argument: A) => unknown)(argument);
+
+const methodSlot = <P extends GObject.Object, C extends GObject.Object>(
     slotName: string,
-    childType: string,
-    add: (parent: P, child: C) => unknown,
-    remove: (parent: P, child: C) => void,
-): ElementBehavior => slot<P, C>(slotName, childType, { attach: add, detach: remove });
+    childClass: ChildClass<C> | undefined,
+    add: MethodKey<P, C>,
+    remove?: MethodKey<P, C>,
+): ElementBehavior => {
+    const hooks: SlotHooks<P, C> = { attach: (parent, child) => callMethod(parent, add, child) };
+
+    if (remove !== undefined) {
+        hooks.detach = (parent, child) => {
+            callMethod(parent, remove, child);
+        };
+    }
+
+    return slot<P, C>(slotName, childClass, hooks);
+};
+
+const setterSlot = <P extends GObject.Object, C extends GObject.Object>(
+    slotName: string,
+    childClass: ChildClass<C> | undefined,
+    setter: MethodKey<P, C | null>,
+): ElementBehavior =>
+    holdingOneChild(
+        slot<P, C>(slotName, childClass, {
+            attach: (parent, child) => {
+                callMethod<P, C | null>(parent, setter, child);
+            },
+            detach: (parent, _child, info) => {
+                callMethod<P, C | null>(parent, setter, info.remaining.at(-1) ?? null);
+            },
+        }),
+    );
 
 const indexedSlot = <P extends IndexedChildHost<C>, C extends GObject.Object>(
     slotName: string,
-    childType: string,
+    childClass: ChildClass<C> | undefined,
 ): ElementBehavior<P> =>
-    slot<P, C>(slotName, childType, {
+    slot<P, C>(slotName, childClass, {
         attach: (parent, child, info) => {
             parent.insert(child, info.index);
         },
@@ -325,81 +414,65 @@ const indexedSlot = <P extends IndexedChildHost<C>, C extends GObject.Object>(
         },
     });
 
-const adoptedChildrenSlot = <P extends GObject.Object, C extends GObject.Object>(
-    childType: string,
-    add: (parent: P, item: C) => unknown,
-    remove: (parent: P, item: C) => void,
-): ElementBehavior => addRemoveSlot<C, P>("children", childType, add, remove);
+const rowHooks = <P extends RowHost>(
+    rowClass: RowClass,
+    add: (parent: P, row: Gtk.Widget, index: number) => unknown,
+): SlotHooks<P, Gtk.Widget> => ({
+    attach: (parent, child, info) => {
+        add(parent, (info.adopted as Gtk.Widget | null) ?? child, info.index);
 
-const wrappedRow = <W extends Gtk.Widget>(
-    Wrapper: new (props: Props) => W,
-    setChild: (wrapper: W, inner: Gtk.Widget) => void,
-    rows: RowCache,
-    child: Gtk.Widget,
-): Gtk.Widget => {
-    if (child instanceof Wrapper) {
-        return child;
-    }
-
-    const existing = rows.get(child);
-
-    if (existing !== undefined) {
-        return existing;
-    }
-
-    const wrapper = new Wrapper({});
-    setChild(wrapper, child);
-    rows.set(child, wrapper);
-
-    return wrapper;
-};
-
-const removeWrappedRow = (
-    Wrapper: new (props: Props) => Gtk.Widget,
-    parent: IndexedChildHost<Gtk.Widget>,
-    child: Gtk.Widget,
-    rows: RowCache,
-): void => {
-    const row = child instanceof Wrapper ? child : rows.get(child);
-
-    if (row !== undefined) {
-        parent.remove(row);
-    }
-};
-
-const wrappingIndexedSlot = <W extends Gtk.Widget, P extends IndexedChildHost<Gtk.Widget>>(
-    Wrapper: new (props: Props) => W,
-    setChild: (wrapper: W, inner: Gtk.Widget) => void,
-): ElementBehavior<P> => ({
-    ...slot<P, Gtk.Widget>("children", "GtkWidget", {
-        attach: (parent, child, info) =>
-            parent.insert(wrappedRow(Wrapper, setChild, info.context as RowCache, child), info.index),
-        detach: (parent, child, info) => {
-            removeWrappedRow(Wrapper, parent, child, info.context as RowCache);
-        },
-    }),
-    initialize: (): RowCache => new WeakMap(),
+        return child.getAncestor(rowClass);
+    },
+    detach: (parent, _child, info) => {
+        parent.remove(info.adopted as Gtk.Widget);
+    },
 });
 
-const applicationCreator = <P extends GObject.Object & CommandLineApplication, C extends Props>(
-    base: ApplicationClass<P, C>,
-): ElementBehavior<P> => ({
-    create: (props) => createApplication(base, props as C),
+const rowSlot = <P extends RowHost & IndexedChildHost<Gtk.Widget>>(rowClass: RowClass): ElementBehavior<P> =>
+    slot<P, Gtk.Widget>("children", Gtk.Widget, {
+        ...rowHooks<P>(rowClass, (parent, row, index) => parent.insert(row, index)),
+        reorder: (parent, _child, info) => {
+            const row = info.adopted as Gtk.Widget;
+            keepingFocus([row], () => {
+                parent.remove(row);
+                parent.insert(row, info.index);
+            });
+
+            return row;
+        },
+    });
+
+const applicationCreator = <P extends Application, C extends Props>(base: new (props: C) => P): ElementBehavior<P> => ({
+    create: (props) => {
+        const info = typeInfoFor(typeName(getClassType(base)) ?? "");
+
+        return constructFitted(base, pickBy(props, (_value, name) => info.construct.has(name)) as C);
+    },
 });
 
 export {
     applicationCreator,
     childMatcher,
+    claimingSlot,
     slot,
     value,
     list,
-    deferred,
+    keyedList,
     controlledText,
     childSetterSlot,
     contentSetterSlot,
     boxSlot,
-    addRemoveSlot,
-    adoptedChildrenSlot,
+    methodSlot,
+    setterSlot,
     indexedSlot,
-    wrappingIndexedSlot,
+    rowHooks,
+    rowSlot,
+    slotAccepting,
+    slotAcceptsType,
+    slotChildTypeNames,
+    slotNameOf,
+    holdingOneChild,
+    holdsOneChild,
+    attachingOnCommit,
+    attachesOnCommit,
 };

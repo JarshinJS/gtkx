@@ -1,0 +1,19 @@
+{
+    "$schema": "../../node_modules/nx/schemas/project-schema.json",
+    "name": "@gtkx/vitest",
+    "targets": {
+        "lint": {},
+        "test": {
+            "dependsOn": ["build", "^build", "gtkx:bindings"]
+        },
+        "lint-oxlint": {
+            "dependsOn": ["^build"]
+        },
+        "build": {
+            "dependsOn": ["^build"]
+        },
+        "typecheck": {
+            "dependsOn": ["build", "^typecheck"]
+        }
+    }
+}

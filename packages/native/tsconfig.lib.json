@@ -1,0 +1,12 @@
+{
+    "extends": "../../tsconfig.lib.json",
+    "compilerOptions": {
+        "emitDeclarationOnly": true
+    },
+    "include": ["main.d.ts"],
+    "references": [
+        {
+            "path": "../utils/tsconfig.lib.json"
+        }
+    ]
+}

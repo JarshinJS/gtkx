@@ -8,13 +8,25 @@ import type { GirRecord } from "../../gir/record.js";
 import type { TypeId } from "../../gir/type-id.js";
 import type { ModuleContext } from "../../writer/context.js";
 import type { JsDocSpec } from "../../writer/doc.js";
+import { hasCallbackType, isSupportedCallback } from "../../analysis/callback-shape.js";
+import { isCallerAllocatedContainer } from "../../analysis/caller-allocated.js";
 import {
     isInlineCallbackRef,
-    isScalarRef,
     renderCallbackType,
     renderDescriptor,
     renderParamDescriptor,
 } from "../../analysis/descriptor-render.js";
+import {
+    hasTransferredNumericHashTable,
+    hasTransferredNumericHashTableInput,
+    hasUnsupportedHashTableSlot,
+} from "../../analysis/hash-table-admission.js";
+import {
+    hasUnsupportedCallbackInlineRecordArray,
+    hasUnsupportedInlineRecordArray,
+} from "../../analysis/inline-record-array-admission.js";
+import { hasInoutHandleIndirectionMismatch } from "../../analysis/inout-handle.js";
+import { hasDetachedClosure } from "../../analysis/param-capability.js";
 import {
     foldedLengthParameters,
     handlerParameters,
@@ -22,10 +34,18 @@ import {
     renamesWithInstance,
     renderHandlerResultType,
 } from "../../analysis/param-structure.js";
-import { renderTsType } from "../../analysis/ts-type.js";
+import { hasUnsupportedScalarParameter } from "../../analysis/scalar-pointer.js";
+import { renderParameterTsType, renderTsType } from "../../analysis/ts-type.js";
 import { typeKey } from "../../analysis/type-key.js";
+import {
+    hasPrimitivePointer,
+    hasScalarPointer,
+    hasUnknownLengthArray,
+    underlyingType,
+} from "../../analysis/type-shape.js";
 import { ancestorChain, type ResolvedAncestor, resolveInterfaces } from "../../gir/ancestry.js";
 import { callbackAsFunction, type GirCallback } from "../../gir/callback.js";
+import { HIDDEN_VTABLE_SLOTS } from "../../gir/hidden-symbols.js";
 import { renderJsDoc } from "../../writer/doc.js";
 import { renderBlock, renderBraced } from "../../writer/emit.js";
 import { handlerSpec, THROWS_TEXT } from "./doc-spec.js";
@@ -40,6 +60,8 @@ type VtableSlot = {
     callback: GirCallback;
     vfunc: GirVirtualMethod | undefined;
     byteOffset: number;
+    canCall: boolean;
+    hasInstanceArg: boolean;
 };
 
 type VfuncMemberOptions = {
@@ -58,6 +80,11 @@ type VfuncMembersOptions = {
 
 type VfuncSignature = {
     header: string;
+    returnType: string;
+};
+
+type VfuncCallable = {
+    callable: GirFunction;
     returnType: string;
 };
 
@@ -92,16 +119,17 @@ const UNCALLABLE_SLOT_KEYS: Set<string> = new Set([
 const VTABLE_CACHE: WeakMap<GirClass, Vtable> = new WeakMap();
 const PROTECTED_SLOT_NOTE = "It is `protected`, so only a subclass chaining up reaches it.";
 const PUBLIC_SLOT_NOTE = "Calling it from anywhere else re-enters the slot on a live instance.";
-const OPAQUE_CALLBACK_NOTE = "Received as the raw address of the C function pointer.";
 
 const vfuncMemberName = (fieldName: string): string => `vfunc${pascalCase(fieldName)}`;
 
 const vfuncOverrideNote = (slot: VtableSlot, isProtected: boolean): string =>
-    [
-        `Invokes the \`${slot.field.name}\` vtable slot. Override it on a class passed to \`registerClass\``,
-        `and chain up with \`super.${slot.key}()\`.`,
-        isProtected ? PROTECTED_SLOT_NOTE : PUBLIC_SLOT_NOTE,
-    ].join("\n");
+    slot.canCall
+        ? [
+              `Invokes the \`${slot.field.name}\` vtable slot. Override it on a class passed to \`registerClass\``,
+              `and chain up with \`super.${slot.key}()\`.`,
+              isProtected ? PROTECTED_SLOT_NOTE : PUBLIC_SLOT_NOTE,
+          ].join("\n")
+        : `Fills the \`${slot.field.name}\` vtable slot. Override it on a class passed to \`registerClass\`.`;
 
 const vfuncRequirementNote = (slot: VtableSlot, ownerRef: string): string =>
     [
@@ -115,8 +143,7 @@ const vfuncMemberNote = (options: VfuncMemberOptions): string =>
         ? vfuncRequirementNote(options.slot, options.ownerRef)
         : vfuncOverrideNote(options.slot, options.isProtected);
 
-const isPaddingField = (field: GirField): boolean =>
-    field.name.startsWith("_") || PADDING_FIELD_NAME.test(field.name);
+const isPaddingField = (field: GirField): boolean => field.name.startsWith("_") || PADDING_FIELD_NAME.test(field.name);
 
 const vtableCallbackType = (context: ModuleContext, field: GirField): GirCallback | undefined => {
     if (field.type === undefined) {
@@ -125,20 +152,24 @@ const vtableCallbackType = (context: ModuleContext, field: GirField): GirCallbac
 
     const type = context.library.typeFor(field.type);
 
-    if (type?.kind !== "callback" || context.library.nameFor(field.type) !== undefined) {
+    if (type?.kind !== "callback") {
         return undefined;
     }
 
     return type.value;
 };
 
-const isCallbackParam = (context: ModuleContext, parameter: GirParameter): boolean =>
-    parameter.type !== undefined && context.library.typeFor(parameter.type)?.kind === "callback";
+const isDecodedCallbackParam = (context: ModuleContext, parameter: GirParameter, index: number): boolean => {
+    const type = underlyingType(context.library, parameter.type);
 
-const isDecodedCallbackParam = (context: ModuleContext, parameter: GirParameter, index: number): boolean =>
-    isCallbackParam(context, parameter) &&
-    parameter.closureIndex === index + 1 &&
-    parameter.destroyIndex === undefined;
+    return (
+        type?.kind === "callback" &&
+        isSupportedCallback(context.library, type.value) &&
+        type.value.parameters.every((input) => !hasTransferredNumericHashTableInput(context.library, input)) &&
+        parameter.closureIndex !== undefined &&
+        !hasDetachedClosure(parameter, index)
+    );
+};
 
 const decodedSlotParams = (context: ModuleContext, callback: GirCallback): Set<GirParameter> => {
     const decoded: Set<GirParameter> = new Set();
@@ -158,6 +189,10 @@ const companionIndices = (decoded: Set<GirParameter>): Set<number> => {
     for (const parameter of decoded) {
         if (parameter.closureIndex !== undefined) {
             companions.add(parameter.closureIndex);
+        }
+
+        if (parameter.destroyIndex !== undefined) {
+            companions.add(parameter.destroyIndex);
         }
     }
 
@@ -182,9 +217,6 @@ const slotParamPlan = (context: ModuleContext, callback: GirCallback): SlotParam
     return { parameters, argIndexMap, decoded };
 };
 
-const isOpaqueCallbackParam = (context: ModuleContext, plan: SlotParamPlan, parameter: GirParameter): boolean =>
-    isCallbackParam(context, parameter) && !plan.decoded.has(parameter);
-
 const renderSlotParamDescriptor = (context: ModuleContext, parameter: GirParameter, plan: SlotParamPlan): string => {
     if (plan.decoded.has(parameter)) {
         const callbackDescriptor = renderCallbackType(context, parameter.type, parameter);
@@ -195,14 +227,6 @@ const renderSlotParamDescriptor = (context: ModuleContext, parameter: GirParamet
     }
 
     return renderParamDescriptor(context, parameter, parameter.type, { argIndexMap: plan.argIndexMap });
-};
-
-const renderSlotParamTsType = (context: ModuleContext, plan: SlotParamPlan, parameter: GirParameter): string => {
-    if (isOpaqueCallbackParam(context, plan, parameter)) {
-        return parameter.nullable ? "bigint | null" : "bigint";
-    }
-
-    return renderTsType(context, parameter.type, parameter.nullable);
 };
 
 const vtableSlotEntry = (
@@ -235,19 +259,35 @@ const vtableSlotEntry = (
 
 const collectVtableSlots = (
     context: ModuleContext,
-    fields: GirField[],
-    isUnion: boolean,
+    namespaceName: string,
+    record: GirRecord,
 ): { slots: VtableSlot[]; vtableSize: number } => {
-    const { slots, size } = computeRecordFieldSlots(context, fields, isUnion);
+    const { slots, size } = computeRecordFieldSlots(context, record.fields, record.isUnion);
     const entries: VtableSlot[] = [];
     const claimedNames: Set<string> = new Set();
 
     for (const { field, slot } of slots) {
+        if (HIDDEN_VTABLE_SLOTS.has(`${namespaceName}.${record.name}.${field.name}`)) {
+            continue;
+        }
+
         const entry = vtableSlotEntry(context, field, claimedNames);
 
         if (entry !== undefined) {
             claimedNames.add(entry.key);
-            entries.push({ ...entry, field, vfunc: undefined, byteOffset: slot.byteOffset });
+            entries.push({
+                ...entry,
+                field,
+                vfunc: undefined,
+                hasInstanceArg:
+                    entry.callback.parameters[0]?.direction === "in" &&
+                    ["class", "interface"].includes(
+                        underlyingType(context.library, entry.callback.parameters[0]?.type)?.kind ?? "",
+                    ),
+                byteOffset: slot.byteOffset,
+                canCall:
+                    `${namespaceName}.${record.name}.${field.name}` !== "OSTree.RepoFinderInterface.resolve_finish",
+            });
         }
     }
 
@@ -258,7 +298,7 @@ const resolveVtableRecord = (
     context: ModuleContext,
     namespaceName: string,
     klass: GirClass,
-): { typeStruct: string; record: GirRecord } | undefined => {
+): { namespaceName: string; typeStruct: string; record: GirRecord } | undefined => {
     const typeStruct = klass.glibTypeStruct;
     const resolved = typeStruct === undefined ? undefined : context.library.resolveType(namespaceName, typeStruct);
 
@@ -266,7 +306,7 @@ const resolveVtableRecord = (
         return undefined;
     }
 
-    return { typeStruct, record: resolved.value };
+    return { namespaceName: resolved.namespace.name, typeStruct, record: resolved.value };
 };
 
 const attachVirtualMethods = (slots: VtableSlot[], klass: GirClass): VtableSlot[] => {
@@ -284,7 +324,7 @@ const buildVtable = (context: ModuleContext, namespaceName: string, klass: GirCl
         return undefined;
     }
 
-    const { slots, vtableSize } = collectVtableSlots(context, resolved.record.fields, resolved.record.isUnion);
+    const { slots, vtableSize } = collectVtableSlots(context, resolved.namespaceName, resolved.record);
 
     if (slots.length === 0) {
         return undefined;
@@ -318,10 +358,11 @@ const shadowedSlotKey = (klass: GirClass, slot: VtableSlot): string =>
     `vfunc${sanitizeTypeIdentifier(klass.name)}${pascalCase(slot.field.name)}`;
 
 const slotSignatureKey = (library: Library, slot: VtableSlot): string => {
-    const [, ...parameters] = slot.callback.parameters;
+    const parameters = slot.callback.parameters.slice(slot.hasInstanceArg ? 1 : 0);
 
     const parts = parameters.map(
-        (parameter) => `${typeKey(library, parameter.type)}/${parameter.direction}/${String(parameter.nullable)}`);
+        (parameter) => `${typeKey(library, parameter.type)}/${parameter.direction}/${String(parameter.nullable)}`,
+    );
 
     return `${parts.join(",")}->${typeKey(library, slot.callback.returnValue.type)}`;
 };
@@ -331,7 +372,8 @@ const isShadowingSlot = (library: Library, slot: VtableSlot, inherited: VtableSl
         (other) =>
             other.key === slot.key &&
             slotIdentity(other) !== slotIdentity(slot) &&
-            slotSignatureKey(library, other) !== slotSignatureKey(library, slot));
+            slotSignatureKey(library, other) !== slotSignatureKey(library, slot),
+    );
 
 const disambiguateSlots = (
     context: ModuleContext,
@@ -342,7 +384,8 @@ const disambiguateSlots = (
     const inherited = ancestorSlots(context, namespaceName, klass);
 
     return slots.map((slot) =>
-        isShadowingSlot(context.library, slot, inherited) ? { ...slot, key: shadowedSlotKey(klass, slot) } : slot);
+        isShadowingSlot(context.library, slot, inherited) ? { ...slot, key: shadowedSlotKey(klass, slot) } : slot,
+    );
 };
 
 const ancestorSlots = (context: ModuleContext, namespaceName: string, klass: GirClass): VtableSlot[] => {
@@ -369,7 +412,7 @@ const renderVfuncMetadata = (context: ModuleContext, klass: GirClass): string | 
 const slotIdentity = (slot: VtableSlot): string => `${slot.key}:${String(slot.byteOffset)}`;
 
 const inheritedSlotIdentities = (context: ModuleContext, namespaceName: string, klass: GirClass): Set<string> =>
-    new Set(ancestorSlots(context, namespaceName, klass).map((slot) => slotIdentity(slot)));
+    new Set(ancestorSlots(context, namespaceName, klass).map(slotIdentity));
 
 const addInterfaceSlotKeys = (
     context: ModuleContext,
@@ -419,12 +462,15 @@ const protectedSlotKeys = (options: VfuncMembersOptions, slots: VtableSlot[]): S
     return new Set(slots.map((slot) => slot.key).filter((key) => !shared.has(key)));
 };
 
-const vfuncCallables = (context: ModuleContext, namespaceName: string, klass: GirClass): Map<string, GirFunction> => {
-    const members: Map<string, GirFunction> = new Map();
+const vfuncCallables = (context: ModuleContext, namespaceName: string, klass: GirClass): Map<string, VfuncCallable> => {
+    const members: Map<string, VfuncCallable> = new Map();
 
     for (const slot of callableVfuncSlots(context, namespaceName, klass)) {
-        const [, ...parameters] = slot.callback.parameters;
-        members.set(slot.key, { ...callbackAsFunction(slot.callback), parameters });
+        const parameters = slot.callback.parameters.slice(slot.hasInstanceArg ? 1 : 0);
+        members.set(slot.key, {
+            callable: { ...callbackAsFunction(slot.callback), parameters },
+            returnType: vfuncSlotSignature(context, slot).returnType,
+        });
     }
 
     return members;
@@ -459,38 +505,41 @@ const callableVfuncSlots = (context: ModuleContext, namespaceName: string, klass
 
     const inherited = inheritedSlotIdentities(context, namespaceName, klass);
 
-    return vtable.slots.filter((slot) => isCallableSlot(context, slot) && !inherited.has(slotIdentity(slot)));
+    return vtable.slots.filter((slot) => isCallableSlot(slot) && !inherited.has(slotIdentity(slot)));
 };
 
 const hasCallableVfuncSlots = (context: ModuleContext, namespaceName: string, klass: GirClass): boolean =>
     callableVfuncSlots(context, namespaceName, klass).length > 0;
 
-const slotDoc = (slot: VtableSlot): string | undefined => slot.vfunc?.doc ?? slot.field.doc ?? slot.callback.doc;
+const slotDoc = (slot: VtableSlot): string | undefined => {
+    const doc = slot.vfunc?.doc ?? slot.field.doc ?? slot.callback.doc;
 
-const slotParamDoc = (
-    context: ModuleContext,
-    plan: SlotParamPlan,
-    parameter: GirParameter,
-    doc: string | undefined,
-): string | undefined => {
-    if (!isOpaqueCallbackParam(context, plan, parameter)) {
-        return doc;
-    }
-
-    return doc === undefined ? OPAQUE_CALLBACK_NOTE : `${doc} ${OPAQUE_CALLBACK_NOTE}`;
+    return slot.canCall
+        ? doc
+        : [
+              doc,
+              "Calling the native implementation through this member, `super`, `callVfunc` or `callParent` throws. " +
+                  "Overriding it remains supported.",
+          ]
+              .filter(Boolean)
+              .join("\n\n");
 };
 
 const slotDocParameters = (context: ModuleContext, slot: VtableSlot): GirParameter[] => {
     const plan = slotParamPlan(context, slot.callback);
-    const [, ...parameters] = slot.callback.parameters;
+    const parameters = slot.callback.parameters.slice(slot.hasInstanceArg ? 1 : 0);
     const vfuncParameters = slot.vfunc?.parameters ?? [];
+    const folded = foldedLengthParameters(context.library, slot.callback);
 
     return parameters
         .map((parameter, index) => ({ parameter, index }))
-        .filter(({ index }) => plan.argIndexMap.has(index + 1))
+        .filter(
+            ({ parameter, index }) =>
+                plan.argIndexMap.has(index + (slot.hasInstanceArg ? 1 : 0)) && !folded.has(parameter),
+        )
         .map(({ parameter, index }) => ({
             ...parameter,
-            doc: slotParamDoc(context, plan, parameter, vfuncParameters[index]?.doc ?? parameter.doc),
+            doc: vfuncParameters[index]?.doc ?? parameter.doc,
         }));
 };
 
@@ -499,7 +548,11 @@ const slotDocSpec = (context: ModuleContext, slot: VtableSlot): JsDocSpec => {
     const source = slot.vfunc ?? slot.callback;
 
     return {
-        ...handlerSpec(source, parameters, renamesWithInstance(parameters, slot.callback.parameters[0])),
+        ...handlerSpec(
+            source,
+            parameters,
+            renamesWithInstance(parameters, slot.hasInstanceArg ? slot.callback.parameters[0] : undefined),
+        ),
         returns: slot.vfunc?.returnValue.doc ?? slot.callback.returnValue.doc,
         throws: slot.callback.throws ? THROWS_TEXT : undefined,
     };
@@ -528,34 +581,30 @@ const renderVfuncMembers = (options: VfuncMembersOptions): string[] => {
     const protectedKeys = protectedSlotKeys(options, slots);
 
     return slots.map((slot) =>
-        renderVfuncMember({ context, ownerRef, slot, mode, isProtected: protectedKeys.has(slot.key) }));
-};
-
-const hasUnannotatedPointerParam = (context: ModuleContext, slot: VtableSlot): boolean => {
-    const [, ...parameters] = slot.callback.parameters;
-
-    return parameters.some(
-        (parameter) =>
-            parameter.direction === "in" &&
-            parameter.cType?.endsWith("*") === true &&
-            isScalarRef(context.library, parameter.type),
+        renderVfuncMember({ context, ownerRef, slot, mode, isProtected: protectedKeys.has(slot.key) }),
     );
 };
 
-const isCallableSlot = (context: ModuleContext, slot: VtableSlot): boolean =>
-    !UNCALLABLE_SLOT_KEYS.has(slot.key) && !hasUnannotatedPointerParam(context, slot);
+const isCallableSlot = (slot: VtableSlot): boolean => !UNCALLABLE_SLOT_KEYS.has(slot.key);
+
+const vfuncInputParameters = (context: ModuleContext, slot: VtableSlot): GirParameter[] => {
+    const parameters = slotParamPlan(context, slot.callback).parameters.slice(slot.hasInstanceArg ? 1 : 0);
+    const folded = foldedLengthParameters(context.library, slot.callback);
+
+    return handlerParameters(parameters, (parameter) => folded.has(parameter));
+};
 
 const vfuncSlotSignature = (context: ModuleContext, slot: VtableSlot, isOptional = false): VfuncSignature => {
     const plan = slotParamPlan(context, slot.callback);
-    const [, ...parameters] = plan.parameters;
+    const parameters = plan.parameters.slice(slot.hasInstanceArg ? 1 : 0);
 
-    const renderType = (ref: TypeId | undefined, isNullable: boolean): string =>
-        renderTsType(context, ref, isNullable);
+    const renderType = (ref: TypeId | undefined, isNullable: boolean): string => renderTsType(context, ref, isNullable);
 
-    const signature = handlerParameters(parameters)
+    const signature = vfuncInputParameters(context, slot)
         .map(
             (parameter, index) =>
-                `${parameterIdentifier(parameter, index)}: ${renderSlotParamTsType(context, plan, parameter)}`)
+                `${parameterIdentifier(parameter, index)}: ${renderType(parameter.type, parameter.nullable)}`,
+        )
         .join(", ");
 
     const folded = foldedLengthParameters(context.library, slot.callback);
@@ -563,7 +612,12 @@ const vfuncSlotSignature = (context: ModuleContext, slot: VtableSlot, isOptional
     const returnType = renderHandlerResultType({
         library: context.library,
         signal: { ...slot.callback, parameters },
-        renderType,
+        renderType: (ref, nullable, transfer) =>
+            renderParameterTsType(context, ref, {
+                isNullable: nullable,
+                isValueWidened: false,
+                canAcceptTypedArrayViews: transfer === "none",
+            }),
         shouldIncludeCallerAllocated: true,
         isOptOut: false,
         shouldExcludeOut: (parameter) => folded.has(parameter),
@@ -582,10 +636,7 @@ const renderVfuncMember = (options: VfuncMemberOptions): string => {
         return `${doc}${declaration};`;
     }
 
-    const [, ...parameters] = slotParamPlan(context, slot.callback).parameters;
-
-    const inputs = handlerParameters(parameters).map((parameter, index) =>
-        parameterIdentifier(parameter, index));
+    const inputs = vfuncInputParameters(context, slot).map(parameterIdentifier);
 
     const call = `callVfunc(${ownerRef}, ${sourceStringLiteral(slot.key)}, this, [${inputs.join(", ")}])`;
     const body = returnType === "void" ? `${call};` : `return ${call} as ${returnType};`;
@@ -594,7 +645,7 @@ const renderVfuncMember = (options: VfuncMemberOptions): string => {
 };
 
 const isEligibleVtableParam = (context: ModuleContext, param: GirParameter): boolean => {
-    if (param.isVarargs) {
+    if (param.isVarargs || isCallerAllocatedContainer(context.library, param)) {
         return false;
     }
 
@@ -602,31 +653,53 @@ const isEligibleVtableParam = (context: ModuleContext, param: GirParameter): boo
 };
 
 const isVtableSlotEligible = (context: ModuleContext, callback: GirCallback): boolean => {
-    if (!callback.introspectable) {
+    if (
+        !callback.introspectable ||
+        hasUnsupportedHashTableSlot(context.library, callback.returnValue.type) ||
+        hasTransferredNumericHashTable(
+            context.library,
+            callback.returnValue.type,
+            callback.returnValue.transferOwnership,
+        ) ||
+        hasScalarPointer(context.library, callback.returnValue.type, callback.returnValue.cType) ||
+        hasUnknownLengthArray(context.library, callback.returnValue.type) ||
+        hasPrimitivePointer(context.library, callback.returnValue.type) ||
+        hasCallbackType(context.library, callback.returnValue.type) ||
+        hasUnsupportedInlineRecordArray(context, callback.returnValue.type, callback.returnValue.transferOwnership, {
+            direction: "to-native",
+            isRetained: true,
+        })
+    ) {
         return false;
     }
 
-    for (const param of callback.parameters) {
-        if (!isEligibleVtableParam(context, param)) {
-            return false;
-        }
-    }
+    const plan = slotParamPlan(context, callback);
 
-    return !isInlineCallbackRef(context.library, callback.returnValue.type);
+    return plan.parameters.every(
+        (parameter) =>
+            isEligibleVtableParam(context, parameter) &&
+            !hasUnsupportedCallbackInlineRecordArray(context, parameter) &&
+            !hasUnsupportedHashTableSlot(context.library, parameter.type) &&
+            !hasTransferredNumericHashTable(context.library, parameter.type, parameter.transferOwnership) &&
+            !hasInoutHandleIndirectionMismatch(context.library, parameter) &&
+            !hasUnsupportedScalarParameter(context.library, parameter) &&
+            !hasPrimitivePointer(context.library, parameter.type) &&
+            !hasUnknownLengthArray(context.library, parameter.type) &&
+            (!hasCallbackType(context.library, parameter.type) || plan.decoded.has(parameter)),
+    );
 };
 
 const renderVtableSlotDescriptor = (context: ModuleContext, vtable: Vtable, slot: VtableSlot): string => {
     const { key, field, callback, byteOffset } = slot;
     const plan = slotParamPlan(context, callback);
 
-    const argDescriptors = plan.parameters
-        .map((param) => renderSlotParamDescriptor(context, param, plan))
-        .join(", ");
+    const argDescriptors = plan.parameters.map((param) => renderSlotParamDescriptor(context, param, plan)).join(", ");
 
     const returnDescriptor = renderDescriptor(
         context,
         callback.returnValue.type,
         callback.returnValue.transferOwnership,
+        { isReceived: true },
     );
 
     const lines = [
@@ -640,6 +713,14 @@ const renderVtableSlotDescriptor = (context: ModuleContext, vtable: Vtable, slot
     }
 
     lines.push(`argDescriptors: [${argDescriptors}],`, `returnDescriptor: ${returnDescriptor},`);
+
+    if (!slot.hasInstanceArg) {
+        lines.push("hasInstanceArg: false,");
+    }
+
+    if (!slot.canCall) {
+        lines.push("canCall: false,");
+    }
 
     if (callback.throws) {
         lines.push("canThrow: true,");

@@ -4,6 +4,8 @@ import { type IniGroup, renderIni } from "./ini.js";
 type Entries = [string, string | string[]][];
 
 const DESKTOP_ENTRY_GROUP = "Desktop Entry";
+const KEYWORDS_TRANSLATOR_COMMENT =
+    "Translators: Search terms to find this application. Do NOT translate or localize the semicolons! The list MUST also end with a semicolon!";
 const EXEC_QUOTED_CHARACTERS = /["`$\\]/g;
 const EXEC_RESERVED_CHARACTERS = /[\s"'\\><~|&;$*?#()`]/;
 
@@ -25,10 +27,7 @@ const quoteExecToken = (token: string): string => {
 };
 
 const execLine = (settings: DeploySettings): string =>
-    [
-        ...[settings.binaryName, ...settings.execArgs].map((part) => quoteExecToken(part)),
-        settings.execToken ?? "",
-    ]
+    [...[settings.binaryName, ...settings.execArgs].map(quoteExecToken), settings.execToken ?? ""]
         .filter((part) => part.length > 0)
         .join(" ");
 
@@ -70,7 +69,7 @@ const actionGroup = (settings: DeploySettings, action: DeployDesktopAction): Ini
     name: `Desktop Action ${action.id}`,
     entries: [
         ["Name", action.name],
-        ["Exec", [settings.binaryName, ...action.args].map((part) => quoteExecToken(part)).join(" ")],
+        ["Exec", [settings.binaryName, ...action.args].map(quoteExecToken).join(" ")],
         ...optionalEntry("Icon", action.icon),
     ],
 });
@@ -94,6 +93,7 @@ const renderDesktopEntry = (settings: DeploySettings): string => {
             [...baseEntries(settings), ...actionEntries(settings), ...activationEntries(settings)],
             Object.entries(settings.desktopEntry),
         ),
+        comments: { Keywords: KEYWORDS_TRANSLATOR_COMMENT },
     };
 
     return renderIni([main, ...settings.desktopActions.map((action) => actionGroup(settings, action))]);

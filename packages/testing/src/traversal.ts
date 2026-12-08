@@ -1,24 +1,41 @@
 import * as Gtk from "@gtkx/gi/gtk";
+import { getClassType, getInstanceType, typeIsA } from "@gtkx/runtime";
 
 /**
  * A scope that resolves to a single root widget: the widget itself, the widget a controller or
  * layout manager is attached to, or a list item's or header's child.
  */
-type QueryContainer = Gtk.Widget | Gtk.EventController | Gtk.LayoutManager | Gtk.ListItem | Gtk.ListHeader;
+type QueryContainer = Gtk.Accessible | Gtk.EventController | Gtk.LayoutManager | Gtk.ListItem | Gtk.ListHeader;
 /**
  * A scope that queries and traversal can run against: a widget, an event
  * controller, a layout manager, a list item or header, an application, or the
  * sentinel representing all current toplevel windows.
  */
 type Container = QueryContainer | Gtk.Application | typeof TOPLEVELS;
-type WidgetClass<T extends Gtk.Widget> = abstract new (...args: never[]) => T;
+type WidgetClass<T extends object> = abstract new (...args: never[]) => T;
+type ChildContainer = Pick<Gtk.Widget, "getFirstChild">;
 
 /** Container sentinel that widens a query to every toplevel window currently open. */
 const TOPLEVELS: unique symbol = Symbol("gtkx.toplevels");
+const nativeWidgetTypes: Map<bigint, boolean> = new Map();
 
 const isApplication = (container: Container): container is Gtk.Application => container instanceof Gtk.Application;
 const isAnyWidget = (): boolean => true;
 const isOnScreen = (widget: Gtk.Widget): boolean => widget.getMapped();
+
+const isNativeWidget = (widget: Gtk.Widget): boolean => {
+    const type = getInstanceType(widget);
+    const cached = nativeWidgetTypes.get(type);
+
+    if (cached !== undefined) {
+        return cached;
+    }
+
+    const isNative = typeIsA(type, getClassType(Gtk.Native));
+    nativeWidgetTypes.set(type, isNative);
+
+    return isNative;
+};
 
 const traverseWidgetTree = function* (
     root: Gtk.Widget,
@@ -36,7 +53,7 @@ const traverseWidgetTree = function* (
     }
 };
 
-const children = function* (widget: Gtk.Widget): Generator<Gtk.Widget> {
+const children = function* (widget: ChildContainer): Generator<Gtk.Widget> {
     let child = widget.getFirstChild();
 
     while (child) {
@@ -60,7 +77,7 @@ const ancestors = function* (widget: Gtk.Widget): Generator<Gtk.Widget> {
     }
 };
 
-const ancestorFor = <T extends Gtk.Widget>(widget: Gtk.Widget, type: WidgetClass<T>): T | null => {
+const ancestorFor = <T extends object>(widget: Gtk.Widget, type: WidgetClass<T>): T | null => {
     for (const ancestor of ancestors(widget)) {
         if (ancestor instanceof type) {
             return ancestor;
@@ -70,15 +87,25 @@ const ancestorFor = <T extends Gtk.Widget>(widget: Gtk.Widget, type: WidgetClass
     return null;
 };
 
-const relationCandidates = (widget: Gtk.Widget): Gtk.Accessible[] => {
-    const pool: Gtk.Accessible[] = [...widget.listMnemonicLabels(), ...descendants(widget)];
-    const root = widget.getRoot();
+const mappedWidgets = function* (widget: Gtk.Widget, isParentMapped: boolean): Generator<Gtk.Widget> {
+    const isMapped = (isParentMapped || isNativeWidget(widget)) && isOnScreen(widget);
 
-    if (root instanceof Gtk.Widget) {
-        pool.push(...traverseWidgetTree(root, isAnyWidget));
+    if (isMapped) {
+        yield widget;
     }
 
-    return [...new Set(pool)];
+    for (const child of children(widget)) {
+        yield* mappedWidgets(child, isMapped);
+    }
+};
+
+const relationCandidates = function* (widget: Gtk.Widget): Generator<Iterable<Gtk.Accessible>> {
+    yield widget.listMnemonicLabels();
+    yield descendants(widget);
+    const root = widget.getRoot();
+    if (root instanceof Gtk.Widget) {
+        yield traverseWidgetTree(root, isAnyWidget);
+    }
 };
 
 const resolveRoot = (container: QueryContainer): Gtk.Widget | null => {
@@ -98,12 +125,18 @@ const resolveRoot = (container: QueryContainer): Gtk.Widget | null => {
         return container.getChild();
     }
 
-    return null;
+    throw new TypeError("Query container must resolve to a Gtk.Widget");
 };
 
 const roots = function* (container: Container): Generator<Gtk.Widget> {
-    if (container === TOPLEVELS || isApplication(container)) {
+    if (container === TOPLEVELS) {
         yield* Gtk.Window.listToplevels();
+
+        return;
+    }
+
+    if (isApplication(container)) {
+        yield* container.getWindows();
 
         return;
     }
@@ -117,7 +150,7 @@ const roots = function* (container: Container): Generator<Gtk.Widget> {
 
 const traverse = function* (container: Container): Generator<Gtk.Widget> {
     for (const root of roots(container)) {
-        yield* traverseWidgetTree(root, isOnScreen);
+        yield* mappedWidgets(root, true);
     }
 };
 
@@ -144,5 +177,6 @@ export {
     relationCandidates,
     roots,
     traverse,
+    type ChildContainer,
     type Container,
 };

@@ -1,5 +1,7 @@
 import { sanitizeTypeIdentifier } from "@gtkx/utils";
 import type { Library } from "../gir/library.js";
+import type { GirAlias } from "../gir/namespace.js";
+import type { PrimitiveCategory } from "../gir/primitives.js";
 import type { EntityType, GirType } from "../gir/type.js";
 import type { ModuleContext } from "../writer/context.js";
 import { isEmittableEntity } from "../gir/emittable.js";
@@ -12,8 +14,8 @@ import {
     type TypeId,
 } from "../gir/type-id.js";
 import { gtypeParamTsType, gtypeTsType } from "../store/gi/gtype-binding.js";
-import { isValueTypeName } from "../store/gi/param-marshal.js";
-import { isByteSequence } from "./type-shape.js";
+import { isBytesTypeName, isValueTypeName } from "../store/gi/param-marshal.js";
+import { isByteSequence, primitiveCategoryThroughAliases, underlyingType } from "./type-shape.js";
 
 type ReferenceName = {
     namespaceName: string;
@@ -24,6 +26,8 @@ type TsTypeTarget = {
     containerStyle: "map" | "record";
     callbackType: string;
     byteArrayType: string;
+    isInput: boolean;
+    canAcceptTypedArrayViews: boolean;
     renderNamed: (resolved: GirType | undefined, name: ReferenceName) => string;
     renderGtype: () => string;
 };
@@ -31,12 +35,43 @@ type TsTypeTarget = {
 type ModuleTypeOptions = {
     byteArrayType: string;
     isValueWidened: boolean;
+    isBytesWidened: boolean;
     isGtypeWidened: boolean;
+    isInput: boolean;
+    canAcceptTypedArrayViews: boolean;
 };
 
-const BYTE_ARRAY_TYPE = "Uint8Array";
-const BYTE_ARRAY_INPUT_TYPE = "Uint8Array | number[]";
-const NUMBER_ARRAY_TYPE = "number[]";
+type ParameterTsTypeOptions = {
+    isNullable?: boolean;
+    isValueWidened?: boolean;
+    isBytesWidened?: boolean;
+    canAcceptTypedArrayViews?: boolean;
+};
+
+type RecordTypeTargetOptions = {
+    isInput?: boolean;
+    canAcceptTypedArrayViews?: boolean;
+};
+
+const BYTE_ARRAY_TYPE = "Uint8Array<ArrayBuffer>";
+const BYTE_ARRAY_INPUT_TYPE = "Uint8Array | Uint8ClampedArray | number[]";
+const TYPED_ARRAY_INPUT_TYPES: Partial<Record<PrimitiveCategory, string>> = {
+    int8: "Int8Array",
+    uint8: "Uint8Array | Uint8ClampedArray",
+    int16: "Int16Array",
+    uint16: "Uint16Array",
+    int32: "Int32Array",
+    uint32: "Uint32Array",
+    int64: "BigInt64Array",
+    uint64: "BigUint64Array",
+    bigint64: "BigInt64Array",
+    biguint64: "BigUint64Array",
+    gtype: "BigUint64Array",
+    float32: "Float32Array",
+    float64: "Float64Array",
+    unichar: "Uint32Array",
+};
+const NUMBER_INPUT_CATEGORIES: Set<PrimitiveCategory> = new Set(["bigint64", "biguint64", "unichar"]);
 
 const willEmitEntity = (type: EntityType): boolean => isEmittableEntity(type.value);
 
@@ -48,14 +83,26 @@ const referenceName = (library: Library, ref: TypeId): ReferenceName | undefined
         : { namespaceName: name.namespaceName, typeName: sanitizeTypeIdentifier(name.typeName) };
 };
 
-const renderPrimitiveType = (target: TsTypeTarget, type: Extract<GirType, { kind: "primitive" }>): string =>
-    type.category === "gtype" ? target.renderGtype() : PRIMITIVE_TS_TYPE[type.category];
+const renderPrimitiveType = (target: TsTypeTarget, type: Extract<GirType, { kind: "primitive" }>): string => {
+    if (type.category === "gtype") {
+        return target.renderGtype();
+    }
 
-const renderEntityType = (
-    target: TsTypeTarget,
-    type: EntityType,
-    name: ReferenceName | undefined,
-): string => renderNamedType(target, type, willEmitEntity(type) ? name : undefined);
+    const rendered = PRIMITIVE_TS_TYPE[type.category];
+
+    if (!target.isInput) {
+        return rendered;
+    }
+
+    if (type.category === "bigint64" || type.category === "biguint64") {
+        return `${rendered} | number`;
+    }
+
+    return type.category === "unichar" ? `${rendered} | number` : rendered;
+};
+
+const renderEntityType = (target: TsTypeTarget, type: EntityType, name: ReferenceName | undefined): string =>
+    renderNamedType(target, type, willEmitEntity(type) ? name : undefined);
 
 const renderBaseType = (library: Library, target: TsTypeTarget, ref: TypeId | undefined): string => {
     if (ref === undefined) {
@@ -110,16 +157,53 @@ const renderContainerType = (
 
 const parenthesizeUnion = (rendered: string): string => (rendered.includes(" | ") ? `(${rendered})` : rendered);
 
+const renderByteSequenceType = (target: TsTypeTarget, type: CArrayType | ListType): string =>
+    target.isInput && type.kind === "carray" && !target.canAcceptTypedArrayViews ? "number[]" : target.byteArrayType;
+
+const directTypedArrayInputType = (type: GirType): string | undefined => {
+    if (type.kind === "enum") {
+        return type.value.members.some((member) => member.value.startsWith("-")) ? "Int32Array" : "Uint32Array";
+    }
+
+    return type.kind === "primitive" ? TYPED_ARRAY_INPUT_TYPES[type.category] : undefined;
+};
+
+const typedArrayInputType = (library: Library, ref: TypeId): string | undefined => {
+    const type = library.typeFor(ref);
+
+    if (type === undefined) {
+        return undefined;
+    }
+
+    if (type.kind !== "alias") {
+        return directTypedArrayInputType(type);
+    }
+
+    return type.value.target === undefined ? undefined : typedArrayInputType(library, type.value.target);
+};
+
+const renderTypedSequenceType = (library: Library, target: TsTypeTarget, type: CArrayType | ListType): string => {
+    const arrayType = `${parenthesizeUnion(renderBaseType(library, target, type.element))}[]`;
+
+    if (type.kind !== "carray" || !target.canAcceptTypedArrayViews) {
+        return arrayType;
+    }
+
+    const viewType = typedArrayInputType(library, type.element);
+
+    return viewType === undefined ? arrayType : `${arrayType} | ${viewType}`;
+};
+
 const renderSequenceType = (library: Library, target: TsTypeTarget, type: CArrayType | ListType): string => {
-    if (type.kind === "carray" && hasUnknownArrayLength(type)) {
+    if (type.kind === "carray" && hasUnknownArrayLength(type) && !target.isInput) {
         return "number";
     }
 
     if (isByteSequence(library, type)) {
-        return target.byteArrayType;
+        return renderByteSequenceType(target, type);
     }
 
-    return `${parenthesizeUnion(renderBaseType(library, target, type.element))}[]`;
+    return renderTypedSequenceType(library, target, type);
 };
 
 const renderNamedType = (
@@ -134,26 +218,58 @@ const renderNamedType = (
     return target.renderNamed(resolved, name);
 };
 
-const getByteArrayType = (library: Library): string =>
-    library.isByteArrayTyped ? BYTE_ARRAY_TYPE : NUMBER_ARRAY_TYPE;
+const isNativeInstanceType = (library: Library, resolved: GirType | undefined): boolean => {
+    const type = resolved?.kind === "alias" ? underlyingType(library, resolved.value.target) : resolved;
 
-const renderNamedModuleType = (context: ModuleContext, name: ReferenceName, isValueWidened: boolean): string => {
-    const qualified = context.qualify(name.namespaceName, name.typeName);
+    return type?.kind === "class" || type?.kind === "interface";
+};
 
-    if (!isValueWidened || !isValueTypeName(name)) {
-        return qualified;
+const renderNamedNumericInput = (
+    library: Library,
+    resolved: GirType | undefined,
+    qualified: string,
+    isInput: boolean,
+): string => {
+    const category =
+        resolved?.kind === "alias" ? primitiveCategoryThroughAliases(library, resolved.value.target) : undefined;
+
+    return category !== undefined && isInput && NUMBER_INPUT_CATEGORIES.has(category)
+        ? `${qualified} | number`
+        : qualified;
+};
+
+const renderNamedModuleType = (
+    context: ModuleContext,
+    resolved: GirType | undefined,
+    name: ReferenceName,
+    options: ModuleTypeOptions,
+): string => {
+    const qualified = context.qualifyType(name.namespaceName, name.typeName);
+
+    if (options.isValueWidened && isValueTypeName(name)) {
+        context.addRuntimeTypeImport("JsValue");
+
+        return `${qualified} | JsValue`;
     }
 
-    context.addRuntimeTypeImport("JsValue");
+    if (options.isBytesWidened && isBytesTypeName(name)) {
+        return `${qualified} | Uint8Array`;
+    }
 
-    return `${qualified} | JsValue`;
+    if (options.isInput && isNativeInstanceType(context.library, resolved)) {
+        return `${context.addRuntimeTypeImport("NativeInstance")}<${qualified}>`;
+    }
+
+    return renderNamedNumericInput(context.library, resolved, qualified, options.isInput);
 };
 
 const moduleTarget = (context: ModuleContext, options: ModuleTypeOptions): TsTypeTarget => ({
     containerStyle: "map",
     callbackType: "((...args: any[]) => any)",
     byteArrayType: options.byteArrayType,
-    renderNamed: (_resolved, name) => renderNamedModuleType(context, name, options.isValueWidened),
+    isInput: options.isInput,
+    canAcceptTypedArrayViews: options.canAcceptTypedArrayViews,
+    renderNamed: (resolved, name) => renderNamedModuleType(context, resolved, name, options),
     renderGtype: () => (options.isGtypeWidened ? gtypeParamTsType(context) : gtypeTsType(context)),
 });
 
@@ -170,32 +286,61 @@ const renderModuleType = (
 
 const renderTsType = (context: ModuleContext, ref: TypeId | undefined, isNullable = false): string =>
     renderModuleType(context, ref, isNullable, {
-        byteArrayType: getByteArrayType(context.library),
+        byteArrayType: BYTE_ARRAY_TYPE,
         isValueWidened: false,
+        isBytesWidened: false,
         isGtypeWidened: false,
+        isInput: false,
+        canAcceptTypedArrayViews: false,
     });
+
+const renderAliasTargetTsType = (context: ModuleContext, alias: GirAlias): string => {
+    const target = alias.target === undefined ? undefined : context.library.typeFor(alias.target);
+
+    if (target?.kind === "primitive" && target.category === "pointer") {
+        return `${context.addRuntimeTypeImport("OpaquePointer")}<"${context.namespace.name}.${alias.name}">`;
+    }
+
+    return primitiveCategoryThroughAliases(context.library, alias.target) === "gtype"
+        ? PRIMITIVE_TS_TYPE.gtype
+        : renderTsType(context, alias.target);
+};
 
 const renderParameterTsType = (
     context: ModuleContext,
     ref: TypeId | undefined,
-    isNullable = false,
-    isValueWidened = true,
-): string =>
-    renderModuleType(context, ref, isNullable, {
+    options: ParameterTsTypeOptions = {},
+): string => {
+    const {
+        isNullable = false,
+        isValueWidened = true,
+        isBytesWidened = false,
+        canAcceptTypedArrayViews = true,
+    } = options;
+
+    return renderModuleType(context, ref, isNullable, {
         byteArrayType: BYTE_ARRAY_INPUT_TYPE,
         isValueWidened,
+        isBytesWidened,
         isGtypeWidened: true,
+        isInput: true,
+        canAcceptTypedArrayViews,
     });
+};
 
 const recordTypeTarget = (
     library: Library,
     renderNamedRef: (name: ReferenceName) => string,
     renderGtype: () => string,
+    options: RecordTypeTargetOptions = {},
 ): TsTypeTarget => {
+    const { isInput = false, canAcceptTypedArrayViews = true } = options;
     const target: TsTypeTarget = {
         containerStyle: "record",
         callbackType: "((...args: unknown[]) => unknown)",
-        byteArrayType: getByteArrayType(library),
+        byteArrayType: isInput ? BYTE_ARRAY_INPUT_TYPE : BYTE_ARRAY_TYPE,
+        isInput,
+        canAcceptTypedArrayViews,
         renderNamed: (resolved, name) => {
             if (resolved?.kind === "alias") {
                 return resolved.value.target === undefined
@@ -211,4 +356,12 @@ const recordTypeTarget = (
     return target;
 };
 
-export { renderBaseType, renderParameterTsType, renderTsType, recordTypeTarget, type TsTypeTarget };
+export {
+    isNativeInstanceType,
+    renderAliasTargetTsType,
+    renderBaseType,
+    renderParameterTsType,
+    renderTsType,
+    recordTypeTarget,
+    type TsTypeTarget,
+};

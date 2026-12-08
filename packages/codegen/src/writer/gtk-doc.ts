@@ -1,4 +1,5 @@
 import { camelCase, kebabCase } from "@gtkx/utils";
+import { enumMemberKey } from "../gir/enum.js";
 import { HIDDEN_SYMBOLS } from "../gir/hidden-symbols.js";
 
 const CONSTANT_MAP: Record<string, string> = { TRUE: "true", FALSE: "false", NULL: "null" };
@@ -10,7 +11,8 @@ const HIDDEN_LINK_PREFIXES: Map<string, string> = new Map([
 ]);
 
 const CALLABLE_LINK_KINDS: Set<string> = new Set(["method", "func", "ctor", "vfunc", "id"]);
-const SENTINEL = String.fromCodePoint(0xE0_00);
+const MEMBER_LINK_KINDS: Set<string> = new Set(["enum", "flags", "error"]);
+const SENTINEL = String.fromCodePoint(0xe0_00);
 const CODE_BLOCK_OPEN = "|[";
 const CODE_BLOCK_CLOSE = "]|";
 const CODE_LANGUAGE_PATTERN = /^\s*<!--\s*language="([^"]*)"\s*-->/;
@@ -45,7 +47,7 @@ const hiddenLinkCandidate = (segments: string[]): string | undefined => {
         return undefined;
     }
 
-    return [prefix, ...rest.map((segment) => cSymbolSegment(segment))].join("_");
+    return [prefix, ...rest.map(cSymbolSegment)].join("_");
 };
 
 const hiddenCIdentifier = (kind: string, target: string, segments: string[]): string | undefined => {
@@ -70,6 +72,8 @@ const renderLink = (kind: string, target: string): string => {
 
     if (kind === "property" || CALLABLE_LINK_KINDS.has(kind)) {
         segments[lastIndex] = camelCase(segments[lastIndex] ?? "");
+    } else if (MEMBER_LINK_KINDS.has(kind) && segments.length === 3) {
+        segments[lastIndex] = enumMemberKey(segments[lastIndex] ?? "");
     }
 
     const symbol = segments.join(".");
@@ -168,7 +172,6 @@ const stripHtmlComments = (text: string): string => {
     return current;
 };
 
-// eslint-disable-next-line gtkx/no-library-prefix
 const gtkDocToMarkdown = (raw: string, identifiers?: Map<string, string>): string => {
     const stash: string[] = [];
 
@@ -180,8 +183,8 @@ const gtkDocToMarkdown = (raw: string, identifiers?: Map<string, string>): strin
     };
 
     let text = protectCodeBlocks(docBookToMarkdown(raw), protect);
-    text = text.replaceAll(FENCED_BLOCK_PATTERN, (block) => protect(block));
-    text = text.replaceAll(INLINE_CODE_PATTERN, (span) => protect(span));
+    text = text.replaceAll(FENCED_BLOCK_PATTERN, protect);
+    text = text.replaceAll(INLINE_CODE_PATTERN, protect);
     text = text.replaceAll(LINK_PATTERN, (_match, kind: string, target: string) => protect(renderLink(kind, target)));
     text = text.replaceAll(CONSTANT_PATTERN, (_match, name: string) => protect(`\`${CONSTANT_MAP[name] ?? name}\``));
     text = text.replaceAll(ESCAPED_CONSTANT_PATTERN, "%");

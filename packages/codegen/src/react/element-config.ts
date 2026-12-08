@@ -1,8 +1,7 @@
-import type { ModuleExport } from "@gtkx/react/config";
-import { readdirSync } from "node:fs";
+import type { ElementConfigOptions } from "@gtkx/config";
+import { BUILTIN_ELEMENTS, type ElementPropsExport, type ModuleExport } from "@gtkx/config/elements";
 import type { OmittedProps } from "../store/jsx/omitted-props.js";
-
-type BuiltinElement = { component?: ModuleExport; isLazy?: boolean; props?: ModuleExport; omittedProps?: string[] };
+import { PROPS_ORIGIN, resolvePropsModule } from "../docs/props-modules.js";
 
 /** The framework's built-in element config, split into the maps codegen consumes. */
 type BuiltinElements = {
@@ -11,47 +10,14 @@ type BuiltinElements = {
     /** GLib type names with no GObject of their own, exported as elements that drop their construct-only props. */
     lazyElements: string[];
     /** Base props interfaces the generated element props extend, keyed by GLib type name. */
-    props: Record<string, ModuleExport>;
+    props: Record<string, ElementPropsExport>;
     /** Props left out of the generated element props, keyed by GLib type name. */
     omittedProps: OmittedProps;
 };
 
-const CONFIG_ENTRYPOINT = "config";
-const CONFIG_SUFFIX = `/${CONFIG_ENTRYPOINT}`;
+type DocsBuiltinElements = BuiltinElements & { acceptedChildTypes: Record<string, string[]> };
 
-const presentNamespaceDirs = (giStoreDir: string): Set<string> => {
-    const dirs: Set<string> = new Set();
-    const entries = readdirSync(giStoreDir, { withFileTypes: true });
-
-    for (const entry of entries) {
-        if (entry.isDirectory()) {
-            dirs.add(entry.name);
-        }
-    }
-
-    return dirs;
-};
-
-const configEntrypoints = (reactSubexports: string[], present: Set<string>): string[] =>
-    reactSubexports.filter((sub) => {
-        if (sub === CONFIG_ENTRYPOINT) {
-            return true;
-        }
-
-        return sub.endsWith(CONFIG_SUFFIX) && present.has(sub.slice(0, sub.length - CONFIG_SUFFIX.length));
-    });
-
-const importBuiltinElements = async (entrypoint: string): Promise<Record<string, BuiltinElement>> => {
-    const specifier = `@gtkx/react/${entrypoint}`;
-
-    const imported = (await import(/* @vite-ignore */ specifier)) as {
-        BUILTIN_ELEMENTS?: Record<string, BuiltinElement>;
-    };
-
-    return imported.BUILTIN_ELEMENTS ?? {};
-};
-
-const applyBuiltinElement = (target: BuiltinElements, type: string, config: BuiltinElement): void => {
+const applyBuiltinElement = (target: BuiltinElements, type: string, config: ElementConfigOptions): void => {
     if (config.component !== undefined) {
         target.components[type] = config.component;
     }
@@ -69,32 +35,54 @@ const applyBuiltinElement = (target: BuiltinElements, type: string, config: Buil
     }
 };
 
-const collectBuiltinElements = (target: BuiltinElements, elements: Record<string, BuiltinElement>): void => {
+const collectBuiltinElements = (target: BuiltinElements, elements: Record<string, ElementConfigOptions>): void => {
     for (const [type, config] of Object.entries(elements)) {
         applyBuiltinElement(target, type, config);
     }
 };
 
 /**
- * Reads the framework's built-in element config by importing the `config` entrypoints of the installed
- * `@gtkx/react`, skipping the per-namespace ones whose namespace the gi store does not carry. Those
- * entrypoints are reconciler-free, so importing them resolves `@gtkx/gi` but never `virtual:gtkx-config`,
- * which means this must run only after the gi store has been written and linked.
- *
- * @param reactSubexports Subexport names of the installed `@gtkx/react`, as `resolveStore` reports them.
- * @param giStoreDir The gi store directory, whose subdirectories name the generated namespaces.
+ * Reads the framework's built-in element metadata without importing the renderer or generated bindings.
  */
-const readBuiltinElements = async (reactSubexports: string[], giStoreDir: string): Promise<BuiltinElements> => {
-    const present = presentNamespaceDirs(giStoreDir);
-    const entrypoints = configEntrypoints(reactSubexports, present);
-    const result: BuiltinElements = { components: {}, lazyElements: [], props: {}, omittedProps: {} };
+const readBuiltinElements = (): Promise<BuiltinElements> => {
+    const result: BuiltinElements = {
+        components: {},
+        lazyElements: [],
+        props: {},
+        omittedProps: {},
+    };
+    collectBuiltinElements(result, BUILTIN_ELEMENTS);
 
-    for (const entrypoint of entrypoints) {
-        collectBuiltinElements(result, await importBuiltinElements(entrypoint));
-    }
-
-    return result;
+    return Promise.resolve(result);
 };
 
-export type { ModuleExport } from "@gtkx/react/config";
-export { readBuiltinElements, type BuiltinElements };
+const readBuiltinElementsForDocs = (): Promise<DocsBuiltinElements> => {
+    const elements = BUILTIN_ELEMENTS;
+    const result: DocsBuiltinElements = {
+        components: {},
+        lazyElements: [],
+        props: {},
+        omittedProps: {},
+        acceptedChildTypes: {},
+    };
+
+    collectBuiltinElements(result, elements);
+
+    result.props = Object.fromEntries(
+        Object.entries(result.props).map(([type, ref]) => [
+            type,
+            { ...ref, module: resolvePropsModule(ref.module, PROPS_ORIGIN) },
+        ]),
+    );
+
+    for (const [type, config] of Object.entries(elements)) {
+        if (config.acceptedChildTypes !== undefined) {
+            result.acceptedChildTypes[type] = [...config.acceptedChildTypes];
+        }
+    }
+
+    return Promise.resolve(result);
+};
+
+export type { ModuleExport } from "@gtkx/config/elements";
+export { readBuiltinElements, readBuiltinElementsForDocs, type BuiltinElements };

@@ -18,7 +18,7 @@ type RecordFieldSlot = {
 };
 
 const POINTER_LAYOUT: FieldLayout = { size: 8, align: 8 };
-const recordLayoutCache: Map<string, FieldLayout> = new Map();
+const recordLayoutCache: WeakMap<ResolvedRecordValue, FieldLayout> = new WeakMap();
 
 const ALIGNMENT_OVERRIDES: Map<string, FieldLayout> = new Map([
     ["graphene_simd4f_t", { size: 16, align: 16 }],
@@ -61,7 +61,7 @@ const inlineArrayStride = (context: ModuleContext, array: Extract<GirType, { kin
 
 const bitMask = (width: number): number => {
     if (width >= 32) {
-        return 0xFF_FF_FF_FF;
+        return 0xff_ff_ff_ff;
     }
 
     return (1 << width) - 1;
@@ -155,7 +155,7 @@ const arrayLayout = (
     ref: Extract<GirType, { kind: "carray" }>,
     visited: Set<string>,
 ): FieldLayout => {
-    if (ref.fixedSize === undefined) {
+    if (ref.fixedSize === undefined || ref.arrayCType?.endsWith("*") === true) {
         return POINTER_LAYOUT;
     }
 
@@ -189,7 +189,7 @@ const layoutOfRecord = (
         return POINTER_LAYOUT;
     }
 
-    const cached = recordLayoutCache.get(key);
+    const cached = recordLayoutCache.get(resolved.value);
 
     if (cached !== undefined) {
         return cached;
@@ -199,7 +199,8 @@ const layoutOfRecord = (
     nextVisited.add(key);
 
     const inputs: FieldLayoutInput[] = Array.from(resolved.value.fields, (field) =>
-        fieldLayoutInput(context, field, nextVisited));
+        fieldLayoutInput(context, field, nextVisited),
+    );
 
     if (inputs.length === 0) {
         return POINTER_LAYOUT;
@@ -208,7 +209,7 @@ const layoutOfRecord = (
     const { size } = computeFieldSlots(inputs, resolved.value.isUnion);
     const align = Math.max(1, ...inputs.map((input) => input.layout.align));
     const layout: FieldLayout = { size, align };
-    recordLayoutCache.set(key, layout);
+    recordLayoutCache.set(resolved.value, layout);
 
     return layout;
 };
@@ -227,11 +228,4 @@ const resolveAliasLayout = (
     return layoutOfType(context, ref, resolved.value.targetCType, visited);
 };
 
-export {
-    computeRecordFieldSlots,
-    inlineArrayStride,
-    recordInlineSize,
-    bitMask,
-    mergeBitfield,
-    type RecordFieldSlot,
-};
+export { computeRecordFieldSlots, inlineArrayStride, recordInlineSize, bitMask, mergeBitfield, type RecordFieldSlot };

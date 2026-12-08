@@ -1,10 +1,10 @@
 import { createNavigationContainerRef } from "@gtkx/navigation";
-import { act, render, screen, within } from "@gtkx/testing";
-import { describe, expect, it, vi } from "vitest";
+import { act, render, screen, waitFor, within } from "@gtkx/testing";
+import { describe, expect, it } from "vitest";
 import {
     buildStack,
     clickButton,
-    createStateSpy,
+    createStateLog,
     doubleClickButton,
     expectHidden,
     expectRouteNames,
@@ -18,14 +18,14 @@ import {
     type RootParams,
 } from "./helpers/stack-fixtures.js";
 
-describe("stack - navigation (1)", () => {
+describe("stack - navigation", () => {
     it("pushes a page on navigate and hides the previous one", async () => {
-        const onStateChange = createStateSpy();
-        await renderStack({ container: { onStateChange } });
+        const stateLog = createStateLog();
+        await renderStack({ container: { onStateChange: stateLog.record } });
         await clickButton("Go to details");
         await screen.findByText("Details 1");
         expectHidden("Home Content");
-        expectRouteNames(onStateChange, ["Home", "Details"]);
+        expectRouteNames(stateLog, ["Home", "Details"]);
     });
 
     it("shows the page title in the header bar and pops with Back", async () => {
@@ -53,12 +53,10 @@ describe("stack - navigation (1)", () => {
         await screen.findByText("Home Content");
         expectHidden("Details 1");
     });
-});
 
-describe("stack - navigation (2)", () => {
     it("pushes twice then pops to top", async () => {
-        const onStateChange = createStateSpy();
-        await renderStack({ container: { onStateChange } });
+        const stateLog = createStateLog();
+        await renderStack({ container: { onStateChange: stateLog.record } });
         await clickButton("Push details");
         await clickButton("Push details");
         await screen.findByText("Details 2");
@@ -66,17 +64,17 @@ describe("stack - navigation (2)", () => {
         await screen.findByText("Home Content");
         expectHidden("Details 1");
         expectHidden("Details 2");
-        expectRouteNames(onStateChange, ["Home"]);
+        expectRouteNames(stateLog, ["Home"]);
     });
 
     it("replaces the visible page", async () => {
-        const onStateChange = createStateSpy();
-        await renderStack({ container: { onStateChange } });
+        const stateLog = createStateLog();
+        await renderStack({ container: { onStateChange: stateLog.record } });
         await clickButton("Replace with details");
         await screen.findByText("Details 1");
         expectHidden("Home Content");
         expect(queryBackButton()).toBeNull();
-        expectRouteNames(onStateChange, ["Details"]);
+        expectRouteNames(stateLog, ["Details"]);
     });
 
     it("passes params to the screen and updates them with setParams", async () => {
@@ -89,18 +87,16 @@ describe("stack - navigation (2)", () => {
     });
 
     it("updates params instead of pushing a copy when navigating to the focused route", async () => {
-        const onStateChange = createStateSpy();
-        await renderStack({ container: { onStateChange } });
+        const stateLog = createStateLog();
+        await renderStack({ container: { onStateChange: stateLog.record } });
         await clickButton("Go to details");
         await clickButton("Navigate to details");
         await screen.findByText("Details 5");
-        expectRouteNames(onStateChange, ["Home", "Details"]);
+        expectRouteNames(stateLog, ["Home", "Details"]);
         await clickButton("Back");
         await screen.findByText("Home Content");
     });
-});
 
-describe("stack - navigation (3)", () => {
     it("renders the last route of initialState visible", async () => {
         const initialState = { index: 1, routes: [{ name: "Home" }, { name: "Details", params: { id: "3" } }] };
         await renderStack({ container: { initialState } });
@@ -111,30 +107,25 @@ describe("stack - navigation (3)", () => {
     });
 
     it("resets to a new root", async () => {
-        const onStateChange = createStateSpy();
-        await renderStack({ container: { onStateChange } });
+        const stateLog = createStateLog();
+        await renderStack({ container: { onStateChange: stateLog.record } });
         await clickButton("Go to details");
         await clickButton("Reset to settings");
         await screen.findByText("Settings Content");
         expectHidden("Details 1");
         expectHidden("Home Content");
         expect(queryBackButton()).toBeNull();
-        expectRouteNames(onStateChange, ["Settings"]);
+        expectRouteNames(stateLog, ["Settings"]);
     });
-});
 
-describe("stack - navigation (4)", () => {
     it("reports every stack state to onStateChange", async () => {
-        const onStateChange = createStateSpy();
-        await renderStack({ container: { onStateChange } });
+        const stateLog = createStateLog();
+        await renderStack({ container: { onStateChange: stateLog.record } });
         await clickButton("Go to details");
         await clickButton("Back");
         await screen.findByText("Home Content");
 
-        expect(onStateChange.mock.calls.map(([state]) => getRouteNames(state))).toEqual([
-            ["Home", "Details"],
-            ["Home"],
-        ]);
+        expect(stateLog.states.map(getRouteNames)).toEqual([["Home", "Details"], ["Home"]]);
     });
 
     it("pops with navigation.goBack", async () => {
@@ -167,7 +158,7 @@ describe("stack - navigation (4)", () => {
     });
 });
 
-describe("stack - edge cases (1)", () => {
+describe("stack - edge cases", () => {
     it("pushes the same route twice and pops one page at a time", async () => {
         await renderStack();
         await clickButton("Push details");
@@ -184,34 +175,35 @@ describe("stack - edge cases (1)", () => {
 
     it("ignores Back, Escape and goBack on the root page", async () => {
         const ref = createNavigationContainerRef<RootParams>();
-        const onUnhandledAction = vi.fn();
+        let unhandledActions = 0;
+        const onUnhandledAction = (): void => {
+            unhandledActions += 1;
+        };
         await renderStack({ container: { ref, onUnhandledAction } });
         expect(queryBackButton()).toBeNull();
         expect(ref.canGoBack()).toBe(false);
         await pressKeys("Home Content", "{Escape}");
         await clickButton("Go back");
         expectVisible("Home Content");
-        expect(onUnhandledAction).toHaveBeenCalledTimes(1);
+        expect(unhandledActions).toBe(1);
     });
 
     it("pushes one page on a rapid double click with navigate", async () => {
-        const onStateChange = createStateSpy();
-        await renderStack({ container: { onStateChange } });
+        const stateLog = createStateLog();
+        await renderStack({ container: { onStateChange: stateLog.record } });
         await doubleClickButton("Go to details");
         await screen.findByText("Details 1");
-        expectRouteNames(onStateChange, ["Home", "Details"]);
+        expectRouteNames(stateLog, ["Home", "Details"]);
         await clickButton("Back");
         await screen.findByText("Home Content");
     });
-});
 
-describe("stack - edge cases (2)", () => {
     it("pushes two pages on a rapid double click with push", async () => {
-        const onStateChange = createStateSpy();
-        await renderStack({ container: { onStateChange } });
+        const stateLog = createStateLog();
+        await renderStack({ container: { onStateChange: stateLog.record } });
         await doubleClickButton("Push details");
         await screen.findByText("Details 1");
-        expectRouteNames(onStateChange, ["Home", "Details", "Details"]);
+        expectRouteNames(stateLog, ["Home", "Details", "Details"]);
         await clickButton("Back");
         await screen.findByText("Details 1");
         await clickButton("Back");
@@ -237,6 +229,23 @@ describe("stack - edge cases (2)", () => {
 });
 
 describe("stack - closing page", () => {
+    it("keeps the latest header while the page animates away", async () => {
+        const { rerender } = await renderStack({ isAnimated: true, details: { headerTitle: "Original Header" } });
+        await clickButton("Go to details");
+        await waitFor(() => {
+            expectHidden("Home Content");
+        });
+        await rerender(buildStack({ isAnimated: true, details: { headerTitle: "Updated Header" } }));
+        await screen.findByText("Updated Header");
+        await clickButton("Go back");
+        expectVisible("Updated Header");
+        expectHidden("Original Header");
+        await waitFor(() => {
+            expectHidden("Updated Header");
+        });
+        expectVisible("Home Content");
+    });
+
     it("shows the outgoing page's latest params while it animates away", async () => {
         await renderStack({ isAnimated: true });
         await clickButton("Go to details");

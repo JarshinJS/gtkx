@@ -9,6 +9,7 @@ import {
     t,
     wrapHandle,
 } from "@gtkx/runtime";
+import { readCountedArray, releaseHandle } from "@gtkx/runtime/internal";
 import type {
     Antialias,
     Content,
@@ -47,22 +48,21 @@ import {
     FONT_OPTIONS_T,
     GLYPH_T,
     MATRIX_T,
+    PATH_FULL_T,
     PATH_T,
     PATTERN_FULL_T,
     PATTERN_T,
     RECTANGLE_LIST_T,
     SCALED_FONT_T,
-    SURFACE_ACCESS_T,
     SURFACE_T,
     TEXT_CLUSTER_T,
     TEXT_EXTENTS_T,
 } from "./lib.js";
 import { allocMatrix, Matrix } from "./matrix.js";
-import { parsePath } from "./path.js";
+import { Path, wrapPath } from "./path.js";
 import { Pattern } from "./pattern.js";
 import { ScaledFont } from "./scaled-font.js";
 import { checkStatus } from "./status.js";
-import { assertContextCanDraw, assertPatternCanBeSource } from "./surface-access.js";
 import { Surface } from "./surface.js";
 import {
     allocClusterBuffer,
@@ -77,14 +77,13 @@ const CONTEXT_TYPE = cairoGType("cairo_gobject_context_get_type");
 const RECTANGLE_SIZE = 32;
 const RECTANGLE_LIST_COUNT_OFFSET = 16;
 const DOUBLE = t.fieldAt(t.float64);
-const RECTANGLE_LIST_COUNT = t.field(t.int32, RECTANGLE_LIST_COUNT_OFFSET);
 const RECTANGLE_LIST_DATA_OFFSET = 8;
 const POINT_ARGS = [CONTEXT_T, t.float64, t.float64];
 const EXTENTS_ARGS = [CONTEXT_T, t.ref(t.float64), t.ref(t.float64), t.ref(t.float64), t.ref(t.float64)];
 const COORD_ARGS = [CONTEXT_T, t.ref(t.float64), t.ref(t.float64)];
 const CURVE_ARGS = [CONTEXT_T, t.float64, t.float64, t.float64, t.float64, t.float64, t.float64];
 const ARC_ARGS = [CONTEXT_T, t.float64, t.float64, t.float64, t.float64, t.float64];
-const cairoCreate = bindCairo("cairo_create", [SURFACE_ACCESS_T], CONTEXT_FULL_T);
+const cairoCreate = bindCairo("cairo_create", [SURFACE_T], CONTEXT_FULL_T);
 const cairoMoveTo = bindCairo("cairo_move_to", POINT_ARGS, t.void);
 const cairoLineTo = bindCairo("cairo_line_to", POINT_ARGS, t.void);
 const cairoRelMoveTo = bindCairo("cairo_rel_move_to", POINT_ARGS, t.void);
@@ -140,14 +139,14 @@ const cairoGetOperator = bindCairo("cairo_get_operator", [CONTEXT_T], t.int32);
 
 const cairoSelectFontFace = bindCairo(
     "cairo_select_font_face",
-    [CONTEXT_T, t.string("full"), t.int32, t.int32],
+    [CONTEXT_T, t.string("borrowed"), t.int32, t.int32],
     t.void,
 );
 
 const cairoSetFontSize = bindCairo("cairo_set_font_size", [CONTEXT_T, t.float64], t.void);
-const cairoShowText = bindCairo("cairo_show_text", [CONTEXT_T, t.string("full")], t.void);
-const cairoTextPath = bindCairo("cairo_text_path", [CONTEXT_T, t.string("full")], t.void);
-const cairoTextExtents = bindCairo("cairo_text_extents", [CONTEXT_T, t.string("full"), TEXT_EXTENTS_T], t.void);
+const cairoShowText = bindCairo("cairo_show_text", [CONTEXT_T, t.string("borrowed")], t.void);
+const cairoTextPath = bindCairo("cairo_text_path", [CONTEXT_T, t.string("borrowed")], t.void);
+const cairoTextExtents = bindCairo("cairo_text_extents", [CONTEXT_T, t.string("borrowed"), TEXT_EXTENTS_T], t.void);
 const cairoFontExtents = bindCairo("cairo_font_extents", [CONTEXT_T, FONT_EXTENTS_T], t.void);
 const cairoSetFontOptions = bindCairo("cairo_set_font_options", [CONTEXT_T, FONT_OPTIONS_T], t.void);
 const cairoGetFontOptions = bindCairo("cairo_get_font_options", [CONTEXT_T, FONT_OPTIONS_T], t.void);
@@ -159,7 +158,7 @@ const cairoGetTarget = bindCairo("cairo_get_target", [CONTEXT_T], SURFACE_T);
 
 const cairoSetSourceSurface = bindCairo(
     "cairo_set_source_surface",
-    [CONTEXT_T, SURFACE_ACCESS_T, t.float64, t.float64],
+    [CONTEXT_T, SURFACE_T, t.float64, t.float64],
     t.void,
 );
 
@@ -175,13 +174,7 @@ const cairoInFill = bindCairo("cairo_in_fill", POINT_ARGS, t.boolean);
 const cairoInClip = bindCairo("cairo_in_clip", POINT_ARGS, t.boolean);
 const cairoCopyClipRectangleList = bindCairo("cairo_copy_clip_rectangle_list", [CONTEXT_T], RECTANGLE_LIST_T);
 const cairoMask = bindCairo("cairo_mask", [CONTEXT_T, PATTERN_T], t.void);
-
-const cairoMaskSurface = bindCairo(
-    "cairo_mask_surface",
-    [CONTEXT_T, SURFACE_ACCESS_T, t.float64, t.float64],
-    t.void,
-);
-
+const cairoMaskSurface = bindCairo("cairo_mask_surface", [CONTEXT_T, SURFACE_T, t.float64, t.float64], t.void);
 const cairoSetMatrix = bindCairo("cairo_set_matrix", [CONTEXT_T, MATRIX_T], t.void);
 const cairoGetMatrix = bindCairo("cairo_get_matrix", [CONTEXT_T, MATRIX_T], t.void);
 const cairoTransform = bindCairo("cairo_transform", [CONTEXT_T, MATRIX_T], t.void);
@@ -206,14 +199,15 @@ const cairoGetScaledFont = bindCairo("cairo_get_scaled_font", [CONTEXT_T], SCALE
 const cairoShowGlyphs = bindCairo("cairo_show_glyphs", [CONTEXT_T, GLYPH_T, t.int32], t.void);
 const cairoGlyphPath = bindCairo("cairo_glyph_path", [CONTEXT_T, GLYPH_T, t.int32], t.void);
 const cairoGlyphExtents = bindCairo("cairo_glyph_extents", [CONTEXT_T, GLYPH_T, t.int32, TEXT_EXTENTS_T], t.void);
-const cairoCopyPath = bindCairo("cairo_copy_path", [CONTEXT_T], PATH_T);
-const cairoCopyPathFlat = bindCairo("cairo_copy_path_flat", [CONTEXT_T], PATH_T);
-const cairoTagBegin = bindCairo("cairo_tag_begin", [CONTEXT_T, t.string("full"), t.string("full")], t.void);
-const cairoTagEnd = bindCairo("cairo_tag_end", [CONTEXT_T, t.string("full")], t.void);
+const cairoCopyPath = bindCairo("cairo_copy_path", [CONTEXT_T], PATH_FULL_T);
+const cairoCopyPathFlat = bindCairo("cairo_copy_path_flat", [CONTEXT_T], PATH_FULL_T);
+const cairoAppendPath = bindCairo("cairo_append_path", [CONTEXT_T, PATH_T], t.void);
+const cairoTagBegin = bindCairo("cairo_tag_begin", [CONTEXT_T, t.string("borrowed"), t.string("borrowed")], t.void);
+const cairoTagEnd = bindCairo("cairo_tag_end", [CONTEXT_T, t.string("borrowed")], t.void);
 
 const cairoShowTextGlyphs = bindCairo(
     "cairo_show_text_glyphs",
-    [CONTEXT_T, t.string("full"), t.int32, GLYPH_T, t.int32, TEXT_CLUSTER_T, t.int32, t.int32],
+    [CONTEXT_T, t.string("borrowed"), t.int32, GLYPH_T, t.int32, TEXT_CLUSTER_T, t.int32, t.int32],
     t.void,
 );
 
@@ -225,13 +219,6 @@ const readExtents = (handle: ExternalObject<Handle>, boundFn: BoundFunction): Ex
     boundFn(handle, x1Ref, y1Ref, x2Ref, y2Ref);
 
     return { x1: x1Ref.value, y1: y1Ref.value, x2: x2Ref.value, y2: y2Ref.value };
-};
-
-const drawingHandle = (context: Context): ExternalObject<Handle> => {
-    const handle = getHandle(context);
-    assertContextCanDraw(handle);
-
-    return handle;
 };
 
 const transformCoords = (
@@ -268,19 +255,15 @@ const readRectangle = (rects: ExternalObject<Handle>, base: number): RectangleDa
 });
 
 const readRectangleList = (listHandle: ExternalObject<Handle>): RectangleData[] => {
-    const count = RECTANGLE_LIST_COUNT.read(listHandle) as number;
-
-    if (count === 0) {
-        return [];
-    }
-
-    const rects = read(
+    checkStatus(read(listHandle, t.int32, 0) as Status, "clip rectangle list");
+    const { length, data } = readCountedArray(
         listHandle,
-        t.struct("borrowed", { size: count * RECTANGLE_SIZE }),
         RECTANGLE_LIST_DATA_OFFSET,
-    ) as ExternalObject<Handle>;
+        RECTANGLE_LIST_COUNT_OFFSET,
+        RECTANGLE_SIZE,
+    );
 
-    return Array.from({ length: count }, (_, index) => readRectangle(rects, index * RECTANGLE_SIZE));
+    return Array.from({ length }, (_, index) => readRectangle(data, index * RECTANGLE_SIZE));
 };
 
 const appendSegment = (ctx: Context, segment: PathData): void => {
@@ -311,7 +294,7 @@ const appendSegment = (ctx: Context, segment: PathData): void => {
  * path, source, transformation, clip and font state for one target surface. GTK hands one to draw callbacks
  * and snapshots, and `new Context(surface)` creates one for offscreen drawing.
  */
-class Context {
+class Context implements Disposable {
     static {
         registerWrapperClass(this, CONTEXT_TYPE);
     }
@@ -329,6 +312,30 @@ class Context {
         const handle = cairoCreate(getHandle(target)) as ExternalObject<Handle>;
         checkStatus(cairoStatus(handle) as Status, "context");
         setHandle(this, handle);
+    }
+
+    /**
+     * Drops this context's reference to its `cairo_t` now instead of when the garbage collector
+     * reclaims the wrapper, as `cairo_destroy` does in C. Release a context the app obtains itself,
+     * such as one from `Gtk.Snapshot.appendCairo` or `Context.create` on a long-lived surface, once
+     * drawing is done: until then the context keeps its target alive, and Cairo copies a backing
+     * surface into each recording that still holds it when the app draws into it again.
+     *
+     * A `using` declaration calls this when its block exits:
+     *
+     * ```ts
+     * using cr = snapshot.appendCairo(bounds);
+     * cr.setSourceSurface(surface, 0, 0);
+     * cr.paint();
+     * ```
+     *
+     * Every later call on the context throws. Calling it again does nothing, and on the context a
+     * draw callback receives it only ends that context early, because GTKX releases it when the
+     * callback returns anyway. If a native call is still drawing with the context, for example when
+     * it is released in a callback that call invoked, the release throws and leaves the context usable.
+     */
+    [Symbol.dispose](): void {
+        releaseHandle(getHandle(this));
     }
 
     /** Begins a new sub-path at `(x, y)`, which becomes the current point. */
@@ -393,32 +400,32 @@ class Context {
 
     /** Strokes the current path with the current line settings and clears it. */
     stroke(): void {
-        cairoStroke(drawingHandle(this));
+        cairoStroke(getHandle(this));
     }
 
     /** Strokes the current path and keeps it. */
     strokePreserve(): void {
-        cairoStrokePreserve(drawingHandle(this));
+        cairoStrokePreserve(getHandle(this));
     }
 
     /** Fills the current path with the current fill rule and clears it. */
     fill(): void {
-        cairoFill(drawingHandle(this));
+        cairoFill(getHandle(this));
     }
 
     /** Fills the current path and keeps it. */
     fillPreserve(): void {
-        cairoFillPreserve(drawingHandle(this));
+        cairoFillPreserve(getHandle(this));
     }
 
     /** Paints the current source everywhere inside the clip. */
     paint(): void {
-        cairoPaint(drawingHandle(this));
+        cairoPaint(getHandle(this));
     }
 
     /** Paints the current source everywhere inside the clip, faded by `alpha`. */
     paintWithAlpha(alpha: number): void {
-        cairoPaintWithAlpha(drawingHandle(this), alpha);
+        cairoPaintWithAlpha(getHandle(this), alpha);
     }
 
     /** Intersects the clip with the current path and clears the path. */
@@ -448,9 +455,7 @@ class Context {
 
     /** Sets the source pattern drawing operations paint with. */
     setSource(pattern: Pattern): void {
-        const patternHandle = getHandle(pattern);
-        assertPatternCanBeSource(patternHandle);
-        cairoSetSource(getHandle(this), patternHandle);
+        cairoSetSource(getHandle(this), getHandle(pattern));
     }
 
     /** Sets the width of stroked lines in user space. */
@@ -585,7 +590,7 @@ class Context {
 
     /** Draws `text` with the current font at the current point. */
     showText(text: string): void {
-        cairoShowText(drawingHandle(this), text);
+        cairoShowText(getHandle(this), text);
     }
 
     /** Adds the outlines of `text` to the current path. */
@@ -634,15 +639,18 @@ class Context {
 
     /** Emits the current page and clears it, on surfaces that support pages. */
     showPage(): void {
-        cairoShowPage(drawingHandle(this));
+        cairoShowPage(getHandle(this));
     }
 
     /** Emits the current page without clearing it, on surfaces that support pages. */
     copyPage(): void {
-        cairoCopyPage(drawingHandle(this));
+        cairoCopyPage(getHandle(this));
     }
 
-    /** Returns the surface the context was created for, wrapped as its concrete class. */
+    /**
+     * Returns the surface the context was created for, wrapped as its concrete class. Check
+     * `surface instanceof ImageSurface` before reading image pixels from it.
+     */
     getTarget(): Surface {
         return wrapHandle(cairoGetTarget(getHandle(this)) as ExternalObject<Handle>, Surface);
     }
@@ -717,14 +725,12 @@ class Context {
 
     /** Paints the current source using the alpha channel of `pattern` as a mask. */
     mask(pattern: Pattern): void {
-        const patternHandle = getHandle(pattern);
-        assertPatternCanBeSource(patternHandle);
-        cairoMask(drawingHandle(this), patternHandle);
+        cairoMask(getHandle(this), getHandle(pattern));
     }
 
     /** Paints the current source using the alpha channel of `surface`, placed at `(x, y)`, as a mask. */
     maskSurface(surface: Surface, x: number, y: number): void {
-        cairoMaskSurface(drawingHandle(this), getHandle(surface), x, y);
+        cairoMaskSurface(getHandle(this), getHandle(surface), x, y);
     }
 
     /** Replaces the transformation from user space to device space. */
@@ -790,22 +796,22 @@ class Context {
 
     /** Redirects drawing to an intermediate surface until `popGroup` or `popGroupToSource`. */
     pushGroup(): void {
-        cairoPushGroup(drawingHandle(this));
+        cairoPushGroup(getHandle(this));
     }
 
     /** Redirects drawing to an intermediate surface of the given content. */
     pushGroupWithContent(content: Content): void {
-        cairoPushGroupWithContent(drawingHandle(this), content);
+        cairoPushGroupWithContent(getHandle(this), content);
     }
 
     /** Ends the current group and returns what was drawn into it as a pattern. */
     popGroup(): Pattern {
-        return wrapHandle(cairoPopGroup(drawingHandle(this)) as ExternalObject<Handle>, Pattern);
+        return wrapHandle(cairoPopGroup(getHandle(this)) as ExternalObject<Handle>, Pattern);
     }
 
     /** Ends the current group and installs what was drawn into it as the source. */
     popGroupToSource(): void {
-        cairoPopGroupToSource(drawingHandle(this));
+        cairoPopGroupToSource(getHandle(this));
     }
 
     /** Returns the surface drawing currently goes to: the group surface inside a group, else the target. */
@@ -848,7 +854,7 @@ class Context {
 
     /** Draws positioned glyphs with the current font. */
     showGlyphs(glyphs: CairoGlyph[]): void {
-        cairoShowGlyphs(drawingHandle(this), allocGlyphBuffer(glyphs), glyphs.length);
+        cairoShowGlyphs(getHandle(this), allocGlyphBuffer(glyphs), glyphs.length);
     }
 
     /** Adds the outlines of positioned glyphs to the current path. */
@@ -864,31 +870,53 @@ class Context {
         return readTextExtents(extents);
     }
 
-    /** Returns a copy of the current path as segments. */
-    copyPath(): PathData[] {
-        return parsePath(cairoCopyPath(getHandle(this)) as ExternalObject<Handle>);
+    /**
+     * Returns a copy of the current path, which `appendPath` and bindings such as `Gsk.PathBuilder.addCairoPath`
+     * accept as is; `toData()` reads its segments.
+     */
+    copyPath(): Path {
+        return wrapPath(cairoCopyPath(getHandle(this)) as ExternalObject<Handle>);
     }
 
-    /** Returns a copy of the current path with curves flattened into line segments. */
-    copyPathFlat(): PathData[] {
-        return parsePath(cairoCopyPathFlat(getHandle(this)) as ExternalObject<Handle>);
+    /**
+     * Returns a copy of the current path with curves flattened into line segments, which `appendPath` and bindings
+     * such as `Gsk.PathBuilder.addCairoPath` accept as is. This turns text into a `GskPath`, for example:
+     *
+     * ```ts
+     * import * as Gsk from "@gtkx/gi/gsk";
+     * import * as PangoCairo from "@gtkx/gi/pangocairo";
+     *
+     * PangoCairo.layoutPath(cr, layout);
+     * const builder = Gsk.PathBuilder.new();
+     * builder.addCairoPath(cr.copyPathFlat());
+     * const textPath = builder.toPath();
+     * ```
+     */
+    copyPathFlat(): Path {
+        return wrapPath(cairoCopyPathFlat(getHandle(this)) as ExternalObject<Handle>);
     }
 
-    /** Appends segments, as returned by `copyPath`, to the current path. */
-    appendPath(data: PathData[]): void {
-        for (const segment of data) {
+    /** Appends a path returned by `copyPath`, or its segments, to the current path. */
+    appendPath(path: Path | PathData[]): void {
+        if (path instanceof Path) {
+            cairoAppendPath(getHandle(this), getHandle(path));
+
+            return;
+        }
+
+        for (const segment of path) {
             appendSegment(this, segment);
         }
     }
 
     /** Opens a tagged structure, such as a link or a destination, on surfaces that record tags. */
     tagBegin(tagName: string, attributes: string): void {
-        cairoTagBegin(drawingHandle(this), tagName, attributes);
+        cairoTagBegin(getHandle(this), tagName, attributes);
     }
 
     /** Closes the tagged structure opened by the matching `tagBegin`. */
     tagEnd(tagName: string): void {
-        cairoTagEnd(drawingHandle(this), tagName);
+        cairoTagEnd(getHandle(this), tagName);
     }
 
     /** Draws glyphs together with the text and clusters they came from, so the backend can keep the text. */
@@ -902,7 +930,7 @@ class Context {
         const clusterBuffer = allocClusterBuffer(clusters);
 
         cairoShowTextGlyphs(
-            drawingHandle(this),
+            getHandle(this),
             text,
             -1,
             glyphBuffer,

@@ -1,14 +1,13 @@
 {
-    "entryPoints": [
-        "./dist/index.d.ts",
-        "./dist/config.d.ts"
-    ],
+    "entryPoints": ["./src/index.ts", "./src/config.ts"],
     "intentionallyNotExported": [
         "Container",
+        "ProjectElementConfig",
+        "SettingInput",
+        "SettingKind",
         "SettingValue",
-        "SettingsSchema",
         "SettingsSchemaKeys",
-        "TypedSignalHandler",
+        "SettingsSchemaValues",
         "UseBindSettingOptions",
         "UseSignalOptions"
     ]

@@ -1,16 +1,19 @@
 {
     "name": "@gtkx/runtime",
-    "version": "1.3.0",
-    "description": "FFI runtime for the generated GTK bindings: types, GValues, signals.",
+    "version": "2.1.0",
+    "description": "Runtime for generated GTK and GObject Introspection bindings in GTKX.",
     "keywords": [
         "gtkx",
         "gtk",
         "gtk4",
+        "adwaita",
+        "gnome",
         "ffi",
         "bindings",
         "typescript",
         "linux",
-        "desktop"
+        "desktop",
+        "gobject-introspection"
     ],
     "homepage": "https://gtkx.dev",
     "bugs": {
@@ -24,17 +27,26 @@
     "license": "MPL-2.0",
     "author": "Eugenio Depalo <eugeniodepalo@gmail.com>",
     "type": "module",
-    "sideEffects": true,
+    "sideEffects": [
+        "./src/native.ts",
+        "./dist/native.js",
+        "./src/exit-hook.ts",
+        "./dist/exit-hook.js",
+        "./src/index.ts",
+        "./dist/index.js"
+    ],
     "exports": {
         "./package.json": "./package.json",
         ".": {
-            "source": "./src/index.ts",
             "types": "./dist/index.d.ts",
+            "import": "./dist/index.js",
+            "require": null,
             "default": "./dist/index.js"
         },
         "./internal": {
-            "source": "./src/internal.ts",
             "types": "./dist/internal.d.ts",
+            "import": "./dist/internal.js",
+            "require": null,
             "default": "./dist/internal.js"
         }
     },
@@ -44,26 +56,13 @@
         "!**/*.tsbuildinfo"
     ],
     "scripts": {
-        "release": "tsx ../../scripts/release-package.ts"
-    },
-    "nx": {
-        "targets": {
-            "lint": {
-                "options": {
-                    "cwd": ".",
-                    "command": "eslint {projectRoot}"
-                }
-            }
-        }
+        "release": "node ../../scripts/release/publish-package.ts"
     },
     "engines": {
-        "node": ">=24"
+        "node": ">=26.7.0"
     },
     "dependencies": {
         "@gtkx/native": "workspace:*",
         "@gtkx/utils": "workspace:*"
-    },
-    "devDependencies": {
-        "@gtkx/vitest": "workspace:*"
     }
 }

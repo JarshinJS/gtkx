@@ -2,11 +2,10 @@ use std::ffi::c_char;
 pub(super) use std::ffi::c_void;
 
 pub(super) use napi::bindgen_prelude::*;
-pub(super) use napi::{Env, ValueType};
+pub(super) use napi::{Env, Status, ValueType};
 
-pub(super) use super::{
-    Decoder, Encoder, IntegerBacked, Ownership, PtrWriter, ReadCtx, ReadSource, SlotInit,
-};
+pub(super) use super::{Decoder, Encoder, Ownership, PtrWriter, ReadCtx, ReadSource, SlotInit};
+use crate::handle::Handle;
 use crate::host::error_reporter::ReportErr as _;
 pub(super) use crate::{ffi, value};
 
@@ -16,6 +15,34 @@ macro_rules! bail_expected {
     };
 }
 pub(super) use bail_expected;
+
+pub(super) fn reject_callback_return(env: Env, error: &anyhow::Error) {
+    crate::host::callback_error::CallbackErrorScope::deliver(
+        env,
+        Error::new(Status::InvalidArg, error.to_string()),
+    );
+}
+
+fn callback_exception_pending() -> bool {
+    if crate::host::callback_error::CallbackErrorScope::has_error() {
+        return true;
+    }
+    crate::host::node_env::try_env().is_some_and(|env| {
+        let mut pending = false;
+        let status = unsafe { sys::napi_is_exception_pending(env.raw(), &raw mut pending) };
+        status == sys::Status::napi_ok && pending
+    })
+}
+
+pub(super) fn callback_acquisition<T>(
+    result: anyhow::Result<T>,
+    context: &'static str,
+) -> Option<T> {
+    if result.is_err() && callback_exception_pending() {
+        return None;
+    }
+    result.report_err(context)
+}
 
 macro_rules! reject_return_codec {
     ($kind:expr) => {
@@ -46,49 +73,41 @@ macro_rules! read_value_non_null {
 }
 pub(super) use read_value_non_null;
 
-macro_rules! write_container_value_to_ptr {
-    ($noun:literal, $label:literal, $release:expr) => {
-        fn write_value_to_ptr(
-            &self,
-            env: &::napi::Env,
-            slot: $crate::ffi::Slot,
-            value: ::napi::bindgen_prelude::Unknown<'_>,
-            init: $crate::ffi::codec::SlotInit,
-        ) -> ::anyhow::Result<::std::option::Option<$crate::ffi::PendingTransfer>> {
-            ::anyhow::ensure!(
-                self.ownership.is_full(),
-                ::std::concat!(
-                    "A transfer-none ",
-                    $noun,
-                    " cannot be written through a pointer: nothing would own the container"
-                )
-            );
-
-            let container = $crate::ffi::codec::prelude::encode_and_leak_container(
-                &::std::result::Result::Ok(value),
-                $label,
-                |value| $crate::ffi::codec::Encoder::encode(self, env, value),
-            );
-
-            if !init.is_initialized() {
-                unsafe { slot.store(container) };
-
-                return ::std::result::Result::Ok(::std::option::Option::None);
-            }
-
-            let previous = unsafe { slot.swap(container) };
-
-            if !previous.is_null() {
-                let release: fn(&Self) -> $crate::ffi::ReleaseKind = $release;
-
-                $crate::ffi::PendingTransfer::new(previous, release(self)).release_now();
-            }
-
-            ::std::result::Result::Ok(::std::option::Option::None)
-        }
+pub(super) fn write_container_value<'e, R>(
+    slot: ffi::Slot,
+    value: Unknown<'e>,
+    init: SlotInit,
+    ownership: Ownership,
+    context: &str,
+    encode: impl FnOnce(Unknown<'e>) -> anyhow::Result<ffi::Stash>,
+    prepare_release: impl FnOnce() -> anyhow::Result<R>,
+) -> anyhow::Result<Option<ffi::PendingTransfer>>
+where
+    R: FnOnce(*mut c_void),
+{
+    anyhow::ensure!(
+        ownership.is_full(),
+        "{context}: a transfer-none container cannot be written through a pointer"
+    );
+    let release = if init.is_initialized() && !unsafe { slot.load() }.is_null() {
+        Some(prepare_release()?)
+    } else {
+        None
     };
+    let encoded = encode(value)?;
+    let container = transfer_container(encoded, context)?;
+
+    if !init.is_initialized() {
+        unsafe { slot.store(container) };
+        return Ok(None);
+    }
+
+    let previous = unsafe { slot.swap(container) };
+    if let Some(release) = release {
+        release(previous);
+    }
+    Ok(None)
 }
-pub(super) use write_container_value_to_ptr;
 
 macro_rules! write_return_transferred {
     ($label:expr) => {
@@ -99,7 +118,7 @@ macro_rules! write_return_transferred {
             value: &::std::result::Result<::napi::bindgen_prelude::Unknown<'_>, ()>,
         ) {
             self.write_return_with_ownership(env, ret, value, self.ownership, |ptr| {
-                $crate::host::error_reporter::ReportErr::report_err(
+                $crate::ffi::codec::prelude::callback_acquisition(
                     unsafe { self.ref_for_transfer(ptr) },
                     $label,
                 )
@@ -145,8 +164,9 @@ pub(super) fn write_object_ptr(
     slot: ffi::Slot,
     value: Unknown<'_>,
     label: &str,
+    check: impl FnOnce(&Handle) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<ffi::PendingTransfer>> {
-    let object_ptr = value::handle_ptr(value, label)?;
+    let object_ptr = value::handle_ptr_checked(value, label, check)?;
     unsafe { slot.store(object_ptr) };
     Ok(None)
 }
@@ -166,17 +186,19 @@ pub(super) fn write_return_object_ptr<F>(
     unsafe { ret.store(owned) };
 }
 
-pub(super) fn store_acquired_slot<A>(
+pub(super) fn store_acquired_slot<A, C>(
     slot: ffi::Slot,
     value: Unknown<'_>,
     label: &str,
+    check: C,
     acquire: A,
     release: Option<ffi::ReleaseKind>,
 ) -> anyhow::Result<Option<ffi::PendingTransfer>>
 where
     A: FnOnce(*mut c_void) -> *mut c_void,
+    C: FnOnce(&Handle) -> anyhow::Result<()>,
 {
-    let new_ptr = value::handle_ptr(value, label)?;
+    let new_ptr = value::handle_ptr_checked(value, label, check)?;
     let owned = if new_ptr.is_null() {
         new_ptr
     } else {
@@ -190,19 +212,21 @@ where
     Ok(release.map(|release| ffi::PendingTransfer::new(owned, release)))
 }
 
-pub(super) fn swap_owned_slot<A, R>(
+pub(super) fn swap_owned_slot<A, R, C>(
     slot: ffi::Slot,
     value: Unknown<'_>,
     init: SlotInit,
     label: &str,
+    check: C,
     acquire: A,
     release: R,
 ) -> anyhow::Result<Option<ffi::PendingTransfer>>
 where
     A: FnOnce(*mut c_void) -> *mut c_void,
     R: FnOnce(*mut c_void),
+    C: FnOnce(&Handle) -> anyhow::Result<()>,
 {
-    let new_ptr = value::handle_ptr(value, label)?;
+    let new_ptr = value::handle_ptr_checked(value, label, check)?;
     let owned = if new_ptr.is_null() {
         new_ptr
     } else {
@@ -221,10 +245,16 @@ where
 
 fn aliases_stash_backing(stash: &ffi::Stash) -> bool {
     let ffi::Stash::Storage(storage) = stash else {
-        return true;
+        return false;
     };
     match storage.data() {
-        ffi::StashData::Unit | ffi::StashData::ObjectArray(_, _) => false,
+        ffi::StashData::Unit => false,
+        ffi::StashData::ObjectArray(_, pointers) => !pointers.is_empty(),
+        ffi::StashData::NestedArray(items, pointers) => {
+            !pointers.is_empty() || items.iter().any(aliases_stash_backing)
+        }
+        ffi::StashData::GArray(array) => array.should_free,
+        ffi::StashData::GPtrArray(array) => array.should_free,
         ffi::StashData::List(list) => matches!(
             &list.payload,
             ffi::ListPayload::Strings {
@@ -247,20 +277,20 @@ where
     let Ok(unknown) = value else {
         return std::ptr::null_mut();
     };
-    if !unknown.is_array().unwrap_or(false) {
-        return std::ptr::null_mut();
-    }
-    let Some(stash) = encode(*unknown).report_err(context) else {
-        return std::ptr::null_mut();
-    };
-    let Some(container) = stash.as_ptr(context).report_err(context) else {
-        return std::ptr::null_mut();
-    };
+    callback_acquisition(
+        encode(*unknown).and_then(|stash| transfer_container(stash, context)),
+        context,
+    )
+    .unwrap_or(std::ptr::null_mut())
+}
+
+pub(super) fn transfer_container(stash: ffi::Stash, context: &str) -> anyhow::Result<*mut c_void> {
+    let container = stash.as_ptr(context)?;
     stash.disarm_pending_transfer();
     if aliases_stash_backing(&stash) {
         std::mem::forget(stash);
     }
-    container
+    Ok(container)
 }
 
 pub(super) fn owned_view_storage(view: &value::TypedView) -> ffi::StashStorage {
@@ -277,6 +307,30 @@ pub(super) fn owned_view_storage(view: &value::TypedView) -> ffi::StashStorage {
         value::ViewKind::Float64 => view.to_vec::<f64>().into(),
         value::ViewKind::BigInt64 => view.to_vec::<i64>().into(),
         value::ViewKind::BigUint64 => view.to_vec::<u64>().into(),
+    }
+}
+
+fn terminated<T: Copy + Default>(mut values: Vec<T>) -> Vec<T> {
+    values.push(T::default());
+    values
+}
+
+/// Copies a view into storage of this side's own, with one zero element appended, for a callee
+/// that walks a length-bounded array to its terminator instead of trusting the count.
+pub(super) fn terminated_view_storage(view: &value::TypedView) -> ffi::StashStorage {
+    match view.kind() {
+        value::ViewKind::Int8 => terminated(view.to_vec::<i8>()).into(),
+        value::ViewKind::Uint8 | value::ViewKind::Uint8Clamped | value::ViewKind::DataView => {
+            terminated(view.to_vec::<u8>()).into()
+        }
+        value::ViewKind::Int16 => terminated(view.to_vec::<i16>()).into(),
+        value::ViewKind::Uint16 => terminated(view.to_vec::<u16>()).into(),
+        value::ViewKind::Int32 => terminated(view.to_vec::<i32>()).into(),
+        value::ViewKind::Uint32 => terminated(view.to_vec::<u32>()).into(),
+        value::ViewKind::Float32 => terminated(view.to_vec::<f32>()).into(),
+        value::ViewKind::Float64 => terminated(view.to_vec::<f64>()).into(),
+        value::ViewKind::BigInt64 => terminated(view.to_vec::<i64>()).into(),
+        value::ViewKind::BigUint64 => terminated(view.to_vec::<u64>()).into(),
     }
 }
 

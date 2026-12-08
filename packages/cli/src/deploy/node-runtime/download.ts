@@ -29,8 +29,16 @@ const extractNode = (archive: string, dir: string, version: string, arch: string
 
     runCliTool({
         tool: "tar",
-        args: ["-xJf", archive, "-C", dir, "--strip-components", STRIP_COMPONENTS,
-            `${release}/${NODE_PATH}`, `${release}/${LICENSE_FILENAME}`],
+        args: [
+            "-xJf",
+            archive,
+            "-C",
+            dir,
+            "--strip-components",
+            STRIP_COMPONENTS,
+            `${release}/${NODE_PATH}`,
+            `${release}/${LICENSE_FILENAME}`,
+        ],
         target: `Node.js ${version}`,
     });
 };
@@ -44,8 +52,8 @@ const downloadNode = async (version: string, arch: string, destDir: string): Pro
         url: `${DIST_BASE_URL}/v${version}/${assetName}`,
         dest: join(dir, assetName),
         label: `Node.js ${version} for linux-${arch}`,
-        sha256: await cachedDigest(request),
-        freshSha256: () => publishedDigest(request),
+        digest: await cachedDigest(request),
+        freshDigest: () => publishedDigest(request),
     });
 
     mkdirSync(destDir, { recursive: true });

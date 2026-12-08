@@ -2,6 +2,7 @@ import type * as Adw from "@gtkx/gi/adw";
 import type { ParamListBase, StackNavigationState } from "@react-navigation/core";
 import type { ReactNode, RefObject } from "react";
 import { AdwNavigationPage, AdwNavigationView, AdwToolbarView } from "@gtkx/jsx/adw";
+import { useLatestRef } from "@gtkx/react/internal";
 import { useCallback, useEffect, useRef } from "react";
 import type { Describe } from "./stack-pages.js";
 import type { OptionsByKey } from "./sync-navigation-stack.js";
@@ -11,14 +12,12 @@ import type {
     StackNavigationConfig,
     StackNavigationEventMap,
     StackNavigationHelpers,
-    StackNavigationOptions,
 } from "./types.js";
 import { HeaderBar } from "../shared/header-bar.js";
 import { useStackPages } from "./stack-pages.js";
 import { reconcilePoppedStack, syncNavigationStack } from "./sync-navigation-stack.js";
 
 type ViewRef = RefObject<Adw.NavigationView | null>;
-type MutableOptions = Record<string, StackNavigationOptions>;
 
 type StackViewProps = StackNavigationConfig & {
     state: StackNavigationState<ParamListBase>;
@@ -49,28 +48,6 @@ const previousDescriptor = (
     return previousKey === undefined ? undefined : descriptors[previousKey];
 };
 
-const useLatest = <T,>(value: T): RefObject<T> => {
-    const ref = useRef(value);
-
-    useEffect(() => {
-        ref.current = value;
-    }, [value]);
-
-    return ref;
-};
-
-const useTrackedOptions = (descriptors: StackDescriptorMap): RefObject<MutableOptions> => {
-    const optionsRef = useRef<MutableOptions>({});
-
-    useEffect(() => {
-        for (const [key, descriptor] of Object.entries(descriptors)) {
-            optionsRef.current[key] = descriptor.options;
-        }
-    }, [descriptors]);
-
-    return optionsRef;
-};
-
 const useStackSync = (
     viewRef: ViewRef,
     state: StackNavigationState<ParamListBase>,
@@ -98,7 +75,7 @@ const usePoppedHandler = (
     options: RefObject<OptionsByKey>,
     offset: number,
 ): (() => void) => {
-    const navigationRef = useLatest(navigation);
+    const navigationRef = useLatestRef(navigation);
     const isScheduledRef = useRef(false);
 
     return useCallback(() => {
@@ -128,11 +105,14 @@ const StackPageContent = ({ descriptor, previous }: Omit<StackPageProps, "naviga
 
     const back = previous === undefined ? undefined : { title: previous.options.title ?? previous.route.name };
 
-    const topBar = options.header === undefined
-        ? <HeaderBar options={options} showBackButton={options.headerBackVisible ?? true} />
-        : <>{options.header({ route, navigation, options, back })}</>;
+    const topBar =
+        options.header === undefined ? (
+            <HeaderBar options={options} showBackButton={options.headerBackVisible ?? true} />
+        ) : (
+            <>{options.header({ route, navigation, options, back })}</>
+        );
 
-    return <AdwToolbarView topBar={topBar}>{descriptor.render()}</AdwToolbarView>;
+    return <AdwToolbarView top={topBar}>{descriptor.render()}</AdwToolbarView>;
 };
 
 const StackPage = ({ descriptor, previous, navigation, onHidden }: StackPageProps): ReactNode => {
@@ -179,8 +159,8 @@ const StackPage = ({ descriptor, previous, navigation, onHidden }: StackPageProp
 const StackView = (props: StackViewProps): ReactNode => {
     const { state, navigation, descriptors, describe, popOnEscape, offset = 0 } = props;
     const viewRef = useRef<Adw.NavigationView | null>(null);
-    const options = useTrackedOptions(descriptors);
     const { pages, release } = useStackPages(state, descriptors, describe, offset);
+    const options = useLatestRef<OptionsByKey>(Object.fromEntries(pages.map((page) => [page.route.key, page.options])));
     const onPopped = usePoppedHandler(viewRef, navigation, options, offset);
     useStackSync(viewRef, state, options, offset);
 

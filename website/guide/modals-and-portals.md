@@ -1,23 +1,142 @@
 ---
 title: "Modals and Portals"
-description: "Rendering surfaces that live outside the widget tree: portals, windows, and Adwaita dialogs."
+description: "Render windows, Adwaita dialogs, and objects outside their surrounding container."
 ---
 
 # Modals and Portals
 
-Portals let a component render children into a container other than its JSX parent, while it keeps owning those children's state, props, and lifetime.
+Windows and Adwaita dialogs are JSX elements: rendering one opens it, and the app closes it by no longer rendering it. GTKX places them natively, outside the widget tree they are declared in. Use `createPortal` for other objects that belong outside their surrounding container.
+
+## Windows
+
+Window elements present themselves on mount and destroy the native window on unmount. A hidden `Activity` only hides a window, and its reveal shows the same window, though GTK closes the popovers and menus inside it and the reveal reopens only those given `visible` or `active` under [`future.v3ControlledRestore`](/guide/controlled-props#windows-popovers-and-menus). Render a secondary window conditionally, and handle `onCloseRequest` by clearing the state that rendered it:
+
+```tsx
+import {
+    AdwApplicationWindow,
+    AdwHeaderBar,
+    AdwToolbarView,
+} from "@gtkx/jsx/adw";
+
+const MirrorWindow = ({
+    open,
+    onClose,
+}: {
+    open: boolean;
+    onClose: () => void;
+}) =>
+    open ? (
+        <AdwApplicationWindow
+            title="Mirror"
+            defaultWidth={400}
+            defaultHeight={300}
+            onCloseRequest={() => {
+                onClose();
+                return true;
+            }}
+        >
+            <AdwToolbarView top={<AdwHeaderBar />} />
+        </AdwApplicationWindow>
+    ) : null;
+```
+
+Returning `true` keeps the window until React unmounts it.
+
+A window that should keep its state while hidden can stay mounted and pass `visible` instead, setting it to `false` from `onCloseRequest`. It also needs `hideOnClose`, or GTK destroys it when the user closes it; with `future.v3ControlledRestore`, GTKX refuses the close instead, as described in [Controlled Props](/guide/controlled-props#windows-popovers-and-menus).
+
+`AdwApplicationWindow` registers with its nearest application element, normally `AdwApplication`, and throws without one. To associate it with another window, pass `transientFor` explicitly.
+
+<span id="finding-the-parent-window"></span>Plain `AdwWindow` and `GtkWindow` elements default `transientFor` to their nearest window ancestor.
+
+## Dialogs
+
+Adwaita dialog elements present on mount over their nearest window and close on unmount. Handle `onClosed` by clearing the state that rendered the dialog:
+
+```tsx
+import { AdwDialog } from "@gtkx/jsx/adw";
+import { GtkLabel } from "@gtkx/jsx/gtk";
+
+const Notice = ({ onClose }: { onClose: () => void }) => (
+    <AdwDialog onClosed={onClose} title="Notice">
+        <GtkLabel>Nothing to report.</GtkLabel>
+    </AdwDialog>
+);
+```
+
+Specialized dialogs keep the same lifecycle. Place their content in the supported JSX slots; for example, `AdwPreferencesDialog` takes `AdwPreferencesPage` children.
+
+Without `onClosed`, the close button and Escape do nothing and the dialog stays open, as described in [Closing](#closing). To confirm before closing, for example when there are unsaved changes, set `canClose={false}` and handle `onCloseAttempt`, then stop rendering the dialog once the user confirms. Unmounting always closes the dialog.
+
+`AdwAlertDialog` takes plain-text `heading` and `body` values and a `responses` array:
+
+<<< @/figures/guide/modals-rename-dialog.tsx [src/dialogs/rename-dialog.tsx]
+
+<figure class="result">
+    <img class="result-light" src="/figures/guide-modals-rename-dialog-light.png" width="480" height="360" loading="lazy" alt="A window titled Lists, dimmed behind an alert dialog with the heading Rename, the body Pick a new name for this list., an empty List name entry, and Cancel and Rename buttons, Rename highlighted." />
+    <img class="result-dark" src="/figures/guide-modals-rename-dialog-dark.png" width="480" height="360" loading="lazy" alt="A window titled Lists, dimmed behind an alert dialog with the heading Rename, the body Pick a new name for this list., an empty List name entry, and Cancel and Rename buttons, Rename highlighted." />
+    <figcaption>Captured from the sample above. <code>SUGGESTED</code> colors the Rename response.</figcaption>
+</figure>
+
+A response closes an alert dialog that handles `onResponse`, even while the app still renders it, so rendering an error in its `body` cannot keep it open. To ask again after a response your app rejects, such as a wrong password, stop rendering the dialog from `onResponse` and render it again:
+
+<<< @/figures/guide/modals-unlock-dialog.tsx [src/dialogs/unlock-dialog.tsx]
+
+<figure class="result">
+    <img class="result-light" src="/figures/guide-modals-unlock-dialog-light.png" width="480" height="360" loading="lazy" alt="A window titled Vault, dimmed behind an alert dialog with the heading Unlock, the body Wrong password. Try again., an empty password entry, and Cancel and Unlock buttons, Unlock highlighted." />
+    <img class="result-dark" src="/figures/guide-modals-unlock-dialog-dark.png" width="480" height="360" loading="lazy" alt="A window titled Vault, dimmed behind an alert dialog with the heading Unlock, the body Wrong password. Try again., an empty password entry, and Cancel and Unlock buttons, Unlock highlighted." />
+    <figcaption>Captured from the sample above after a wrong password.</figcaption>
+</figure>
+
+### About dialog metadata
+
+`AdwAboutDialog` takes its metadata as arrays:
+
+<<< @/figures/guide/modals-about-dialog.tsx [src/dialogs/about.tsx]
+
+<figure class="result">
+    <img class="result-light" src="/figures/guide-modals-about-dialog-light.png" width="480" height="600" loading="lazy" alt="A window titled Notes behind an about dialog headed Notes, with a Details row, a group of Credits, Legal and Acknowledgements rows, and a Calendar row reading Plan your day with an external link icon." />
+    <img class="result-dark" src="/figures/guide-modals-about-dialog-dark.png" width="480" height="600" loading="lazy" alt="A window titled Notes behind an about dialog headed Notes, with a Details row, a group of Credits, Legal and Acknowledgements rows, and a Calendar row reading Plan your day with an external link icon." />
+    <figcaption>Captured from the sample above. Libadwaita puts <code>links</code> under Details, gives each section array its own page, and lists <code>otherApps</code> at the bottom.</figcaption>
+</figure>
+
+Each array becomes fixed when its first nonempty value is applied; equivalent arrays on later renders are accepted, and a different one throws.
+
+## Popovers
+
+A `GtkPopover` rendered as a child of a widget is anchored to that widget. Open it with `visible`, or with `defaultVisible` when it only starts open. A `GtkMenuButton` opens its popover with `active` or `defaultActive`:
+
+```tsx
+<GtkButton label="Details" onClicked={() => setOpen(true)}>
+    <GtkPopover visible={open} onClosed={() => setOpen(false)}>
+        <GtkLabel>Button details</GtkLabel>
+    </GtkPopover>
+</GtkButton>
+```
+
+GTKX applies these props once the window has painted a frame, so a popover can be open from the first render. A direct call to `popup()` or `setVisible(true)` on the popover does not wait. GTK blocks until the compositor answers a popup, and some compositors, sway among them, never answer one for a window they have not shown yet: the popup does not appear, timers stop firing and the window stops repainting. Call `popup()` only from something that happens once the window is on screen, such as a click.
+
+## Closing
+
+The app decides what is open by what it renders. A close button, Escape, a gesture or the window manager only asks to close, and the app answers by rendering something else. Until it answers, GTKX keeps the native state matching React as far as the toolkit allows:
+
+| Element                                                | Answered by                                                                                                                    | When nothing answers                                                                                                         |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| Adwaita dialogs                                        | `onClosed` or `onCloseAttempt`; `onResponse` on `AdwAlertDialog`                                                               | The dialog stays open.                                                                                                       |
+| `AdwTabPage` in a JSX `AdwTabView`                     | A `close-page` handler on the view: `onClosePage` or one connected with [`useSignal`](/guide/native-state#connecting-a-signal) | The tab stays.                                                                                                               |
+| `AdwBottomSheet` given `open`                          | `onNotifyOpen` or `onCloseAttempt`                                                                                             | The sheet stays open.                                                                                                        |
+| Open-state props                                       | Rendering the new value, usually from the matching `onNotify…` handler                                                         | GTKX restores the rendered value before the next frame.                                                                      |
+| Windows                                                | `onCloseRequest`                                                                                                               | The window closes, so the user can always close it. Under `future.v3ControlledRestore`, a window given `visible` stays open. |
+| `visible` on `GtkPopover`, `active` on `GtkMenuButton` | `onClosed` or `onNotifyVisible`, `onNotifyActive`                                                                              | The popover closes. Under `future.v3ControlledRestore`, GTKX opens it again before the next frame.                           |
+
+The open-state props are `showSidebar` on `AdwOverlaySplitView`, `showContent` on `AdwNavigationSplitView`, `open` on `AdwBottomSheet` and `AdwTabOverview`, and `searchModeEnabled` on `GtkSearchBar`. Like [`selectedIndex` on `GtkListBox`](/guide/components#gtklistbox), each one is controlled when given; omitting it leaves it to the widget.
+
+[Controlled Props](/guide/controlled-props#windows-popovers-and-menus) describes how the `v3ControlledRestore` future flag treats `visible` on windows and popovers and `active` on `GtkMenuButton`.
+
+In development, GTKX warns once per element type when nothing answers, naming the handler to add. It also warns when a window other than the last one, a dialog or a popover closed while the app still renders it open, as when an `onClosed` handler only logs.
 
 ## createPortal
 
-`createPortal` from `@gtkx/react` has the same signature as its React DOM namesake, with GTK4 containers in place of DOM nodes:
-
-```ts
-createPortal(children: ReactNode, container: GObject.Object | RootElement, key?: string): ReactPortal
-```
-
-The container is any live `GObject.Object`, or `rootElement` (also exported from `@gtkx/react`), the marker that mounts children at the top level with no GTK4 parent.
-
-The container has to exist before the portal can target it, so capture it in state rather than a plain ref, which makes the portal render as soon as the widget is created:
+`createPortal` from `@gtkx/react` renders into a native object whose child-placement rules accept the content. Capture that target with a state callback ref:
 
 ```tsx
 import type * as Gtk from "@gtkx/gi/gtk";
@@ -36,74 +155,16 @@ const StatusArea = () => {
 };
 ```
 
-Portal children stay in the *React* tree of the component that rendered them, so context, state, and effects flow from where the portal is written, not from where the widgets land.
+Pass `rootElement` from `@gtkx/react` as the target when the object needs React ownership without a native parent. The [async operations example](/guide/calling-native-apis#awaiting-async-operations) uses this for a file dialog.
 
-## Windows
+See the [`createPortal` reference](/reference/@gtkx/react/index/functions/createPortal) for GTKX's arguments, and React's [portal documentation](https://react.dev/reference/react-dom/createPortal) for context and component lifetime.
 
-Windows portal themselves. A window element mounts at the top level wherever it sits in the JSX, so opening one is a conditional render:
+## Synchronous native callbacks
 
-```tsx
-import { GtkApplicationWindow } from "@gtkx/jsx/gtk";
+Some native signals need an object returned before their handler finishes. For example, `AdwTabOverview.onCreateTab` returns the new `Adw.TabPage`, and `AdwTabView.onCreateWindow` returns the destination `Adw.TabView`.
 
-const MirrorWindow = ({ open }: { open: boolean }) =>
-    open ? <GtkApplicationWindow title="Mirror" defaultWidth={400} defaultHeight={300} /> : null;
-```
+React commits asynchronously, so JSX rendered in response to the signal is not ready in time. Create the native object in the handler, keep it in state, and render into it with `createPortal` once React commits. For a new tab, append an `Adw.Bin` to the view and return its page; for a new window, construct the `Adw.TabView` and mount the window around it. The [tab view navigator](/guide/tab-view-navigator) packages this pattern for tabs, and the list components use it for their cells.
 
-A window element presents itself on mount and destroys the window on unmount. `GtkApplicationWindow` registers with the `GtkApplication` ancestor it finds in the React tree, and throws when there is none. Relationships between top-level windows are expressed with `transientFor`, which `GtkWindow` defaults to the nearest window ancestor in the React tree; pass it explicitly to point at another window, or pass `null` for a fully independent one.
+[`createRoot`](/reference/@gtkx/react/index/functions/createRoot) describes independent roots, which keep a tab's widget and state when libadwaita transfers the tab to another window.
 
-Wire `onCloseRequest` to clear the state that mounted a secondary window, so React stays in charge of when it goes away.
-
-## Dialogs
-
-Mounting an `AdwDialog`, or any element derived from it, presents the dialog; unmounting it closes the dialog. These elements come from `@gtkx/jsx/adw`, which exists once `Adw-1` is in your `libraries`.
-
-```tsx
-import { AdwDialog } from "@gtkx/jsx/adw";
-import { GtkLabel } from "@gtkx/jsx/gtk";
-
-const Notice = ({ onClose }: { onClose: () => void }) => (
-    <AdwDialog onClosed={onClose} title="Notice">
-        <GtkLabel>Nothing to report.</GtkLabel>
-    </AdwDialog>
-);
-```
-
-Reach for `AdwDialog` when a plain surface is enough, and for a more specific element such as `AdwAlertDialog` or `AdwPreferencesDialog` when you want its behavior. Each carries the same contract and takes its own props and children directly. A plain `AdwDialog`'s children fill its whole surface, while a specialized one places them where its own layout expects: `AdwPreferencesDialog` takes `AdwPreferencesPage` children.
-
-Set `canClose={false}` when the dialog is not ready to go away, and handle `onCloseAttempt` to decide what happens instead. Unmounting still closes the dialog unconditionally.
-
-`AdwAlertDialog` is the message-and-buttons modal. Its `heading` and `body` props are plain strings, it takes a declarative `responses` array, and the chosen button's `id` arrives on `onResponse`:
-
-```tsx
-import * as Adw from "@gtkx/gi/adw";
-import { AdwAlertDialog } from "@gtkx/jsx/adw";
-import { GtkEntry } from "@gtkx/jsx/gtk";
-
-const RenameDialog = ({ onResponse }: { onResponse: (id: string) => void }) => (
-    <AdwAlertDialog
-        heading="Rename"
-        body="Pick a new name for this list."
-        defaultResponse="rename"
-        closeResponse="cancel"
-        responses={[
-            { id: "cancel", label: "Cancel" },
-            { id: "rename", label: "Rename", appearance: Adw.ResponseAppearance.SUGGESTED },
-        ]}
-        onResponse={onResponse}
-    >
-        <GtkEntry placeholderText="List name" activatesDefault />
-    </AdwAlertDialog>
-);
-```
-
-Children fill the dialog's extra slot, below the heading and body and above the response buttons. `extraChild` is not part of the element's prop surface, so children are the only way to fill it.
-
-## Finding the parent window
-
-`useParentWindow()` from `@gtkx/react` returns the `Gtk.Window` provided by the nearest window ancestor, or `null` when there is none. It resolves through the React tree, so a dialog portaled out of a window's subtree still finds that window.
-
-The tutorial builds these surfaces in [Mounting dialogs](/tutorial/actions-menus-shortcuts#mounting-dialogs), [Confirming a permanent delete](/tutorial/trash-and-toasts#confirming-a-permanent-delete), and [A dialog that is a form](/tutorial/trash-and-toasts#a-dialog-that-is-a-form). The exported API is in the [@gtkx/react reference](/reference/@gtkx/react/).
-
-## Next
-
-Continue with [Navigation](/guide/navigation) to move between screens with stack, tab, drawer, and split view navigators drawn by libadwaita.
+The exported API is in the [@gtkx/react reference](/reference/@gtkx/react/).

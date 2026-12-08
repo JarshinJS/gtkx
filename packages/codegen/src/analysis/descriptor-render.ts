@@ -1,11 +1,14 @@
 import { sanitizeTypeIdentifier, sourceStringLiteral } from "@gtkx/utils";
 import type { GirCallback } from "../gir/callback.js";
+import type { GirClass } from "../gir/class.js";
 import type { Library } from "../gir/library.js";
 import type { PrimitiveCategory } from "../gir/primitives.js";
 import type { EntityType, GirType } from "../gir/type.js";
 import type { ModuleContext } from "../writer/context.js";
+import { EXTERNAL_RECORD_COPY_STRATEGIES, EXTERNAL_RECORD_SIZES } from "../gir/external-namespaces.js";
+import { fallbackReturnValue } from "../gir/fallback-return-overrides.js";
 import {
-    type GirCursorBounds,
+    deriveElementTransfer,
     type GirParameter,
     type GirReturnValue,
     isCallerAllocatedOut,
@@ -13,74 +16,74 @@ import {
     isOutParameter,
     type ParameterTransfer,
 } from "../gir/parameter.js";
-import {
-    type CArrayType,
-    hasUnknownArrayLength,
-    type ListFlavor,
-    type ListType,
-    type TypeId,
-} from "../gir/type-id.js";
+import { isBoxedRecord, isInternRecord } from "../gir/record.js";
+import { type CArrayType, hasUnknownArrayLength, type ListFlavor, type ListType, type TypeId } from "../gir/type-id.js";
 import { isRecordInout } from "../store/gi/param-marshal.js";
 import { computeRecordFieldSlots, recordInlineSize } from "../store/gi/record-layout.js";
 import { isValueMarshalable } from "../store/gi/value-marshalable.js";
+import { isIndirectScalarParameter, isPointerValueParameter, isIndirectScalarReturn } from "./scalar-pointer.js";
+import { callbackUserDataIndex } from "./callback-shape.js";
+import { inoutHandleIndirection } from "./inout-handle.js";
+import { byValueRecordAbi } from "./record-value-abi.js";
 import {
     type ArrayLayout,
     type ListDescriptorName,
     type Ownership,
     type ScalarDescriptorName,
     tArray,
-    tBiguint64,
+    tBuffer,
+    tTransferredBuffer,
+    tIndirect,
+    tPointerValue,
     tBoxed,
     tByteArray,
     tCallback,
-    tCursorArray,
     tEnum,
     tFixedArray,
     tFlags,
     tFundamental,
     tGtype,
     tHashTable,
-    tInt32,
     tList,
-    tNumericByteArray,
+    tMatchInfo,
     tObject,
     tRef,
     tScalar,
     tSizedArray,
     tString,
     tStruct,
-    tUint32,
-    tUint64,
     tVoid,
 } from "./descriptor.js";
-import { carrayFor, isByteSequence, isUnboundedArray, primitiveCategoryFor } from "./type-shape.js";
+import { isByteSequence, primitiveCategoryFor, underlyingType } from "./type-shape.js";
 
 type PrimaryReturnKind = "surfaced" | "void" | "skipped";
 
 type ArgIndexOptions = {
     argIndexOffset: number;
     argIndexMap: Map<number, number> | undefined;
-    cursor: GirCursorBounds | undefined;
     hasOutIndirection: boolean;
+    isReceived: boolean;
 };
 
-type CursorArgIndexOptions = ArgIndexOptions & { cursor: GirCursorBounds };
 type CArrayExpressionOptions = ArgIndexOptions & { isCallerAllocated: boolean };
 
 type RenderDescriptorOptions = Partial<ArgIndexOptions> & {
     isCallerAllocated?: boolean;
     isInline?: boolean;
     isNewlyCreated?: boolean;
+    hasOwnedStorage?: boolean;
 };
 
 type RecordPlacement = {
     isCallerAllocated?: boolean;
     isInline?: boolean;
+    isReceived?: boolean;
 };
 
 type RecordLayout = {
     isCallerAllocated: boolean;
     isInline: boolean;
+    isReceived: boolean;
 };
 
 type FundamentalDescriptor = {
@@ -90,8 +93,10 @@ type FundamentalDescriptor = {
     typeName: string | undefined;
     ownership: Ownership;
     wrapperClass?: string | undefined;
+    fallbackClass?: string | undefined;
     isCallerAllocated?: boolean | undefined;
     isInline?: boolean | undefined;
+    isValueSafe?: boolean | undefined;
 };
 
 type AncestorFundamental = {
@@ -110,8 +115,10 @@ type FundamentalRecordOptions = {
     unrefFunc: string;
     ownership: Ownership;
     wrapperClass: string | undefined;
+    fallbackClass?: string | undefined;
     isCallerAllocated: boolean;
     isInline: boolean;
+    isValueSafe: boolean;
 };
 
 const LIST_HELPERS: Record<Exclude<ListFlavor, "gbytearray">, ListDescriptorName> = {
@@ -137,9 +144,6 @@ const transferOwnership = (transfer: ParameterTransfer): Ownership => {
 
     return "borrowed";
 };
-
-const deriveElementTransfer = (transfer: ParameterTransfer): ParameterTransfer =>
-    transfer === "container" ? "none" : transfer;
 
 const isVoidRef = (library: Library, ref: TypeId | undefined): boolean =>
     ref === undefined || primitiveCategoryFor(library, ref) === "void";
@@ -167,8 +171,8 @@ const isVoidPrimaryReturn = (library: Library, returnValue: GirReturnValue): boo
 const argIndexOptions = (options: RenderDescriptorOptions): ArgIndexOptions => ({
     argIndexOffset: options.argIndexOffset ?? 0,
     argIndexMap: options.argIndexMap,
-    cursor: options.cursor,
     hasOutIndirection: options.hasOutIndirection === true,
+    isReceived: options.isReceived === true,
 });
 
 const renderDescriptor = (
@@ -191,13 +195,18 @@ const renderDescriptor = (
 
     switch (type.kind) {
         case "primitive": {
-            return primitiveExpression(type.category, ownership);
+            return primitiveExpression(type.category, ownership, options.hasOwnedStorage === true);
         }
         case "varargs": {
             return tVoid;
         }
         case "callback": {
-            return tBiguint64;
+            const userDataIndex = callbackUserDataIndex(context.library, type.value.parameters);
+
+            return callbackDescriptor(context, type.value, [
+                'scope: "call"',
+                ...(userDataIndex === undefined ? [] : [`userDataIndex: ${String(userDataIndex)}`]),
+            ]);
         }
         case "class":
         case "interface":
@@ -225,6 +234,16 @@ const renderDescriptor = (
     }
 };
 
+const inlineListElementSize = (context: ModuleContext, type: ListType): number | undefined => {
+    if (type.flavor !== "garray") {
+        return undefined;
+    }
+
+    const element = context.library.typeFor(type.element);
+
+    return element?.kind === "record" ? recordInlineSize(context, element.value) : undefined;
+};
+
 const listExpression = (
     context: ModuleContext,
     type: ListType,
@@ -234,12 +253,15 @@ const listExpression = (
     const ownership = transferOwnership(transfer);
 
     if (type.flavor === "gbytearray") {
-        return context.library.isByteArrayTyped ? tByteArray(ownership) : tNumericByteArray(ownership);
+        return tByteArray(ownership);
     }
 
     const element = renderDescriptor(context, type.element, deriveElementTransfer(transfer), indexOptions);
 
-    return tList(LIST_HELPERS[type.flavor], element, ownership);
+    return tList(LIST_HELPERS[type.flavor], element, ownership, {
+        elementSize: inlineListElementSize(context, type),
+        isBytes: false,
+    });
 };
 
 const resolveCallbackType = (context: ModuleContext, ref: TypeId | undefined): GirCallback | undefined => {
@@ -247,7 +269,7 @@ const resolveCallbackType = (context: ModuleContext, ref: TypeId | undefined): G
         return undefined;
     }
 
-    const type = context.library.typeFor(ref);
+    const type = underlyingType(context.library, ref);
 
     if (type?.kind !== "callback") {
         return undefined;
@@ -256,53 +278,66 @@ const resolveCallbackType = (context: ModuleContext, ref: TypeId | undefined): G
     return type.value;
 };
 
-const isScalarType = (library: Library, type: GirType): boolean => {
-    switch (type.kind) {
-        case "primitive": {
-            return type.category !== "string" && type.category !== "void";
-        }
-        case "enum": {
-            return true;
-        }
-        case "alias": {
-            return type.value.target !== undefined && isScalarRef(library, type.value.target);
-        }
-        case "callback":
-        case "carray":
-        case "class":
-        case "hashtable":
-        case "interface":
-        case "list":
-        case "record":
-        case "varargs": {
-            return false;
-        }
-    }
-};
-
-const isScalarRef = (library: Library, ref: TypeId | undefined): boolean => {
-    if (ref === undefined) {
-        return false;
-    }
-
-    const type = library.typeFor(ref);
-
-    return type !== undefined && isScalarType(library, type);
-};
-
-const isStrvRef = (library: Library, ref: TypeId | undefined): boolean => {
-    const type = carrayFor(library, ref);
-
-    if (type === undefined) {
-        return false;
-    }
-
-    return isUnboundedArray(type) && primitiveCategoryFor(library, type.element) === "string";
-};
-
 const isCellInout = (library: Library, parameter: GirParameter): boolean =>
-    isInoutParameter(parameter) &&
-    (isScalarRef(library, parameter.type) || isStrvRef(library, parameter.type));
+    isInoutParameter(parameter) && inoutHandleIndirection(library, parameter) !== 1;
+
+const renderByValueRecordDescriptor = (context: ModuleContext, parameter: GirParameter, descriptor: string): string => {
+    if (parameter.direction !== "in") {
+        return descriptor;
+    }
+    const fields = byValueRecordAbi(context, parameter.type, parameter.cType);
+    const type = underlyingType(context.library, parameter.type);
+    if (fields === undefined || type?.kind !== "record") {
+        return descriptor;
+    }
+    const size = recordInlineSize(context, type.value);
+    if (size === undefined) {
+        throw new Error("A by-value record requires a known native layout");
+    }
+
+    return `{ ...${descriptor}, size: ${String(size)}, abiFields: [${fields.join(", ")}] }`;
+};
+
+const NULL_DISTINCT_FLAVORS: ReadonlySet<ListFlavor> = new Set(["gptrarray", "garray", "gbytearray"]);
+const NULL_EMPTY_FLAVORS: ReadonlySet<ListFlavor> = new Set(["glist", "gslist"]);
+
+const isTerminatedArray = (type: GirType | undefined): boolean =>
+    type?.kind === "carray" &&
+    type.isZeroTerminated &&
+    type.lengthParameterIndex === undefined &&
+    type.fixedSize === undefined;
+
+/**
+ * Whether a null pointer of the container stands for an empty one, so the bindings read it as an array and
+ * never return `null`: a `GList`, a `GSList` or a C array with a length or a fixed size.
+ */
+const isEmptyWhenNull = (type: GirType | undefined): boolean =>
+    (type?.kind === "carray" && !isTerminatedArray(type)) ||
+    (type?.kind === "list" && NULL_EMPTY_FLAVORS.has(type.flavor));
+
+const isNullDistinctArray = (library: Library, type: GirType | undefined): boolean =>
+    isTerminatedArray(type) ||
+    (library.future.v3NullArrayReturns && type?.kind === "list" && NULL_DISTINCT_FLAVORS.has(type.flavor));
+
+/**
+ * Keeps `null` from a zero-terminated array that GIR marks nullable, as GJS does, so a caller can
+ * tell a missing array, such as the end of `Gio.DataInputStream.readLine`, from an empty one, and
+ * under `future.v3NullArrayReturns` from a nullable `GPtrArray`, `GArray` or `GByteArray`.
+ * Other arrays still read a null pointer as empty.
+ */
+const preserveNullableArray = (
+    context: ModuleContext,
+    source: { type?: TypeId | undefined; nullable: boolean },
+    descriptor: string,
+): string => {
+    if (!source.nullable || !isNullDistinctArray(context.library, underlyingType(context.library, source.type))) {
+        return descriptor;
+    }
+
+    context.addRuntimeInternalImport("preserveArrayNull");
+
+    return `preserveArrayNull(${descriptor})`;
+};
 
 const renderParamDescriptor = (
     context: ModuleContext,
@@ -310,53 +345,66 @@ const renderParamDescriptor = (
     ref: TypeId | undefined,
     argIndex: Partial<ArgIndexOptions> = {},
 ): string => {
-    const behindRef: RenderDescriptorOptions = { ...argIndex, cursor: parameter.cursor, hasOutIndirection: true };
+    const behindRef: RenderDescriptorOptions = {
+        ...argIndex,
+        hasOutIndirection: true,
+        isReceived: true,
+    };
+
+    if (isPointerValueParameter(context.library, parameter)) {
+        return tPointerValue(renderDescriptor(context, ref, parameter.transferOwnership, argIndex));
+    }
+    if (isIndirectScalarParameter(context.library, parameter)) {
+        const descriptor = tIndirect(
+            renderDescriptor(context, ref, parameter.transferOwnership, argIndex),
+            transferOwnership(parameter.transferOwnership),
+        );
+        return isOutParameter(parameter) ? tRef(descriptor) : descriptor;
+    }
 
     if (isCellInout(context.library, parameter)) {
         return tRef(renderDescriptor(context, ref, parameter.transferOwnership, behindRef), true);
     }
 
     if (isOutParameter(parameter)) {
-        return tRef(renderDescriptor(context, ref, parameter.transferOwnership, behindRef));
+        return tRef(
+            preserveNullableArray(
+                context,
+                parameter,
+                renderDescriptor(context, ref, parameter.transferOwnership, behindRef),
+            ),
+        );
     }
 
-    return renderDescriptor(context, ref, parameter.transferOwnership, {
-        ...argIndex,
-        isCallerAllocated: isCallerAllocatedOut(parameter) || isRecordInout(context, parameter),
-    });
-};
-
-const userDataIndexByName = (parameters: GirParameter[]): number | undefined => {
-    let userDataIndex: number | undefined;
-
-    for (const [index, parameter] of parameters.entries()) {
-        if (parameter.name === "user_data" || parameter.name === "data") {
-            userDataIndex = index;
-        }
-    }
-
-    return userDataIndex;
-};
-
-const findUserDataIndex = (parameters: GirParameter[]): number | undefined => {
-    const declared = parameters.find((parameter) => parameter.closureIndex !== undefined);
-
-    return declared?.closureIndex ?? userDataIndexByName(parameters);
+    return renderByValueRecordDescriptor(
+        context,
+        parameter,
+        renderDescriptor(context, ref, parameter.transferOwnership, {
+            ...argIndex,
+            isCallerAllocated: isCallerAllocatedOut(parameter) || isRecordInout(context, parameter),
+            isReceived: true,
+        }),
+    );
 };
 
 const callbackOptionsArg = (
     owningParameter: GirParameter,
     userDataIndex: number | undefined,
     canThrow: boolean,
+    argIndexOffset?: number,
 ): string[] => {
     const options: string[] = [];
 
     if (owningParameter.destroyIndex !== undefined) {
         options.push("hasDestroy: true");
+        if (argIndexOffset !== undefined)
+            options.push(`destroyArgIndex: ${String(owningParameter.destroyIndex + argIndexOffset)}`);
     }
 
     if (owningParameter.closureIndex !== undefined) {
         options.push("hasUserData: true");
+        if (argIndexOffset !== undefined)
+            options.push(`userDataArgIndex: ${String(owningParameter.closureIndex + argIndexOffset)}`);
     }
 
     if (userDataIndex !== undefined) {
@@ -374,11 +422,40 @@ const callbackOptionsArg = (
     return options;
 };
 
+/** The `fallbackReturn` option of a callback returning `ref`, when its fallback is not zero. */
+const fallbackReturnOption = (context: ModuleContext, ref: TypeId | undefined): string[] => {
+    const type = ref === undefined ? undefined : context.library.typeFor(ref);
+    const value = type?.kind === "enum" ? fallbackReturnValue(type.value) : undefined;
+
+    return value === undefined ? [] : [`fallbackReturn: ${value}`];
+};
+
+const callbackDescriptor = (
+    context: ModuleContext,
+    callback: GirCallback,
+    options: string[],
+    argOverrides?: Map<number, string>,
+): string => {
+    const argTypes = callback.parameters.map(
+        (parameter, index) => argOverrides?.get(index) ?? renderParamDescriptor(context, parameter, parameter.type),
+    );
+    const { returnValue } = callback;
+    const returns = renderDescriptor(context, returnValue.type, returnValue.transferOwnership, { isReceived: true });
+    return tCallback({
+        argTypes,
+        returns: isIndirectScalarReturn(context.library, returnValue.type, returnValue.cType)
+            ? tIndirect(returns, transferOwnership(returnValue.transferOwnership))
+            : returns,
+        options: [...options, ...fallbackReturnOption(context, returnValue.type)],
+    });
+};
+
 const renderCallbackType = (
     context: ModuleContext,
     ref: TypeId | undefined,
     owningParameter: GirParameter,
     argOverrides?: Map<number, string>,
+    argIndexOffset?: number,
 ): string | undefined => {
     const callback = resolveCallbackType(context, ref);
 
@@ -386,30 +463,30 @@ const renderCallbackType = (
         return undefined;
     }
 
-    const argTypes = callback.parameters.map(
-        (parameter, index) => argOverrides?.get(index) ?? renderParamDescriptor(context, parameter, parameter.type),
+    return callbackDescriptor(
+        context,
+        callback,
+        callbackOptionsArg(
+            owningParameter,
+            callbackUserDataIndex(context.library, callback.parameters),
+            callback.throws,
+            argIndexOffset,
+        ),
+        argOverrides,
     );
-
-    const { returnValue } = callback;
-
-    return tCallback({
-        argTypes,
-        returns: renderDescriptor(context, returnValue.type, returnValue.transferOwnership),
-        options: callbackOptionsArg(owningParameter, findUserDataIndex(callback.parameters), callback.throws),
-    });
 };
 
-const primitiveExpression = (category: PrimitiveCategory, ownership: Ownership): string => {
+const primitiveExpression = (category: PrimitiveCategory, ownership: Ownership, hasOwnedStorage: boolean): string => {
     if (category === "void") {
         return tVoid;
     }
 
     if (category === "string") {
-        return tString(ownership);
+        return tString(ownership, undefined, hasOwnedStorage);
     }
 
     if (category === "pointer") {
-        return tBiguint64;
+        return ownership === "full" ? tTransferredBuffer : tBuffer;
     }
 
     if (category === "gtype") {
@@ -420,22 +497,27 @@ const primitiveExpression = (category: PrimitiveCategory, ownership: Ownership):
 };
 
 const renderFundamental = (descriptor: FundamentalDescriptor): string => {
-    const { lib, refFunc, unrefFunc, typeName, ownership, wrapperClass, isCallerAllocated, isInline } = descriptor;
+    const { lib, refFunc, unrefFunc, typeName, ownership, wrapperClass, fallbackClass } = descriptor;
 
     return tFundamental(lib, refFunc, unrefFunc, {
         ownership,
         typeName,
         wrapperClass,
-        isCallerAllocated,
-        isInline,
+        fallbackClass,
+        isCallerAllocated: descriptor.isCallerAllocated,
+        isInline: descriptor.isInline,
     });
 };
 
-const sunkOwnership = (
-    ancestor: AncestorFundamental,
-    ownership: Ownership,
-    isNewlyCreated: boolean,
-): Ownership => {
+const fallbackClassThunk = (
+    context: ModuleContext,
+    namespaceName: string,
+    name: string,
+    isReceived: boolean,
+): string | undefined =>
+    isReceived ? `() => ${context.qualify(namespaceName, sanitizeTypeIdentifier(name))}` : undefined;
+
+const sunkOwnership = (ancestor: AncestorFundamental, ownership: Ownership, isNewlyCreated: boolean): Ownership => {
     if (!isNewlyCreated || ownership !== "full" || ancestor.typeName === undefined) {
         return ownership;
     }
@@ -447,19 +529,34 @@ const classOrInterfaceExpression = (
     context: ModuleContext,
     resolved: Extract<EntityType, { kind: "class" | "interface" }>,
     ownership: Ownership,
-    isNewlyCreated: boolean,
+    options: { isNewlyCreated: boolean; isReceived: boolean },
 ): string => {
     const ancestor = fundamentalAncestor(context, resolved);
+    const fallbackClass = fallbackClassThunk(context, resolved.namespace.name, resolved.value.name, options.isReceived);
 
     if (ancestor === undefined) {
-        return tObject(ownership);
+        return tObject(ownership, fallbackClass, resolved.value.glibTypeName);
     }
 
-    return renderFundamental({ ...ancestor, ownership: sunkOwnership(ancestor, ownership, isNewlyCreated) });
+    return renderFundamental({
+        ...ancestor,
+        ownership: sunkOwnership(ancestor, ownership, options.isNewlyCreated),
+        fallbackClass,
+    });
 };
 
 const isClassOrInterface = (type: GirType | undefined): type is Extract<EntityType, { kind: "class" | "interface" }> =>
     type !== undefined && (type.kind === "class" || type.kind === "interface");
+
+const declaredRefPair = (cls: GirClass): { refFunc: string; unrefFunc: string } | undefined => {
+    const identifier = (name: string): string | undefined =>
+        cls.methods.find((method) => method.name === name)?.cIdentifier;
+
+    const refFunc = cls.glibRefFunc ?? identifier("ref");
+    const unrefFunc = cls.glibUnrefFunc ?? identifier("unref");
+
+    return refFunc === undefined || unrefFunc === undefined ? undefined : { refFunc, unrefFunc };
+};
 
 const getFundamental = (
     node: Extract<EntityType, { kind: "class" | "interface" }>,
@@ -467,16 +564,13 @@ const getFundamental = (
     const cls = node.value;
     const lib = node.namespace.sharedLibrary;
 
-    if (lib === undefined || !cls.fundamental || cls.glibRefFunc === undefined || cls.glibUnrefFunc === undefined) {
+    if (lib === undefined || !cls.fundamental) {
         return undefined;
     }
 
-    return {
-        lib,
-        refFunc: cls.glibRefFunc,
-        unrefFunc: cls.glibUnrefFunc,
-        typeName: cls.glibTypeName,
-    };
+    const pair = declaredRefPair(cls);
+
+    return pair === undefined ? undefined : { lib, ...pair, typeName: cls.glibTypeName };
 };
 
 const walkFundamental = (
@@ -522,7 +616,9 @@ const classSelfDescriptor = (
 ): string => {
     const ancestor = fundamentalAncestor(context, type);
 
-    return ancestor === undefined ? tObject(ownership) : renderFundamental({ ...ancestor, ownership });
+    return ancestor === undefined
+        ? tObject(ownership, undefined, type.value.glibTypeName)
+        : renderFundamental({ ...ancestor, ownership });
 };
 
 const renderSelfDescriptor = (context: ModuleContext, instance: GirParameter): string => {
@@ -552,21 +648,34 @@ const renderSelfDescriptor = (context: ModuleContext, instance: GirParameter): s
 const recordLayout = (placement: RecordPlacement): RecordLayout => ({
     isCallerAllocated: placement.isCallerAllocated ?? false,
     isInline: placement.isInline ?? false,
+    isReceived: placement.isReceived === true,
 });
 
 const recordRefPair = (record: ResolvedRecord): { refFunc: string | undefined; unrefFunc: string | undefined } => ({
-    refFunc: record.glibRefFunc ?? record.copyFunc,
-    unrefFunc: record.glibUnrefFunc ?? record.freeFunc,
+    refFunc: record.copyFunc,
+    unrefFunc: record.freeFunc,
 });
 
-const requiresFallbackClass = (record: ResolvedRecord): boolean => {
-    const { refFunc, unrefFunc } = recordRefPair(record);
+const isFundamentalRecord = (resolved: Extract<EntityType, { kind: "record" }>): boolean => {
+    const record = resolved.value;
 
-    if (refFunc !== undefined && unrefFunc !== undefined) {
-        return record.glibTypeName === undefined;
+    if (!isInternRecord(record) || resolved.namespace.sharedLibrary === undefined) {
+        return false;
     }
 
-    return record.glibGetType === undefined;
+    const { refFunc, unrefFunc } = recordRefPair(record);
+
+    return refFunc !== undefined && unrefFunc !== undefined;
+};
+
+const requiresFallbackClass = (record: ResolvedRecord): boolean => record.glibTypeName === undefined;
+
+const structLifecycleLibrary = (resolved: Extract<EntityType, { kind: "record" }>): string | undefined => {
+    const record = resolved.value;
+
+    return record.copyFunc === undefined && record.freeFunc === undefined
+        ? undefined
+        : resolved.namespace.sharedLibrary;
 };
 
 const structExpression = (
@@ -575,20 +684,28 @@ const structExpression = (
     ownership: Ownership,
     options: { isCallerAllocated: boolean; isInline: boolean },
 ): string => {
-    const { size } = computeRecordFieldSlots(context, resolved.value.fields, resolved.value.isUnion);
-    const wrapperClass = context.qualify(resolved.namespace.name, sanitizeTypeIdentifier(resolved.value.name));
-    const isCopyable = isValueMarshalable(context, resolved.namespace.name, resolved.value);
+    const record = resolved.value;
+    const { size } = computeRecordFieldSlots(context, record.fields, record.isUnion);
+    const wrapperClass = context.qualify(resolved.namespace.name, sanitizeTypeIdentifier(record.name));
+    const isCopyable = isValueMarshalable(context, resolved.namespace.name, record);
+    const { refFunc, unrefFunc } = recordRefPair(record);
+    const lib = structLifecycleLibrary(resolved);
 
     return tStruct(ownership, {
-        size: isCopyable && size > 0 ? size : undefined,
+        size: size > 0 ? size : EXTERNAL_RECORD_SIZES.get(record.cType ?? ""),
         wrapperClass,
         isCallerAllocated: options.isCallerAllocated,
         isInline: options.isInline,
+        sharedLibrary: lib,
+        copyFnName: lib === undefined ? undefined : refFunc,
+        copyStrategy: EXTERNAL_RECORD_COPY_STRATEGIES.get(record.cType ?? ""),
+        freeFnName: lib === undefined ? undefined : unrefFunc,
+        isValueSafe: isCopyable,
     });
 };
 
 const fundamentalRecordExpression = (options: FundamentalRecordOptions): string => {
-    const { resolved, lib, refFunc, unrefFunc, ownership, wrapperClass, isCallerAllocated, isInline } = options;
+    const { resolved, lib, refFunc, unrefFunc, ownership, wrapperClass, fallbackClass } = options;
 
     return renderFundamental({
         lib,
@@ -597,8 +714,10 @@ const fundamentalRecordExpression = (options: FundamentalRecordOptions): string 
         typeName: resolved.value.glibTypeName,
         ownership,
         wrapperClass,
-        isCallerAllocated,
-        isInline,
+        fallbackClass,
+        isCallerAllocated: options.isCallerAllocated,
+        isInline: options.isInline,
+        isValueSafe: options.isValueSafe,
     });
 };
 
@@ -608,12 +727,14 @@ const boxedRecordExpression = (options: {
     ownership: Ownership;
     isCallerAllocated: boolean;
     isInline: boolean;
+    isReceived: boolean;
     typeFnName: string;
 }): string => {
     const { context, resolved, ownership, isCallerAllocated, isInline, typeFnName } = options;
     const record = resolved.value;
     const glibName = record.glibTypeName ?? record.cType ?? record.name;
     const { size } = computeRecordFieldSlots(context, record.fields, record.isUnion);
+    const isValueSafe = isValueMarshalable(context, resolved.namespace.name, record);
 
     return tBoxed(glibName, {
         ownership,
@@ -622,7 +743,10 @@ const boxedRecordExpression = (options: {
         freeFnName: record.freeFunc,
         isCallerAllocated,
         isInline,
+        isValueSafe,
+        isRefCounted: record.methods.some((method) => method.name === "ref"),
         size: size > 0 ? size : undefined,
+        fallbackClass: fallbackClassThunk(context, resolved.namespace.name, record.name, options.isReceived),
     });
 };
 
@@ -635,22 +759,64 @@ const plainRecordExpression = (
     const record = resolved.value;
     const layout = recordLayout(placement);
 
-    if (record.glibGetType === undefined) {
+    if (!isBoxedRecord(record)) {
         return structExpression(context, resolved, ownership, layout);
     }
 
     return boxedRecordExpression({ context, resolved, ownership, ...layout, typeFnName: record.glibGetType });
 };
 
-const isPlainStruct = (resolved: Extract<EntityType, { kind: "record" }>): boolean => {
-    const record = resolved.value;
-    const { refFunc, unrefFunc } = recordRefPair(record);
+const isPlainStruct = (resolved: Extract<EntityType, { kind: "record" }>): boolean =>
+    !isBoxedRecord(resolved.value) && !isFundamentalRecord(resolved);
 
-    if (refFunc !== undefined && unrefFunc !== undefined && resolved.namespace.sharedLibrary !== undefined) {
+const isUnownableStruct = (context: ModuleContext, resolved: Extract<EntityType, { kind: "record" }>): boolean => {
+    if (!isPlainStruct(resolved)) {
         return false;
     }
 
-    return record.glibGetType === undefined;
+    const record = resolved.value;
+
+    if (structLifecycleLibrary(resolved) !== undefined && record.freeFunc !== undefined) {
+        return false;
+    }
+
+    const { size } = computeRecordFieldSlots(context, record.fields, record.isUnion);
+
+    return !(isValueMarshalable(context, resolved.namespace.name, record) && size > 0);
+};
+
+const fundamentalRecordPath = (
+    context: ModuleContext,
+    resolved: Extract<EntityType, { kind: "record" }>,
+    ownership: Ownership,
+    placement: RecordPlacement,
+): string | undefined => {
+    const record = resolved.value;
+    const { refFunc, unrefFunc } = recordRefPair(record);
+    const lib = resolved.namespace.sharedLibrary;
+
+    if (refFunc === undefined || unrefFunc === undefined || lib === undefined || !isFundamentalRecord(resolved)) {
+        return undefined;
+    }
+
+    const wrapperClass = requiresFallbackClass(record)
+        ? context.qualify(resolved.namespace.name, sanitizeTypeIdentifier(record.name))
+        : undefined;
+
+    return fundamentalRecordExpression({
+        resolved,
+        lib,
+        refFunc,
+        unrefFunc,
+        ownership,
+        wrapperClass,
+        fallbackClass:
+            wrapperClass === undefined
+                ? fallbackClassThunk(context, resolved.namespace.name, record.name, placement.isReceived === true)
+                : undefined,
+        ...recordLayout(placement),
+        isValueSafe: isValueMarshalable(context, resolved.namespace.name, record),
+    });
 };
 
 const recordExpression = (
@@ -659,33 +825,24 @@ const recordExpression = (
     ownership: Ownership,
     placement: RecordPlacement = {},
 ): string => {
-    const record = resolved.value;
-    const { refFunc, unrefFunc } = recordRefPair(record);
-    const lib = resolved.namespace.sharedLibrary;
-
-    if (refFunc !== undefined && unrefFunc !== undefined && lib !== undefined) {
-        const wrapperClass = requiresFallbackClass(record)
-            ? context.qualify(resolved.namespace.name, sanitizeTypeIdentifier(record.name))
-            : undefined;
-
-        return fundamentalRecordExpression({
-            resolved,
-            lib,
-            refFunc,
-            unrefFunc,
+    if (resolved.namespace.name === "GLib" && resolved.value.name === "MatchInfo") {
+        return tMatchInfo(
             ownership,
-            wrapperClass,
-            ...recordLayout(placement),
-        });
+            fallbackClassThunk(context, resolved.namespace.name, resolved.value.name, placement.isReceived === true),
+        );
     }
 
-    return plainRecordExpression(context, resolved, ownership, placement);
+    return (
+        fundamentalRecordPath(context, resolved, ownership, placement) ??
+        plainRecordExpression(context, resolved, ownership, placement)
+    );
 };
-
-const rawEnumDescriptor = (isSigned: boolean): string => (isSigned ? tInt32 : tUint32);
 
 const flagsMask = (resolved: Extract<EntityType, { kind: "enum" }>): number =>
     resolved.value.members.reduce((mask, member) => (mask | Number(member.value)) >>> 0, 0);
+
+const enumMembers = (resolved: Extract<EntityType, { kind: "enum" }>): number[] =>
+    resolved.value.members.map((member) => Number(member.value));
 
 const enumExpression = (resolved: Extract<EntityType, { kind: "enum" }>): string => {
     const getter = resolved.value.glibGetType;
@@ -694,7 +851,9 @@ const enumExpression = (resolved: Extract<EntityType, { kind: "enum" }>): string
     const isBitfield = resolved.value.kind === "bitfield";
 
     if (getter === undefined || getter === "" || lib === undefined) {
-        return isBitfield ? tFlags("", "", isSigned, flagsMask(resolved)) : rawEnumDescriptor(isSigned);
+        return isBitfield
+            ? tFlags("", "", isSigned, flagsMask(resolved))
+            : tEnum("", "", isSigned, enumMembers(resolved));
     }
 
     return isBitfield ? tFlags(lib, getter, isSigned) : tEnum(lib, getter, isSigned);
@@ -711,12 +870,16 @@ const expressionForResolved = (
     switch (resolved.kind) {
         case "class":
         case "interface": {
-            return classOrInterfaceExpression(context, resolved, ownership, options.isNewlyCreated ?? false);
+            return classOrInterfaceExpression(context, resolved, ownership, {
+                isNewlyCreated: options.isNewlyCreated ?? false,
+                isReceived: options.isReceived === true,
+            });
         }
         case "record": {
             return recordExpression(context, resolved, ownership, {
                 isCallerAllocated: options.isCallerAllocated ?? false,
                 isInline: options.isInline ?? false,
+                isReceived: options.isReceived === true,
             });
         }
         case "enum": {
@@ -736,31 +899,17 @@ const elementExpression = (
 ): string =>
     renderDescriptor(context, ref.element, deriveElementTransfer(transfer), {
         ...options,
-        cursor: undefined,
         hasOutIndirection: false,
         isCallerAllocated: false,
     });
 
-const cursorArrayExpression = (
-    context: ModuleContext,
-    ref: CArrayType,
-    transfer: ParameterTransfer,
-    options: CursorArgIndexOptions & { layout: ArrayLayout },
-): string =>
-    tCursorArray(
-        elementExpression(context, ref, transfer, options),
-        {
-            baseIndex: mapArgIndex(options, options.cursor.baseIndex),
-            lengthIndex: mapArgIndex(options, options.cursor.lengthIndex),
-        },
-        transferOwnership(transfer),
-        options.layout,
-    );
+const isZeroTerminatedBeyondLength = (ref: CArrayType): boolean =>
+    ref.isZeroTerminated && (ref.lengthParameterIndex !== undefined || ref.fixedSize !== undefined);
 
 const arrayLayout = (context: ModuleContext, ref: CArrayType, options: ArgIndexOptions): ArrayLayout => ({
     elementSize: inlineElementSize(context, ref, options.hasOutIndirection),
-    isBytes:
-        context.library.isByteArrayTyped && !hasUnknownArrayLength(ref) && isByteSequence(context.library, ref),
+    isBytes: !hasUnknownArrayLength(ref) && isByteSequence(context.library, ref),
+    isZeroTerminated: isZeroTerminatedBeyondLength(ref),
 });
 
 const fixedArrayLayout = (layout: ArrayLayout, isCallerAllocated: boolean): ArrayLayout =>
@@ -772,22 +921,25 @@ const arrayExpression = (
     transfer: ParameterTransfer,
     options: CArrayExpressionOptions,
 ): string => {
-    const { cursor } = options;
     const layout = arrayLayout(context, ref, options);
 
-    if (cursor !== undefined) {
-        return cursorArrayExpression(context, ref, transfer, { ...options, cursor, layout });
-    }
-
     if (hasUnknownArrayLength(ref)) {
-        return tUint64;
+        const item = elementExpression(context, ref, transfer, options);
+        const bytes = isByteSequence(context.library, ref);
+        const size = layout.elementSize === undefined ? "" : `elementSize: ${String(layout.elementSize)}, `;
+        return `t.array(${item}, "input", "${transferOwnership(transfer)}", { ${size}isBytes: ${String(bytes)} })`;
     }
 
     const ownership = transferOwnership(transfer);
     const element = elementExpression(context, ref, transfer, options);
 
     if (ref.lengthParameterIndex !== undefined) {
-        return tSizedArray(element, mapArgIndex(options, ref.lengthParameterIndex), ownership, layout);
+        return tSizedArray(
+            element,
+            mapArgIndex(options, ref.lengthParameterIndex),
+            ownership,
+            fixedArrayLayout(layout, options.isCallerAllocated),
+        );
     }
 
     if (ref.fixedSize !== undefined) {
@@ -831,17 +983,21 @@ const aliasExpression = (
 };
 
 export {
-    isPlainStruct,
+    isEmptyWhenNull,
+    isUnownableStruct,
+    preserveNullableArray,
     transferOwnership,
+    fallbackReturnOption,
     isInlineCallbackRef,
     isSkippedPrimaryReturn,
     isVoidPrimaryReturn,
     primaryReturnKind,
     shouldOmitPrimaryReturn,
     renderDescriptor,
-    isScalarRef,
     isCellInout,
+    renderByValueRecordDescriptor,
     renderParamDescriptor,
     renderCallbackType,
+    recordExpression,
     renderSelfDescriptor,
 };

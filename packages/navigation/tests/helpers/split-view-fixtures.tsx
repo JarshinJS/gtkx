@@ -8,14 +8,21 @@ import type {
 } from "@gtkx/navigation";
 import type { RenderResult } from "@gtkx/testing";
 import type { ComponentProps, ReactNode } from "react";
-import type { Mock } from "vitest";
 import * as Adw from "@gtkx/gi/adw";
 import * as Gtk from "@gtkx/gi/gtk";
-import { GtkBox, GtkButton, GtkLabel } from "@gtkx/jsx/gtk";
-import { createSplitViewNavigator, NavigationContainer, usePreventRemove } from "@gtkx/navigation";
+import { GtkBox, GtkButton, GtkLabel, GtkListBox } from "@gtkx/jsx/gtk";
+import {
+    createSplitViewNavigator,
+    NavigationContainer,
+    useNavigationState,
+    usePreventRemove,
+    useSplitViewCollapsed,
+} from "@gtkx/navigation";
 import { render, screen, userEvent } from "@gtkx/testing";
-import { createContext, useContext, useEffect } from "react";
-import { expect, vi } from "vitest";
+import { createContext, useContext, useEffect, useState } from "react";
+import { expect } from "vitest";
+
+import { getAncestor } from "./widget-ancestors.js";
 
 type Params = {
     Lists: undefined;
@@ -25,12 +32,23 @@ type Params = {
 };
 
 type SplitEvent = { type: string; route: string; isClosing?: boolean };
-type EventSpy = Mock<(event: SplitEvent) => void>;
-type PreventSpy = Mock<(data: { action: NavigationAction }) => void>;
-type StateSpy = Mock<(state: NavigationState | undefined) => void>;
-type WidgetClass<T> = abstract new (...args: never[]) => T;
+type StateLog = {
+    states: (NavigationState | undefined)[];
+    record: (state: NavigationState | undefined) => void;
+};
+type EventLog = {
+    events: SplitEvent[];
+    record: (event: SplitEvent) => void;
+};
+type PreventLog = {
+    actions: NavigationAction[];
+    record: (data: { action: NavigationAction }) => void;
+};
 type NavigatorProps = Partial<Omit<ComponentProps<typeof Split.Navigator>, "children">>;
-type Spies = { onEvent?: EventSpy; onPrevent?: PreventSpy };
+type Callbacks = {
+    onEvent?: (event: SplitEvent) => void;
+    onPrevent?: (data: { action: NavigationAction }) => void;
+};
 
 type SplitOptions = {
     navigator?: NavigatorProps;
@@ -38,17 +56,17 @@ type SplitOptions = {
     tasks?: SplitViewNavigationOptions;
     container?: Partial<NavigationContainerProps<Params>>;
     isAnimated?: boolean;
-    spies?: Spies;
+    callbacks?: Callbacks;
 };
 
 const Split = createSplitViewNavigator<Params>();
-const SpyContext = createContext<Spies>({});
+const CallbackContext = createContext<Callbacks>({});
 
 const useEventRecorder = <RouteName extends keyof Params>(
     navigation: SplitViewNavigationProp<Params, RouteName>,
     route: string,
 ): void => {
-    const { onEvent } = useContext(SpyContext);
+    const { onEvent } = useContext(CallbackContext);
 
     useEffect(() => {
         if (onEvent === undefined) {
@@ -97,6 +115,35 @@ const Lists = ({ navigation, route }: SplitViewScreenProps<Params, "Lists">): Re
                 }}
             />
         </GtkBox>
+    );
+};
+
+const SIDEBAR_LISTS = [
+    { id: "personal", title: "Personal" },
+    { id: "work", title: "Work" },
+];
+
+const ListBoxSidebar = ({ navigation }: SplitViewScreenProps<Params, "Lists">): ReactNode => {
+    const [selected, setSelected] = useState(0);
+    const hasContent = useNavigationState((state) => state.routes.length > 1);
+
+    return (
+        <GtkListBox
+            cssClasses={["navigation-sidebar"]}
+            selectedIndex={hasContent ? selected : -1}
+            onRowSelected={(row) => {
+                if (row === null) {
+                    return;
+                }
+
+                setSelected(row.getIndex());
+                navigation.navigate("Tasks", { listId: SIDEBAR_LISTS[row.getIndex()]?.id ?? "" });
+            }}
+        >
+            {SIDEBAR_LISTS.map((list) => (
+                <GtkLabel key={list.id}>{list.title}</GtkLabel>
+            ))}
+        </GtkListBox>
     );
 };
 
@@ -157,7 +204,7 @@ const Task = ({ navigation, route }: SplitViewScreenProps<Params, "Task">): Reac
 };
 
 const Draft = ({ navigation, route }: SplitViewScreenProps<Params, "Draft">): ReactNode => {
-    const { onPrevent } = useContext(SpyContext);
+    const { onPrevent } = useContext(CallbackContext);
     useEventRecorder(navigation, route.name);
 
     usePreventRemove(true, ({ data }) => {
@@ -168,7 +215,7 @@ const Draft = ({ navigation, route }: SplitViewScreenProps<Params, "Draft">): Re
 };
 
 const buildSplit = (options: SplitOptions = {}): ReactNode => (
-    <SpyContext value={options.spies ?? {}}>
+    <CallbackContext value={options.callbacks ?? {}}>
         <NavigationContainer {...options.container}>
             <Split.Navigator contentPlaceholder={<GtkLabel>Nothing Selected</GtkLabel>} {...options.navigator}>
                 <Split.Screen name="Lists" component={Lists} options={{ title: "Lists", ...options.lists }} />
@@ -177,25 +224,42 @@ const buildSplit = (options: SplitOptions = {}): ReactNode => (
                 <Split.Screen name="Draft" component={Draft} />
             </Split.Navigator>
         </NavigationContainer>
-    </SpyContext>
+    </CallbackContext>
+);
+
+const buildSidebarSplit = (collapseCondition: string): ReactNode => (
+    <NavigationContainer>
+        <Split.Navigator
+            initialRouteName="Tasks"
+            collapseCondition={collapseCondition}
+            contentPlaceholder={<GtkLabel>Nothing Selected</GtkLabel>}
+        >
+            <Split.Screen name="Lists" component={ListBoxSidebar} />
+            <Split.Screen name="Tasks" component={Tasks} initialParams={{ listId: "personal" }} />
+        </Split.Navigator>
+    </NavigationContainer>
+);
+
+const CollapsedState = ({ pane }: { pane: string }): ReactNode => {
+    const isCollapsed = useSplitViewCollapsed();
+
+    return <GtkLabel>{`${pane} ${isCollapsed ? "collapsed" : "expanded"}`}</GtkLabel>;
+};
+
+const CollapsedSidebar = (): ReactNode => <CollapsedState pane="Sidebar" />;
+const CollapsedContent = (): ReactNode => <CollapsedState pane="Content" />;
+
+const buildCollapsedStateSplit = (navigator: NavigatorProps): ReactNode => (
+    <NavigationContainer>
+        <Split.Navigator {...navigator}>
+            <Split.Screen name="Lists" component={CollapsedSidebar} />
+            <Split.Screen name="Tasks" component={CollapsedContent} initialParams={{ listId: "personal" }} />
+        </Split.Navigator>
+    </NavigationContainer>
 );
 
 const renderSplit = (options: SplitOptions = {}): Promise<RenderResult> =>
     render(buildSplit(options), { areAnimationsEnabled: options.isAnimated });
-
-const getAncestor = <T,>(widget: Gtk.Widget, type: WidgetClass<T>): T => {
-    let current: Gtk.Widget | null = widget;
-
-    while (current !== null) {
-        if (current instanceof type) {
-            return current;
-        }
-
-        current = current.getParent();
-    }
-
-    throw new Error("The widget has no ancestor of the requested type");
-};
 
 const splitView = (): Adw.NavigationSplitView =>
     getAncestor(screen.getByText("Lists Content"), Adw.NavigationSplitView);
@@ -208,13 +272,42 @@ const pressKeys = async (text: string, keys: string): Promise<void> => {
     await userEvent.keyboard(await screen.findByText(text), keys);
 };
 
-const createStateSpy = (): StateSpy => vi.fn<(state: NavigationState | undefined) => void>();
-const createEventSpy = (): EventSpy => vi.fn<(event: SplitEvent) => void>();
-const createPreventSpy = (): PreventSpy => vi.fn<(data: { action: NavigationAction }) => void>();
+const createStateLog = (): StateLog => {
+    const states: (NavigationState | undefined)[] = [];
+
+    return {
+        states,
+        record: (state) => {
+            states.push(state);
+        },
+    };
+};
+
+const createEventLog = (): EventLog => {
+    const events: SplitEvent[] = [];
+
+    return {
+        events,
+        record: (event) => {
+            events.push(event);
+        },
+    };
+};
+
+const createPreventLog = (): PreventLog => {
+    const actions: NavigationAction[] = [];
+
+    return {
+        actions,
+        record: ({ action }) => {
+            actions.push(action);
+        },
+    };
+};
 const getRouteNames = (state: NavigationState | undefined): string[] => state?.routes.map((route) => route.name) ?? [];
 
-const expectRouteNames = (onStateChange: StateSpy, names: string[]): void => {
-    expect(getRouteNames(onStateChange.mock.lastCall?.[0])).toEqual(names);
+const expectRouteNames = (stateLog: StateLog, names: string[]): void => {
+    expect(getRouteNames(stateLog.states.at(-1))).toEqual(names);
 };
 
 const expectVisible = (text: string): void => {
@@ -226,19 +319,19 @@ const expectHidden = (text: string): void => {
 };
 
 export {
+    buildCollapsedStateSplit,
+    buildSidebarSplit,
     buildSplit,
     clickButton,
-    createEventSpy,
-    createPreventSpy,
-    createStateSpy,
+    createEventLog,
+    createPreventLog,
+    createStateLog,
     expectHidden,
     expectRouteNames,
     expectVisible,
-    getAncestor,
     type Params,
     pressKeys,
     renderSplit,
     Split,
-    type SplitEvent,
     splitView,
 };

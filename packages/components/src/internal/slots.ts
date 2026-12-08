@@ -43,15 +43,7 @@ function trackPath(slots: SlotMap, path: string): void {
         return;
     }
 
-    const level = slots.get(key.levelPath);
-
-    if (level === undefined) {
-        slots.set(key.levelPath, new Set([key.slot]));
-
-        return;
-    }
-
-    level.add(key.slot);
+    slots.getOrInsertComputed(key.levelPath, () => new Set()).add(key.slot);
 }
 
 function trackPaths(paths: Iterable<string>): SlotMap {

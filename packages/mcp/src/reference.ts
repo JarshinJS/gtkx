@@ -1,9 +1,27 @@
-import { type ApiReference, type ApiSymbol, loadApiReference, resolveGirPath, resolveLibraries } from "@gtkx/codegen";
+import {
+    type ApiReference,
+    type ApiSymbol,
+    loadApiReference,
+    mergeOmittedProps,
+    resolveGirPath,
+    resolveLibraries,
+} from "@gtkx/codegen";
+import { readBuiltinElementsForDocs } from "@gtkx/codegen/internal";
 import { loadConfig } from "@gtkx/config";
+import { errorMessage } from "@gtkx/utils";
+import {
+    configCandidatePaths,
+    configDependenciesFor,
+    LIBRARY_APPLICATION_ID,
+    resolveAcceptedChildTypes,
+    resolveElementProps,
+    resolveLazyElements,
+    resolveOmittedProps,
+} from "@gtkx/config/internal";
 import { type McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { type CallToolResult, ErrorCode, McpError, type ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import { existsSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { z } from "zod";
 import { defineTool, textContent, textError, type Tool, type ToolArgs } from "./tool.js";
 
@@ -58,7 +76,6 @@ type ResourceServer = Pick<McpServer, "registerResource">;
 
 const FRESHNESS_INTERVAL_MS = 2000;
 const FAILURE_RETRY_MS = 5000;
-const CONFIG_EXTENSIONS = ["ts", "mts", "cts", "js", "mjs", "cjs", "json"];
 
 const PROJECT_SOURCE_LABELS: Record<ProjectSource, string> = {
     argument: "requested with `projectRoot`",
@@ -76,11 +93,19 @@ const SYMBOL_KIND = z.enum([
     "alias",
     "function",
     "constant",
+    "constructor",
+    "staticMethod",
+    "property",
+    "signal",
+    "method",
+    "field",
 ]);
 
 const SYMBOL_DESCRIPTION =
-    "Qualified symbol name (`Gtk.Button`, `Gtk.Orientation`, `GLib.idleAdd`), JSX element name (`GtkButton`), " +
-    "or bare symbol name when unambiguous (`Button`).";
+    "Qualified symbol name (`Adw.Toast`, `Gtk.Orientation`, `GLib.idleAdd`), JSX element name (`AdwToast`), " +
+    "bare symbol name when unambiguous (`Toast`), or a class, interface or record member named after its owner " +
+    "(`Gio.File.replaceContentsAsync`, `Gtk.Window.close-request`, `Gdk.RGBA.red`) or after the JSX element of " +
+    "its class (`AdwToast.title`), which returns only that member's section. A member a class inherits resolves to the ancestor or interface that documents it.";
 
 const PROJECT_ROOT_DESCRIPTION =
     "Directory of the GTKX project whose bindings to document, absolute or relative to the working directory. " +
@@ -96,21 +121,29 @@ const listApiShape = {
     namespace: z
         .string()
         .optional()
-        .describe("Namespace to list (e.g. `Gtk`, `Adw`, `Gio`). Omit for an overview of all namespaces."),
+        .describe("Namespace to list (e.g. `Adw`, `Gtk`, `Gio`). Omit for an overview of all namespaces."),
 };
 
 const searchApiShape = {
     ...projectRootShape,
-    query: z.string().describe("Case-insensitive substring of a symbol name, e.g. `headerbar` or `orientation`."),
-    namespace: z.string().optional().describe("Restrict matches to one namespace (e.g. `Gtk`)."),
-    kind: SYMBOL_KIND.optional().describe("Restrict matches to one symbol kind."),
+    query: z
+        .string()
+        .describe(
+            "Case-insensitive substring of a symbol or member name, e.g. `headerbar`, `replaceContentsAsync` or " +
+                "`close-request`. Include the owner, or the JSX element of a class, to list its members: " +
+                "`Gio.File.replace` or `GtkButton.icon`.",
+        ),
+    namespace: z.string().optional().describe("Restrict matches to one namespace (e.g. `Adw`)."),
+    kind: SYMBOL_KIND.optional().describe("Restrict matches to one symbol or member kind."),
     limit: z.number().int().min(1).optional().describe("Maximum number of results (default: 20)."),
 };
 
 const apiDocsShape = {
     ...projectRootShape,
     symbol: z.string().describe(SYMBOL_DESCRIPTION),
-    kind: SYMBOL_KIND.optional().describe("Disambiguate when several kinds share the symbol name."),
+    kind: SYMBOL_KIND.optional().describe(
+        "Disambiguate when several kinds share the name, such as a class and its JSX element, or a signal and a method.",
+    ),
 };
 
 const watchFile = (path: string): WatchedFile => {
@@ -128,10 +161,9 @@ const isFresh = (loaded: LoadedReference): boolean =>
         const current = watchFile(file.path);
 
         return current.mtimeMs === file.mtimeMs && current.size === file.size;
-    });
+    }) && loaded.reference.hasFreshInputs();
 
-const hasConfigFile = (directory: string): boolean =>
-    CONFIG_EXTENSIONS.some((extension) => existsSync(join(directory, `gtkx.config.${extension}`)));
+const hasConfigFile = (directory: string): boolean => configCandidatePaths(directory).some(existsSync);
 
 const findProjectRoot = (start: string): string | undefined => {
     const current = resolve(start);
@@ -144,8 +176,10 @@ const findProjectRoot = (start: string): string | undefined => {
     return parent === current ? undefined : findProjectRoot(parent);
 };
 
+const projectRootOf = (path: string): string => findProjectRoot(path) ?? resolve(path);
+
 const projectAt = (candidate: string, source: ProjectSource): ResolvedProject => ({
-    root: findProjectRoot(candidate) ?? resolve(candidate),
+    root: projectRootOf(candidate),
     source,
 });
 
@@ -172,53 +206,55 @@ const resolveProject = (
 };
 
 const loadReference = async (requestedRoot: string): Promise<LoadedReference> => {
-    const { config, configFile, root } = await loadConfig(requestedRoot);
+    const loaded = await loadConfig(requestedRoot, { defaultApplicationId: LIBRARY_APPLICATION_ID });
+    const { config, root } = loaded;
 
     if (config.codegen === false) {
         throw new Error(
             `codegen is disabled for the project at ${root}, so there are no generated bindings to document. ` +
-            "Remove `codegen: false` from gtkx.config.ts to use the API reference, or point the `projectRoot` " +
-            "argument at another project.",
+                "Remove `codegen: false` from gtkx.config.ts to use the API reference, or point the `projectRoot` " +
+                "argument at another project.",
         );
     }
 
-    const girPath = resolveGirPath(config.girPath);
+    const girPath = resolveGirPath(config.girPath, root);
 
     if (girPath.length === 0) {
         throw new Error(
             "No GIR search paths available. Install gobject-introspection " +
-            "(Linux: `sudo dnf install gobject-introspection-devel` or `sudo apt install libgirepository1.0-dev`), " +
-            "or set `girPath` in gtkx.config.ts.",
+                "(Linux: `sudo dnf install gobject-introspection-devel` or `sudo apt install libgirepository1.0-dev`), " +
+                "or set `girPath` in gtkx.config.ts.",
         );
     }
 
-    const libraries = resolveLibraries(config.libraries, girPath);
+    const libraries = resolveLibraries(config.libraries);
+    const builtin = await readBuiltinElementsForDocs();
 
     const reference = loadApiReference({
         libraries,
         girPath,
-        isByteArrayTyped: config.future?.v2ByteArrays === true,
-        isValueUnwrapped: config.future?.v2ValueReturns === true,
-        isFinishTrimmed: config.future?.v2FinishResults === true,
-        isInoutInPlace: config.future?.v2InoutReturns === true,
+        resolveFrom: root,
+        props: { ...builtin.props, ...resolveElementProps(config.elements, root) },
+        omittedProps: mergeOmittedProps(builtin.omittedProps, resolveOmittedProps(config.elements)),
+        lazyElements: [...builtin.lazyElements, ...resolveLazyElements(config.elements)],
+        acceptedChildTypes: { ...builtin.acceptedChildTypes, ...resolveAcceptedChildTypes(config.elements) },
+        future: config.future,
     });
 
-    const watched = [watchFile(resolve(root, configFile)), ...reference.girFiles.map((file) => watchFile(file))];
+    const watched = [
+        ...new Set([...configDependenciesFor(loaded), ...configCandidatePaths(root), ...reference.inputFiles]),
+    ].map(watchFile);
 
     return { reference, root, watched };
 };
 
-const markFailed = async (entry: CacheEntry): Promise<void> => {
-    try {
-        await entry.pending;
-    } catch {
-        entry.failedAt = Date.now();
-    }
-};
-
 const startLoad = (cache: ReferenceCache, root: string): CacheEntry => {
     const entry: CacheEntry = { pending: loadReference(root), verifiedAt: Date.now(), failedAt: undefined };
-    void markFailed(entry);
+
+    void entry.pending.catch(() => {
+        entry.failedAt = Date.now();
+    });
+
     cache.set(root, entry);
 
     return entry;
@@ -256,11 +292,9 @@ const currentReference = async (cache: ReferenceCache, root: string): Promise<Lo
     return revalidate(cache, root, entry).pending;
 };
 
-const defaultWorkingDirectory = (): string => process.cwd();
-
 const createReferenceProvider = (options: ReferenceProviderOptions): ReferenceProvider => {
     const cache: ReferenceCache = new Map();
-    const getWorkingDirectory = options.getWorkingDirectory ?? defaultWorkingDirectory;
+    const getWorkingDirectory = options.getWorkingDirectory ?? (() => process.cwd());
 
     const resolve = (projectRoot?: string): ResolvedProject =>
         resolveProject(getWorkingDirectory(), options.getAppRoot, projectRoot);
@@ -296,32 +330,19 @@ const scopedResult = async (
 
         return withProjectNote(render(scoped.reference), projectNote(scoped));
     } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-
-        return withProjectNote(textError(message), projectNote(resolved));
+        return withProjectNote(textError(errorMessage(error)), projectNote(resolved));
     }
 };
 
 const formatCandidates = (candidates: ApiSymbol[]): string =>
     candidates.map((candidate) => `- ${candidate.namespace}.${candidate.name} (${candidate.kind})`).join("\n");
 
-const buildSearchOptions = (args: ToolArgs<typeof searchApiShape>): SearchOptions => {
-    const options: SearchOptions = { query: args.query };
-
-    if (args.namespace !== undefined) {
-        options.namespace = args.namespace;
-    }
-
-    if (args.kind !== undefined) {
-        options.kinds = [args.kind];
-    }
-
-    if (args.limit !== undefined) {
-        options.limit = args.limit;
-    }
-
-    return options;
-};
+const buildSearchOptions = (args: ToolArgs<typeof searchApiShape>): SearchOptions => ({
+    query: args.query,
+    ...(args.namespace !== undefined && { namespace: args.namespace }),
+    ...(args.kind !== undefined && { kinds: [args.kind] }),
+    ...(args.limit !== undefined && { limit: args.limit }),
+});
 
 const listApiResult = (reference: ReferenceApi, namespace: string | undefined): CallToolResult => {
     if (namespace === undefined) {
@@ -346,7 +367,9 @@ const searchApiResult = (reference: ReferenceApi, args: ToolArgs<typeof searchAp
     const results = reference.search(buildSearchOptions(args));
 
     if (results.length === 0) {
-        return textContent(`No symbols matched "${args.query}". Try a shorter substring or \`gtkx_list_api\`.`);
+        return textContent(
+            `No symbols or members matched "${args.query}". Try a shorter substring or \`gtkx_list_api\`.`,
+        );
     }
 
     return textContent(JSON.stringify(results, null, 2));
@@ -362,7 +385,7 @@ const apiDocsResult = (reference: ReferenceApi, args: ToolArgs<typeof apiDocsSha
     if (result.outcome === "ambiguous") {
         return textError(
             `"${args.symbol}" matches several symbols. Pass a qualified name or a kind:\n` +
-            formatCandidates(result.candidates),
+                formatCandidates(result.candidates),
         );
     }
 
@@ -375,8 +398,9 @@ const listApiTool = (provider: ReferenceProvider): Tool =>
         title: "List API reference",
         kind: "readOnly",
         description:
-            "List the project's generated GTK4 bindings API (`@gtkx/gi` and `@gtkx/jsx`). Without a namespace, " +
-            "returns every namespace with symbol counts; with a namespace, lists all of its symbols grouped by kind.",
+            "List the project's generated bindings API (`@gtkx/gi` and `@gtkx/jsx`), including Adwaita, " +
+            "GTK4, and its declared GIR libraries. Without a namespace, returns every namespace with symbol counts; " +
+            "with a namespace, lists all of its symbols grouped by kind.",
         inputSchema: listApiShape,
         handler: ({ namespace, projectRoot }) =>
             scopedResult(provider, projectRoot, (reference) => listApiResult(reference, namespace)),
@@ -388,8 +412,10 @@ const searchApiTool = (provider: ReferenceProvider): Tool =>
         title: "Search API reference",
         kind: "readOnly",
         description:
-            "Search the project's generated GTK4 bindings API by symbol name. Returns matching symbols with " +
-            "their namespace, kind, and a one-line summary; fetch full pages with `gtkx_get_api_docs`.",
+            "Search the project's generated bindings API by name: classes, interfaces, records, enums, functions " +
+            "and other symbols, and the constructors, static methods, properties, signals, methods and record " +
+            "fields of classes, interfaces and records. Returns the best matches first, with namespace, kind and " +
+            "a one-line summary; a member's name is `Owner.member`. Read one with `gtkx_get_api_docs`.",
         inputSchema: searchApiShape,
         handler: (args) => scopedResult(provider, args.projectRoot, (reference) => searchApiResult(reference, args)),
     });
@@ -400,9 +426,10 @@ const getApiDocsTool = (provider: ReferenceProvider): Tool =>
         title: "Get API docs",
         kind: "readOnly",
         description:
-            "Get the full reference page for one symbol of the project's generated GTK4 bindings: JSX elements " +
+            "Get the reference page for one symbol of the project's generated bindings: JSX elements " +
             "(props, signals, methods) or `@gtkx/gi` classes, interfaces, records, enums, callbacks, aliases, " +
-            "functions, and constants.",
+            "functions, and constants. A class page can run to hundreds of kilobytes; pass a member name such " +
+            "as `Gio.File.replaceContentsAsync` to get only that member's section.",
         inputSchema: apiDocsShape,
         handler: (args) => scopedResult(provider, args.projectRoot, (reference) => apiDocsResult(reference, args)),
     });
@@ -428,9 +455,6 @@ const withLoadFallback = async <T>(load: () => Promise<T>, fallback: T): Promise
     }
 };
 
-const namesStartingWith = (names: string[], value: string): string[] =>
-    names.filter((name) => name.toLowerCase().startsWith(value.toLowerCase()));
-
 const completeNames = (
     provider: ReferenceProvider,
     value: string,
@@ -439,13 +463,13 @@ const completeNames = (
     withLoadFallback(async () => {
         const { reference } = await provider.get();
 
-        return namesStartingWith(collect(reference), value);
+        return collect(reference).filter((name) => name.toLowerCase().startsWith(value.toLowerCase()));
     }, []);
 
 const namespaceCompleter =
     (provider: ReferenceProvider) =>
-        (value: string): Promise<string[]> =>
-            completeNames(provider, value, (reference) => reference.namespaces().map((summary) => summary.name));
+    (value: string): Promise<string[]> =>
+        completeNames(provider, value, (reference) => reference.namespaces().map((summary) => summary.name));
 
 const completeSymbol = (provider: ReferenceProvider, namespace: string, value: string): Promise<string[]> => {
     if (namespace.length === 0) {
@@ -485,7 +509,7 @@ const registerIndexResource = (server: ResourceServer, provider: ReferenceProvid
         "gtkx://reference/index",
         {
             title: "GTKX API reference index",
-            description: "Namespaces of the project's generated GTK4 bindings, with symbol and JSX element counts.",
+            description: "Namespaces of the project's generated bindings, with symbol and JSX element counts.",
             mimeType: "text/markdown",
         },
         async (uri) => {
@@ -521,7 +545,7 @@ const registerNamespaceResource = (server: ResourceServer, provider: ReferencePr
         }),
         {
             title: "GTKX namespace reference",
-            description: "All symbols of one namespace of the project's generated GTK4 bindings, grouped by kind.",
+            description: "All symbols of one namespace of the project's generated bindings, grouped by kind.",
             mimeType: "text/markdown",
         },
         async (uri, variables) => {
@@ -552,7 +576,7 @@ const registerSymbolResource = (server: ResourceServer, provider: ReferenceProvi
         {
             title: "GTKX symbol reference",
             description:
-                "Reference page for one symbol of the project's generated GTK4 bindings: a JSX element or a " +
+                "Reference page for one symbol of the project's generated bindings: a JSX element or a " +
                 "class, interface, record, enum, callback, alias, function, or constant.",
             mimeType: "text/markdown",
         },
@@ -570,6 +594,8 @@ const registerReferenceResources = (server: ResourceServer, provider: ReferenceP
 export {
     createReferenceProvider,
     buildReferenceTools,
+    findProjectRoot,
+    projectRootOf,
     registerReferenceResources,
     type ReferenceProvider,
 };

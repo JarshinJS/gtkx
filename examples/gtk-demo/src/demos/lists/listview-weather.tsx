@@ -1,6 +1,7 @@
 import { ListView } from "@gtkx/components";
 import * as Gtk from "@gtkx/gi/gtk";
 import { GtkBox, GtkImage, GtkLabel, GtkScrolledWindow } from "@gtkx/jsx/gtk";
+import { once } from "@gtkx/utils";
 import type { Demo } from "../types.js";
 import sourceCode from "./listview-weather.tsx?raw";
 import rawWeatherData from "./listview_weather.txt?raw";
@@ -37,6 +38,17 @@ const WEATHER_ICONS: Record<WeatherType, string> = {
     storm: "weather-storm-symbolic",
 };
 
+const WEATHER_LABELS: Record<WeatherType, string> = {
+    clear: "Clear",
+    "few-clouds": "Few clouds",
+    fog: "Fog",
+    overcast: "Overcast",
+    "showers-scattered": "Scattered showers",
+    showers: "Showers",
+    snow: "Snow",
+    storm: "Storm",
+};
+
 const PRECIPITATION_CODES: WeatherCode[] = [
     { code: "SN", weatherType: "snow" },
     { code: "TS", weatherType: "storm" },
@@ -60,12 +72,8 @@ const listviewWeatherDemo: Demo = {
     id: "listview-weather",
     title: "Lists/Weather",
     description:
-        "This demo shows a few of the rarer features of GtkListView and how they can be used to display " +
-        "weather information.\n\nThe hourly weather info uses a horizontal listview. This is easy to achieve " +
-        "because GtkListView implements the GtkOrientable interface. To make the items in the list stand out " +
-        "more, the listview uses separators.\n\nA GtkNoSelectionModel is used to make sure no item in the list " +
-        "can be selected. All other interactions with the items is still possible.\n\nThe dataset used here " +
-        "has 70 000 items.",
+        "This demo renders 70 000 hourly weather records in a horizontal GtkListView. Its JSX props add " +
+        "separators and keep the rows non-selectable while preserving their other interactions.",
     keywords: [],
     component: ListViewWeatherDemo,
     sourceCode,
@@ -177,6 +185,8 @@ function parseWeatherData(): WeatherInfo[] {
     return state.data;
 }
 
+const getWeatherData = once(parseWeatherData);
+
 function renderWeatherItem({ item }: { item: WeatherInfo }) {
     return (
         <GtkBox orientation={Gtk.Orientation.VERTICAL} vexpand>
@@ -187,6 +197,7 @@ function renderWeatherItem({ item }: { item: WeatherInfo }) {
                 iconName={WEATHER_ICONS[item.weatherType]}
                 iconSize={Gtk.IconSize.LARGE}
                 valign={Gtk.Align.START}
+                accessibleLabel={WEATHER_LABELS[item.weatherType]}
             />
             <GtkLabel widthChars={4} vexpand valign={Gtk.Align.END}>
                 {`${String(Math.round(item.temperature))}°`}
@@ -196,14 +207,12 @@ function renderWeatherItem({ item }: { item: WeatherInfo }) {
 }
 
 function ListViewWeatherDemo() {
-    const weatherData = parseWeatherData();
+    const weatherData = getWeatherData();
 
     return (
         <GtkScrolledWindow name="scrolled" vexpand hexpand>
             <ListView
                 name="list-view"
-                estimatedItemWidth={56}
-                estimatedItemHeight={80}
                 orientation={Gtk.Orientation.HORIZONTAL}
                 showSeparators
                 selectionMode={Gtk.SelectionMode.NONE}

@@ -1,128 +1,70 @@
 ---
 title: "CSS"
-description: "Style native widgets with GTK4's own CSS engine: the style prop, the @gtkx/css tagged template, generated class names, cx, global styles, and dark style."
+description: "Apply widget styles and reusable classes in GTKX."
 ---
 
 # CSS
 
-GTK4 resolves its own CSS, and GTKX gives you two ways to write it. Every widget element takes a `style` prop for the declarations that belong to that one widget, and `@gtkx/css` is Emotion-style CSS-in-JS for the ones worth naming: you write styles next to your components, and it hands back class names that GTK4 resolves.
+GTKX provides a `style` prop for individual widgets and `@gtkx/css` for reusable styles. Use [Adwaita's style classes](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/style-classes.html) for standard widget styling. For custom rules, use [GTK's supported CSS properties](https://docs.gtk.org/gtk4/css-properties.html); keep layout in widget props.
 
-## The `style` prop
+## Style one widget
 
-Every element that renders a `Gtk.Widget` takes a `style` prop: an object of declarations, spelled the way React DOM spells them, that applies to that widget and nothing else.
+The `style` prop accepts an object with camelCase property names:
 
 ```tsx
 import { GtkLabel } from "@gtkx/jsx/gtk";
 
-<GtkLabel label="Overdue" style={{ color: "var(--error-color)", fontWeight: 700 }} />;
-```
-
-Numbers get `px` appended, except on the properties that are unitless on the web, which are `opacity`, `fontWeight`, `lineHeight` and `animationIterationCount`, so `minHeight: 48` is `min-height: 48px`. Any other unit goes in as a string.
-
-A key that starts with `&` nests a block under a selector built from it, the same way it works inside a `css` template:
-
-```tsx
-import { GtkButton } from "@gtkx/jsx/gtk";
-
-<GtkButton
-    label="Delete"
-    style={{
-        color: "var(--error-color)",
-        "&:hover": { background: "alpha(var(--error-color), 0.1)" },
-        "& label": { fontWeight: 700 },
-    }}
+<GtkLabel
+    label="Overdue"
+    style={{ color: "var(--error-color)", fontWeight: 700 }}
 />;
 ```
 
-The `&` is not optional, and the type enforces it: a bare `":hover"` key would compile to a *descendant* `:hover`, which is not what it reads like. Every rule has to start from the widget's own class, and one that does not is dropped with a warning instead of applied, so a declaration cannot break out of its block and repaint the rest of the window. A combinator after the `&` does reach past the widget on purpose, which is what `& label` above relies on.
+Keys starting with `--` set CSS custom properties, which the widget and its descendants read through `var()`. Overriding Adwaita's variables recolors a subtree:
 
-Setting the prop to `undefined` or `null` removes the declarations again. A spring can drive the whole object or an individual declaration; see [Animations](/guide/animations).
+<<< @/figures/guide/css-accent.tsx [src/accent-override.tsx]
 
-### GTK4 CSS has no layout
+<figure class="result">
+    <img class="result-light" src="/figures/guide-css-accent-light.png" width="360" height="260" loading="lazy" alt="A window titled CSS with a blue Publish button and a green Save button side by side." />
+    <img class="result-dark" src="/figures/guide-css-accent-dark.png" width="360" height="260" loading="lazy" alt="A window titled CSS with a blue Publish button and a green Save button side by side." />
+    <figcaption>Captured from the sample above. Only <strong>Save</strong>, inside the box that overrides the accent variables, turns green.</figcaption>
+</figure>
 
-GTK4's CSS engine covers paint and typography, and stops there. Colors, backgrounds, borders and border radius, shadows, outlines, filters, fonts, letter spacing, text decoration, `transform`, `transition` and `animation` all resolve, and so do `padding`, `margin`, `min-width` and `min-height`. There is no `width`, `height`, `display`, `position`, `flex-direction`, `gap`, `text-align`, `cursor`, `z-index` or `overflow`: GTK4 has no such properties, and a rule that sets one is reported as a warning during development and then ignored.
+Use `style` for values specific to one widget, such as a color computed from props. GTKX batches these updates through a shared style provider, but frequent changes still make GTK recalculate styles. Prefer native animated properties or CSS transitions when they express the effect. See [Animations](/guide/animations) for animated styles.
 
-Layout belongs to the widget instead, so it stays in props. `widthRequest` and `heightRequest` ask for a size, `halign`, `valign`, `hexpand` and `vexpand` place a widget in the space it is given, a `GtkBox`'s `orientation` and `spacing` lay out a row or a column, a `GtkLabel`'s `xalign` and `justify` align text, and a `GtkScrolledWindow` is what clips and scrolls. `style` is typed as a curated list of properties rather than the whole web set for this reason: <span v-pre>`style={{ display: "flex" }}`</span> fails to compile, instead of turning into a runtime warning you have to notice.
+## Create reusable classes
 
-### Choosing between `style` and a class
+`css` accepts a tagged template or style object and returns a class name for `cssClasses`:
 
-Reach for `style` when the declarations belong to one widget and nowhere else: a color derived from data, a one-off `min-height`, a `transform` a spring is driving. Reach for `css` and `cssClasses` when they are worth naming, when several widgets share the same look, or when you need something `style` deliberately cannot express, such as `@keyframes`, a `@media` query, a custom property, a `-gtk-` property, or a selector that does not start from the widget it is written on. The two mix on one element, and `cssClasses` keeps whatever you put in it.
+<<< @/figures/guide/css-overdue.tsx [src/due-label.tsx]
 
-### One provider per widget
+<figure class="result">
+    <img class="result-light" src="/figures/guide-css-overdue-light.png" width="360" height="200" loading="lazy" alt="A window titled CSS with the word Overdue in bold red at its center." />
+    <img class="result-dark" src="/figures/guide-css-overdue-dark.png" width="360" height="200" loading="lazy" alt="A window titled CSS with the word Overdue in bold red at its center." />
+    <figcaption>Captured from the sample above. The label takes the theme's error color in each color scheme.</figcaption>
+</figure>
 
-Each styled widget gets a `Gtk.CssProvider` of its own holding exactly one rule, keyed by a class the reconciler adds to the widget, so changing `style` reparses that one rule and no other CSS in the app. GTK still invalidates the display's style on every reload, though, which is work that grows with how many widgets are on screen rather than with how many of them are styled: driving `style` from a spring is cheap in a small tree, and animating many widgets at once in a large one is not. That provider sits one priority step above the stylesheet the generated classes go into, which is what makes a declaration in `style` outrank the same declaration coming from `cssClasses`. The generated class is an ordinary class named `gtkx-s` followed by a number: it shows up in `getCssClasses()` and it counts against `toHaveClass` under `{ exact: true }`. Do not write selectors against it.
+Use these classes for styles shared by several widgets, or for rules such as `@media` and `@keyframes` that the `style` prop does not expose.
 
-## The `css` tagged template
+## Combine classes
 
-`css` returns a generated class name for the styles you write, and that string goes straight into `cssClasses`:
-
-```ts
-import { css } from "@gtkx/css";
-
-export const listDot = (color: string): string => css`
-    min-width: 12px;
-    min-height: 12px;
-    border-radius: 9999px;
-    background: ${color};
-`;
-```
-
-```tsx
-<GtkBox cssClasses={[listDot(list.color)]} />;
-```
-
-Interpolation is ordinary JavaScript, and identical styles resolve to the same class and are inserted once, so calling `css` on every render costs nothing extra. Interpolating a previously generated class name into another `css` call inlines its styles, exactly as Emotion composition works.
-
-Adwaita exposes its palette as CSS custom properties, so use `var(--accent-bg-color)` in new styles; GTK4's own `@`-prefixed color names such as `@card_bg_color` still work. A property GTK4 does not understand is reported as a warning during development instead of failing silently.
-
-## Transitions and keyframes
-
-GTK4 animates from CSS, so `transition` and `animation` behave the way they do on the web, and both belong in the same `css` template as the rest of a widget's styles:
-
-```ts
-import { css } from "@gtkx/css";
-
-export const pendingRow = css`
-    background: alpha(var(--accent-bg-color), 0.08);
-    transition: background 200ms ease-out;
-    animation: tasks-pulse 1.2s ease-in-out infinite;
-
-    &:hover {
-        background: alpha(var(--accent-bg-color), 0.16);
-    }
-
-    @keyframes tasks-pulse {
-        50% {
-            background: alpha(var(--accent-bg-color), 0.24);
-        }
-    }
-`;
-```
-
-Keyframes names are global rather than hashed, so give them a prefix of your own to keep two components from claiming the same name.
-
-## Combining classes with `cx`
-
-`cx` returns a `string[]` for `cssClasses`, drops falsy tokens, and mixes generated classes freely with the style classes Adwaita ships, such as `suggested-action`:
+[`cx`](/reference/@gtkx/css/variables/cx) returns the array that `cssClasses` expects:
 
 ```tsx
 import { css, cx } from "@gtkx/css";
 import { GtkButton } from "@gtkx/jsx/gtk";
 
-const swatch = css`
-    min-width: 48px;
-    min-height: 32px;
-    border-radius: 4px;
-`;
+const action = css({ minWidth: 96 });
 
-<GtkButton cssClasses={cx(swatch, isSelected && "suggested-action")} />;
+<GtkButton
+    label="Save"
+    cssClasses={cx(action, canSave && "suggested-action")}
+/>;
 ```
 
-When two or more generated classes appear in one `cx` call, they merge into a single class and the last argument wins on conflicting properties. Raw class names pass through untouched. A declaration in the `style` prop beats all of them whatever order they were inserted in, because the prop's own provider is registered one priority step above the stylesheet these classes live in.
+## Apply global rules
 
-## Global styles
-
-`injectGlobal` inserts rules without scoping them to a generated class, which is how you target widget node names or define theme-wide rules:
+`injectGlobal` inserts selectors without a generated class:
 
 ```ts
 import { injectGlobal } from "@gtkx/css";
@@ -134,24 +76,46 @@ injectGlobal`
 `;
 ```
 
-Importing a plain `.css` file works too: the GTKX CLI compiles the import into an `injectGlobal` call with the file's content.
+### Import a stylesheet
 
-## Dark style and theming
+A plain `.css` import also works: the GTKX CLI turns it into an `injectGlobal` call. Global rules remain installed for the application's lifetime.
 
-Light or dark cannot be forced from CSS. Set the color scheme through `Adw.StyleManager` instead:
+The stylesheets that a [component library](/guide/workspaces#component-libraries) imports rank below the application's, as Adwaita's do. An application rule overrides a library rule whatever the order of their imports and their specificity, so the application can restyle the library's widgets.
+
+Relative references in the file are bundled with the app. A relative `url()`, such as `background-image: url("../data/paper.png")`, becomes a [`?resource`](/guide/assets#resources) file, and a relative `@import` loads that stylesheet before the file's own rules.
+
+Other `url()` values reach GTK unchanged. A `resource://` or `file://` URI loads, but an absolute path such as `url("/com/example/Tasks/paper.png")` draws nothing, because the installed stylesheet has no location to resolve it against; `gtkx dev` and `gtkx build` warn about it. In `css` and `style`, interpolate a `?resource` import instead:
 
 ```ts
-import * as Adw from "@gtkx/gi/adw";
+import { css } from "@gtkx/css";
+import paperPath from "../data/paper.png?resource";
 
-Adw.StyleManager.getDefault().setColorScheme(Adw.ColorScheme.FORCE_DARK);
+const paper = css`
+    background-image: url("resource://${paperPath}");
+`;
 ```
 
-Every theme color re-resolves automatically when the scheme flips. To vary your own rules by scheme, wrap them in `@media (prefers-color-scheme: dark)` inside a `css` template:
+### Load Adwaita's `style.css`
+
+A stylesheet imported with [`?resource`](/guide/assets#resources) is bundled unchanged rather than installed. Use this for the `style.css` that [Adwaita loads](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.Application.html#automatic-resources) from the application's resource base path, as in a ported GNOME application:
+
+```ts
+import "../data/style.css?resource=/com/example/Tasks/style.css";
+import "../data/paper.png?resource=/com/example/Tasks/paper.png";
+```
+
+GTK resolves `url()` values in that file against its resource path, so `url("paper.png")` and `url("/com/example/Tasks/paper.png")` both load the image imported beside it. Import each image the stylesheet references at its matching path, since GTKX bundles only imported files. `gtkx build` warns about a `url()` or `@import` under the application's resource base path that names no bundled file.
+
+## Follow appearance preferences
+
+Media queries in `css`, `injectGlobal` and imported `.css` files follow the color scheme resolved by [Adw.StyleManager](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.StyleManager.html), including an application override. It also follows the system's contrast preference and, on GTK 4.22 or later, reduced-motion preference.
+
+Use theme variables in custom styles so their colors follow the active appearance. When a rule needs to change by preference, place its `@media` block inside `css`:
 
 ```ts
 import { css } from "@gtkx/css";
 
-export const card = css`
+const card = css`
     background: var(--card-bg-color);
     box-shadow: 0 1px 3px var(--shade-color);
 
@@ -161,10 +125,17 @@ export const card = css`
 `;
 ```
 
-The query follows whatever the app resolves to, so it tracks both the desktop's preference and a scheme the app forces through `Adw.StyleManager`. `@media (prefers-contrast: more)` follows the system's high-contrast preference the same way, and `@media (prefers-reduced-motion: reduce)` does too on GTK 4.22 or later.
+See [Add Preferences](/tutorial/preferences-and-theming#read-and-bind-settings) for an application preference that switches the scheme.
 
-The [Preferences and Theming](/tutorial/preferences-and-theming) tutorial chapter builds a preference that switches the scheme at runtime.
+## Use a bundled font
 
-## Next
+A `?font` import bundles the font and returns its family name. Pass that name directly to `fontFamily`:
 
-Continue with [Animations](/guide/animations) to drive widget properties with springs.
+```tsx
+import { GtkLabel } from "@gtkx/jsx/gtk";
+import bodyFont from "../data/fonts/Inter-Regular.otf?font";
+
+<GtkLabel label="Bundled" style={{ fontFamily: bodyFont }} />;
+```
+
+To add a font for fallback coverage without selecting it, use a side-effect import such as `import "../data/fonts/NotoSansKR.otf?font";`. See [Fonts](/guide/assets#fonts) for font imports.

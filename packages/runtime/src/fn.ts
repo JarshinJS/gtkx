@@ -1,16 +1,19 @@
-import type { CallDescriptor, Descriptor, ExternalObject, Handle, Ref } from "@gtkx/native";
-import { call, bind as nativeBind } from "@gtkx/native";
+import type { BoundCall, ExternalObject, Handle, Ref } from "./native.js";
+import { bind as nativeBind, createFunction } from "./native.js";
+import type { Descriptor } from "./descriptor-types.js";
 import type { RefSeeds } from "./vfunc-seeds.js";
 import { type Arg, isCallerAllocatedArg, isOutputArg, isRefArg, isUnpackedArg, requiresInputArg } from "./arg.js";
+import { type CallPlan, compileCallPlan, createCall } from "./call.js";
+import { callLayout } from "./call-layout.js";
 import { wrapCallbackValue } from "./callback.js";
-import { boxedT, isGtypeDescriptor, refT } from "./descriptors.js";
+import { bufferT, isGtypeDescriptor, refT } from "./descriptors.js";
 import { checkError } from "./error.js";
-import { LIB } from "./library.js";
+import { ERROR_T } from "./library.js";
 import { fromNative, toNative } from "./native-value.js";
-import { getHandle } from "./registry.js";
+import { getHandle, keepWrapper } from "./registry.js";
+import { compileDescriptor } from "./scalar-plan.js";
 import { hasSurfacedPrimary, packTupleResult } from "./tuple.js";
-import { TYPE_INVALID } from "./type.js";
-import { fromValue, getValueType } from "./value.js";
+import { unpackValueHandle } from "./value.js";
 
 /** The signature a native function is bound against. */
 type FnSpec = {
@@ -33,6 +36,8 @@ type FnSpec = {
     fixedArgCount?: number;
     /** The callee returns a `GValue`, surfaced as what it holds rather than as the value itself. */
     isReturnUnpacked?: boolean;
+    /** The returned GObject owns all bare callback arguments until its lifetime ends. */
+    returnsCallbackOwner?: boolean;
 };
 
 type ArgSpec = {
@@ -48,19 +53,20 @@ type ArgSpec = {
 };
 
 const NO_OUT_PARAMS: unknown[] = [];
+const objectCallbacks: WeakMap<object, ExternalObject<Handle>[]> = new WeakMap();
 
 const hasGtypeInput = (descriptor: Descriptor): boolean =>
     isGtypeDescriptor(descriptor) || (descriptor.kind === "array" && isGtypeDescriptor(descriptor.itemDescriptor));
 
 const buildNativeArgTypes = (args: Arg[], canThrow: boolean): Descriptor[] => {
     const nativeArgTypes = args.map((argSpec) =>
-        argSpec.direction !== undefined && argSpec.isCallerAllocated !== true ? refT(argSpec.type) : argSpec.type,
+        argSpec.direction !== undefined && argSpec.isCallerAllocated !== true
+            ? refT(argSpec.type, argSpec.direction === "inout")
+            : argSpec.type,
     );
 
     if (canThrow) {
-        nativeArgTypes.push(
-            refT(boxedT("GError", { ownership: "full", sharedLibrary: LIB, getTypeFnName: "g_error_get_type" })),
-        );
+        nativeArgTypes.push(refT(ERROR_T));
     }
 
     return nativeArgTypes;
@@ -119,15 +125,20 @@ const buildNativeValue = (spec: ArgSpec, inputs: unknown[], seeds: RefSeeds | un
     return inputValueFor(spec, inputs);
 };
 
-const buildNativeValues = (plans: ArgSpec[], inputs: unknown[], seeds: RefSeeds | undefined): unknown[] =>
-    plans.map((plan) => buildNativeValue(plan, inputs, seeds));
-
-const unpackValueHandle = (handle: ExternalObject<Handle> | null): unknown => {
-    if (handle === null || getValueType(handle) === TYPE_INVALID) {
-        return null;
+const buildNativeValues = (plans: ArgSpec[], inputs: unknown[], seeds: RefSeeds | undefined): unknown[] => {
+    const values = plans.map((plan) => buildNativeValue(plan, inputs, seeds));
+    for (const plan of plans) {
+        const type = plan.arg.type;
+        if (plan.isRef && type.kind === "array" && type.isCallerAllocated === true && type.arrayKind === "sized") {
+            const length = type.sizeParamIndex;
+            if (length === undefined) throw new TypeError("A caller-allocated array requires a capacity argument");
+            const capacity = values[length];
+            if (typeof capacity !== "number" && typeof capacity !== "bigint")
+                throw new TypeError("Array capacity must be an integer input");
+            (values[plan.index] as Ref).value = capacity;
+        }
     }
-
-    return fromValue(handle);
+    return values;
 };
 
 const readCallerAllocated = (plan: ArgSpec, inputs: unknown[]): unknown => {
@@ -148,7 +159,8 @@ const readOutParams = (outPlans: ArgSpec[], inputs: unknown[], nativeValues: unk
     return Array.from(outPlans, (plan) =>
         plan.isCallerAllocated
             ? readCallerAllocated(plan, inputs)
-            : fromNative(plan.arg.type, (nativeValues[plan.index] as Ref).value));
+            : fromNative(plan.arg.type, (nativeValues[plan.index] as Ref).value),
+    );
 };
 
 const isPassThroughPlan = (plan: ArgSpec, index: number): boolean =>
@@ -158,12 +170,36 @@ const isPassThroughPlan = (plan: ArgSpec, index: number): boolean =>
     !plan.carriesGtype &&
     plan.arg.type.kind !== "callback";
 
-const requiredInputIndices = (plans: ArgSpec[]): number[] =>
-    plans.filter((plan) => plan.requiresInput && plan.arg.isRequired === true).map((plan) => plan.inputIndex);
+const KINDS_PASSED_AS_POINTER: ReadonlySet<Descriptor["kind"]> = new Set<Descriptor["kind"]>([
+    "array",
+    "boxed",
+    "matchInfo",
+    "buffer",
+    "indirect",
+    "pointerValue",
+    "callback",
+    "fundamental",
+    "hashtable",
+    "object",
+    "string",
+    "struct",
+]);
 
-const assertRequiredInputs = (requiredIndices: number[], inputs: unknown[]): void => {
-    for (const index of requiredIndices) {
-        if (inputs[index] === undefined) {
+type RequiredInput = {
+    index: number;
+    rejectsNull: boolean;
+};
+
+const requiredInputs = (plans: ArgSpec[]): RequiredInput[] =>
+    plans
+        .filter((plan) => plan.requiresInput && plan.arg.isRequired === true)
+        .map((plan) => ({ index: plan.inputIndex, rejectsNull: KINDS_PASSED_AS_POINTER.has(plan.arg.type.kind) }));
+
+const assertRequiredInputs = (required: RequiredInput[], inputs: unknown[]): void => {
+    for (const { index, rejectsNull } of required) {
+        const input = inputs[index];
+
+        if (input === undefined || (rejectsNull && input === null)) {
             throw new TypeError(`Missing required argument at position ${String(index + 1)}`);
         }
     }
@@ -187,18 +223,18 @@ const returnReader = (spec: FnSpec): ((nativeResult: unknown) => unknown) =>
         : (nativeResult) => fromNative(spec.returns, nativeResult);
 
 const directCallable = (
-    descriptor: ExternalObject<CallDescriptor>,
+    invoke: ReturnType<typeof createCall>,
     readReturn: (nativeResult: unknown) => unknown,
     hasPrimary: boolean,
     plans: ArgSpec[],
 ): ((...inputs: unknown[]) => unknown) => {
     const argCount = plans.length;
-    const requiredIndices = requiredInputIndices(plans);
+    const required = requiredInputs(plans);
 
     const marshal = (inputs: unknown[]): unknown => {
-        assertRequiredInputs(requiredIndices, inputs);
+        assertRequiredInputs(required, inputs);
 
-        return readReturn(call(descriptor, resizeInputs(inputs, argCount)));
+        return readReturn(invoke(resizeInputs(inputs, argCount)));
     };
 
     if (hasPrimary) {
@@ -211,33 +247,35 @@ const directCallable = (
 };
 
 function fromNativeCallable(
-    descriptor: ExternalObject<CallDescriptor>,
+    descriptor: BoundCall,
     spec: FnSpec,
+    callPlan: CallPlan,
     getRefSeeds?: () => RefSeeds | undefined,
 ): (...inputs: unknown[]) => unknown {
     const { args, returns: returnDescriptor, canThrow = false } = spec;
     const hasPrimary = hasSurfacedPrimary(returnDescriptor, spec.isReturnSkipped);
     const plans = buildArgSpecs(args);
     const outPlans = plans.filter((plan) => plan.isOutParam);
-    const arePassThrough = plans.every((plan, index) => isPassThroughPlan(plan, index));
+    const arePassThrough = plans.every(isPassThroughPlan);
     const readReturn = returnReader(spec);
+    const invoke = createCall(descriptor, callPlan);
 
     if (!canThrow && arePassThrough) {
-        return directCallable(descriptor, readReturn, hasPrimary, plans);
+        return directCallable(invoke, readReturn, hasPrimary, plans);
     }
 
-    const requiredIndices = requiredInputIndices(plans);
+    const required = requiredInputs(plans);
 
     const shape = (inputs: unknown[], nativeValues: unknown[], nativeResult: unknown): unknown =>
         packTupleResult(readOutParams(outPlans, inputs, nativeValues), readReturn(nativeResult), hasPrimary);
 
     if (canThrow) {
         return (...inputs) => {
-            assertRequiredInputs(requiredIndices, inputs);
+            assertRequiredInputs(required, inputs);
             const nativeValues = buildNativeValues(plans, inputs, getRefSeeds?.());
             const errorRef: Ref = { value: null };
             nativeValues.push(errorRef);
-            const nativeResult = call(descriptor, nativeValues);
+            const nativeResult = invoke(nativeValues);
             checkError(errorRef);
 
             return shape(inputs, nativeValues, nativeResult);
@@ -245,26 +283,100 @@ function fromNativeCallable(
     }
 
     return (...inputs) => {
-        assertRequiredInputs(requiredIndices, inputs);
+        assertRequiredInputs(required, inputs);
         const nativeValues = buildNativeValues(plans, inputs, getRefSeeds?.());
 
-        return shape(inputs, nativeValues, call(descriptor, nativeValues));
+        return shape(inputs, nativeValues, invoke(nativeValues));
     };
 }
 
-/**
- * Binds a symbol in a shared library to a callable that marshals its inputs and packs output
- * arguments into the result. When the spec sets `canThrow`, the reported `GError` is thrown.
- *
- * @param sharedLibrary Shared library the symbol is looked up in.
- * @param symbol Name of the C symbol to bind.
- * @param spec Argument and return descriptors the call is marshalled through.
- */
-function fn(sharedLibrary: string, symbol: string, spec: FnSpec): (...inputs: unknown[]) => unknown {
-    const nativeArgTypes = buildNativeArgTypes(spec.args, spec.canThrow ?? false);
-    const descriptor = nativeBind(sharedLibrary, symbol, nativeArgTypes, spec.returns, spec.fixedArgCount);
+const bindNativeCallable = (
+    sharedLibrary: string,
+    symbol: string,
+    spec: FnSpec,
+): ((...inputs: unknown[]) => unknown) => {
+    if (spec.returnsCallbackOwner === true) {
+        return bindCallbackOwner(sharedLibrary, symbol, spec);
+    }
 
-    return fromNativeCallable(descriptor, spec);
+    const nativeArgTypes = buildNativeArgTypes(spec.args, spec.canThrow ?? false);
+    const plans = compileCallPlan(nativeArgTypes, spec.returns);
+    const descriptor = nativeBind(
+        sharedLibrary,
+        symbol,
+        plans.args.map((argument) => argument.compiled),
+        plans.returns.compiled,
+        callLayout(nativeArgTypes, spec.fixedArgCount),
+    );
+
+    return fromNativeCallable(descriptor, spec, plans);
+};
+
+const bindCallbackOwner = (
+    sharedLibrary: string,
+    symbol: string,
+    spec: FnSpec,
+): ((...inputs: unknown[]) => unknown) => {
+    if (spec.returns.kind !== "object" || spec.args.some((arg) => arg.direction !== undefined)) {
+        throw new TypeError("A callback owner factory requires a GObject return and input arguments");
+    }
+    const callbacks = spec.args.flatMap((arg, index) =>
+        arg.type.kind === "callback" ? [{ index, descriptor: arg.type, plan: compileDescriptor(arg.type) }] : [],
+    );
+    const invoke = bindNativeCallable(sharedLibrary, symbol, {
+        ...spec,
+        returnsCallbackOwner: false,
+        args: spec.args.map((arg) => (arg.type.kind === "callback" ? { ...arg, type: bufferT } : arg)),
+    });
+
+    return (...inputs) => {
+        const handles: ExternalObject<Handle>[] = [];
+        for (const { index, descriptor, plan } of callbacks) {
+            const callback = inputs[index];
+            if (callback == null) {
+                continue;
+            }
+            if (plan.abi.kind !== "callback") throw new TypeError("A callback factory requires a callback signature");
+            const handle = createFunction(plan.abi.signature, plan.encode(wrapCallbackValue(descriptor, callback)), {
+                kind: "pointer",
+            });
+            inputs[index] = handle;
+            handles.push(handle);
+        }
+        const owner = invoke(...inputs);
+        if (typeof owner === "object" && owner !== null) {
+            objectCallbacks.set(owner, handles);
+            keepWrapper(owner);
+        }
+        return owner;
+    };
+};
+
+/**
+ * Binds a native symbol, marshals inputs, and packs output arguments into the result.
+ * Throws the reported `GError` when `spec.canThrow` is set.
+ *
+ * @remarks
+ * A plain specification binds immediately; malformed descriptors throw during binding. A
+ * specification factory defers descriptor construction and binding until the first invocation,
+ * so defining the callable does not load its shared library.
+ *
+ * @param sharedLibrary Shared library containing the symbol.
+ * @param symbol C symbol to bind.
+ * @param spec Argument and return descriptors, or a factory for deferred binding.
+ */
+function fn(sharedLibrary: string, symbol: string, spec: FnSpec | (() => FnSpec)): (...inputs: unknown[]) => unknown {
+    if (typeof spec !== "function") {
+        return bindNativeCallable(sharedLibrary, symbol, spec);
+    }
+
+    let bound: ((...inputs: unknown[]) => unknown) | undefined;
+
+    return (...inputs) => {
+        bound ??= bindNativeCallable(sharedLibrary, symbol, spec());
+
+        return bound(...inputs);
+    };
 }
 
 export { buildNativeArgTypes, fn, fromNativeCallable };

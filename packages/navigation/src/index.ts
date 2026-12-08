@@ -30,6 +30,7 @@ export {
     SplitViewNavigator,
     type SplitViewTypeBag,
 } from "./split-view/create-split-view-navigator.js";
+export { useSplitViewCollapsed } from "./split-view/split-view-collapsed.js";
 export type {
     SplitViewDescriptor,
     SplitViewDescriptorMap,
@@ -61,11 +62,7 @@ export type {
     StackScreenProps,
     StackTransitionData,
 } from "./stack/types.js";
-export {
-    createStaticNavigation,
-    type StaticNavigationProps,
-    type StaticNavigationTree,
-} from "./static-navigation.js";
+export { createStaticNavigation, type StaticNavigationProps, type StaticNavigationTree } from "./static-navigation.js";
 export { createTabNavigator, createTabScreen, TabNavigator, type TabTypeBag } from "./tabs/create-tab-navigator.js";
 export type {
     TabDescriptor,
@@ -79,5 +76,35 @@ export type {
     TabNavigatorProps,
     TabScreenProps,
 } from "./tabs/types.js";
+export {
+    createTabViewNavigator,
+    createTabViewScreen,
+    TabViewNavigator,
+    type TabViewTypeBag,
+} from "./tab-view/create-tab-view-navigator.js";
+export { type TabViewHandle, useTabView } from "./tab-view/tab-view-host.js";
+export { TabViewActions } from "./tab-view/tab-view-router.js";
+export type {
+    TabViewActionHelpers,
+    TabViewActionType,
+    TabViewDescriptor,
+    TabViewDescriptorMap,
+    TabViewExtraDropTarget,
+    TabViewHeaderProps,
+    TabViewIcon,
+    TabViewNavigationConfig,
+    TabViewNavigationEventMap,
+    TabViewNavigationHelpers,
+    TabViewNavigationOptions,
+    TabViewNavigationProp,
+    TabViewNavigationState,
+    TabViewNavigatorProps,
+    TabViewOpenOptions,
+    TabViewOverviewConfig,
+    TabViewRouterOptions,
+    TabViewScreenProps,
+    TabViewTarget,
+} from "./tab-view/types.js";
 export { DarkTheme, DefaultTheme, type Theme } from "./theme.js";
+export { useRootNavigationState } from "./use-root-navigation-state.js";
 export * from "@react-navigation/core";

@@ -1,52 +1,62 @@
 import { sortStrings } from "@gtkx/utils";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 
-/** A namespace found on the GIR path, taken from the name of its `.gir` file. */
 type GirNamespace = {
-    /** Namespace the file describes, such as `Gtk`. */
     name: string;
-    /** API version the file describes, such as `4.0`. */
     version: string;
-    /** Name and version joined the way a `libraries` entry spells them, such as `Gtk-4.0`. */
     identifier: string;
 };
 
-/** A `libraries` config value: an explicit list, `"*"` for everything installed, or absent for the default. */
-type LibrarySelection = "*" | string[] | undefined;
+/** A `libraries` config value: an explicit list or absent for the default. */
+type LibrarySelection = string[] | undefined;
 
-const LIBRARIES_WILDCARD = "*";
 const GIR_LIBRARY_PATTERN = /^[A-Za-z][A-Za-z0-9]*-\d+(?:\.\d+)*$/;
-const DEFAULT_LIBRARIES: string[] = ["Gtk-4.0"];
+const DEFAULT_LIBRARIES: string[] = ["Adw-1"];
+const TRANSITIVE_GTK_LIBRARY = "Gtk-4.0";
 const GIR_FILE_SUFFIX = ".gir";
 
-/**
- * Expands a `libraries` config value into the GIR identifiers to generate from: `"Gtk-4.0"` alone when
- * nothing is configured, everything installed for `"*"`, and otherwise the given list with `"Gtk-4.0"`
- * prepended unless it already names a Gtk version.
- *
- * @throws If `"*"` matched no `.gir` file anywhere on the GIR path.
- */
-const resolveLibraries = (libraries: LibrarySelection, girPath: string[]): string[] => {
-    if (libraries === undefined) {
-        return [...DEFAULT_LIBRARIES];
-    }
+const locateGirFile = (identifier: string, girPath: string[]): string => {
+    const filename = `${identifier}${GIR_FILE_SUFFIX}`;
 
-    if (libraries === LIBRARIES_WILDCARD) {
-        const discovered = discoverGirNamespaces(girPath);
+    for (const directory of girPath) {
+        const candidate = join(directory, filename);
 
-        if (discovered.length === 0) {
-            throw new Error(
-                `gtkx.config.ts: \`libraries: "*"\` matched no .gir files in [${girPath.join(", ")}]. ` +
-                "Install gobject-introspection data packages, or list the libraries explicitly.",
-            );
+        if (existsSync(candidate)) {
+            return candidate;
         }
-
-        return discovered;
     }
 
-    const hasGtk = libraries.some((library) => library.startsWith("Gtk-"));
+    const tried = girPath.map((directory) => join(directory, filename)).join(", ");
+    throw new Error(`GIR file ${filename} not found on girPath. Tried: ${tried}`);
+};
 
-    return [...new Set([...(hasGtk ? [] : DEFAULT_LIBRARIES), ...libraries])];
+/**
+ * Expands a `libraries` config value into the GIR identifiers to generate from, adding Adwaita when the
+ * selection does not already name another version. Adwaita's GIR pulls in GTK and its dependencies.
+ */
+const resolveLibraries = (libraries: LibrarySelection): string[] => {
+    const selected = libraries ?? [];
+    const named: Set<string> = new Set(selected.map(getNamespace));
+    const missing = DEFAULT_LIBRARIES.filter((library) => !named.has(getNamespace(library)));
+
+    return [...new Set([...missing, ...selected])];
+};
+
+const resolveBoundLibraries = (libraries: string[]): string[] => {
+    const namespaces = new Set(libraries.map(getNamespace));
+
+    return namespaces.has("Adw") && !namespaces.has("Gtk")
+        ? libraries.flatMap((library) =>
+              getNamespace(library) === "Adw" ? [library, TRANSITIVE_GTK_LIBRARY] : library,
+          )
+        : libraries;
+};
+
+const getNamespace = (library: string): string => {
+    const separator = library.indexOf("-");
+
+    return separator === -1 ? library : library.slice(0, separator);
 };
 
 const readDirEntries = (dir: string): string[] => {
@@ -121,4 +131,11 @@ const compareVersions = (a: string, b: string): number => {
     return 0;
 };
 
-export { resolveLibraries, discoverGirNamespaces, type LibrarySelection };
+export {
+    resolveBoundLibraries,
+    resolveLibraries,
+    discoverGirNamespaces,
+    getNamespace,
+    locateGirFile,
+    type LibrarySelection,
+};

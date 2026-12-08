@@ -1,21 +1,21 @@
 ---
 title: "Testing"
-description: "Testing GTKX components headlessly: the render, query, and userEvent model, with a simple example."
+description: "Test GTKX components with native widgets, accessible queries, and user interactions."
 ---
 
 # Testing
 
-GTKX ships a React Testing Library-inspired testing package: the same API, adapted to GTK4.
+`@gtkx/testing` renders GTKX components and provides queries, interactions, and assertions for native widgets. Its API follows React Testing Library conventions.
 
 ## Setup
 
-A scaffolded project (answer yes to "Include testing setup (Vitest)?" in `npm create gtkx`) already ships this config. Otherwise:
+Projects created with `npm create gtkx@latest` can include testing setup. To add it to an existing project, install the test dependencies:
 
 ```bash
 npm install -D @gtkx/testing vitest
 ```
 
-Point a `test` script at `vitest run` and write `vitest.config.ts`:
+Add a `test` script that runs `vitest run`, and create `vitest.config.ts`:
 
 ```ts
 import gtkx from "@gtkx/cli/vitest-plugin";
@@ -25,26 +25,95 @@ export default defineConfig({
     plugins: [gtkx()],
     test: {
         include: ["tests/**/*.test.{ts,tsx}"],
-        bail: 1,
     },
 });
 ```
 
-Each Vitest worker runs in its own headless environment, started before any test code loads and torn down with the worker. Headless runs need the compositor binary, `dbus-daemon`, and `setpriv` on the host; plugin options are in the [@gtkx/vitest reference](/reference/@gtkx/vitest/).
+In a JavaScript project, name the file `vitest.config.js` and include `tests/**/*.test.{js,jsx}` instead.
 
-Importing `@gtkx/testing` is the entire setup: cleanup, GTK4 loop teardown, and the `expect` matchers all come with the import. There is no setup file to write.
+The plugin gives each worker a private headless display and session bus, which need Sway and `dbus-daemon`. On Fedora 44, install these with:
 
-## Rendering and cleanup
-
-`render` is async and must be awaited:
-
-```tsx
-import { render, screen } from "@gtkx/testing";
-
-const { unmount, rerender, debug } = await render(<MyPanel />);
+```bash
+sudo dnf install sway dbus-daemon
 ```
 
-With no options, `render` presents the element in a harness window. `<AdwApplication>` is not a widget and cannot live there, so render an app component into `rootElement` from `@gtkx/react`:
+Then run the tests:
+
+```bash
+npm test
+```
+
+See the [plugin reference](/reference/@gtkx/vitest/) for the display size and other options.
+
+With the GTKX Vitest plugin, importing `@gtkx/testing` registers widget matchers and automatic cleanup. No additional setup file is needed.
+
+### Test environment
+
+Each test file runs in its own worker process, with a GTK runtime and display that shut down once the file's tests finish.
+
+<span id="headless-development"></span><span id="sway-in-a-restricted-container"></span>[`gtkx dev --headless`](/guide/cli#headless-sessions) runs the app in this environment. When Sway does not start in a rootless container, see [Troubleshooting](/guide/troubleshooting#sway-does-not-start-in-a-container).
+
+The private session bus contains GTKX's minimal notifications service. Other desktop services, such as portals and keyrings, are absent; provide any D-Bus services the component under test needs on that bus.
+
+### Test data and settings
+
+Tests share the user's files: `GLib.getUserDataDir()` and the other XDG directories point where the app's do. To keep test data apart, set the XDG variables in a [setup file](https://vitest.dev/config/setupfiles). GLib reads each XDG variable once, and GTK reads the data, configuration and cache directories as soon as a test file imports `@gtkx/react` or `@gtkx/testing`, so setting `process.env.XDG_DATA_HOME` in `beforeEach` or in a test has no effect.
+
+```ts [tests/setup.ts]
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll } from "vitest";
+
+const dataHome = mkdtempSync(join(tmpdir(), "my-app-test-"));
+process.env.XDG_DATA_HOME = dataHome;
+
+afterAll(() => {
+    rmSync(dataHome, { recursive: true, force: true });
+});
+```
+
+List it under `test.setupFiles` in `vitest.config.ts`, and clear the app's files in `beforeEach` when tests must not see each other's data.
+
+GSettings does not use those directories in tests: GTKX runs them with GLib's in-memory settings backend, so tests never read or change the user's settings. Each test file starts from the schema defaults, and a value one test writes stays for the following tests in the same file. Reset the keys in `beforeEach` when each test should start from the defaults:
+
+```ts
+import * as Gio from "@gtkx/gi/gio";
+import { beforeEach } from "vitest";
+import schema from "../data/com.example.MyApp.gschema.xml";
+
+beforeEach(() => {
+    const settings = Gio.Settings.new(schema.id);
+    for (const key of Object.keys(schema.keys)) settings.reset(key);
+});
+```
+
+## Rendering a component
+
+Await `render` before querying or interacting with widgets. This example tests an application's `SettingsPanel`:
+
+```tsx
+import * as Gtk from "@gtkx/gi/gtk";
+import { render, screen, userEvent } from "@gtkx/testing";
+import { expect, it } from "vitest";
+import { SettingsPanel } from "../src/settings-panel.js";
+
+it("saves the display name", async () => {
+    await render(<SettingsPanel />);
+
+    const name = screen.getByRole(Gtk.AccessibleRole.TEXT_BOX, {
+        name: "Display name",
+    });
+    await userEvent.type(name, "Ada");
+    await userEvent.click(
+        screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Save" }),
+    );
+
+    expect(await screen.findByText("Settings saved")).toBeVisible();
+});
+```
+
+Components render inside a test window by default. An application component that creates its own window needs `rootElement` instead:
 
 ```tsx
 import { rootElement } from "@gtkx/react";
@@ -52,121 +121,84 @@ import { rootElement } from "@gtkx/react";
 await render(<App />, { container: rootElement });
 ```
 
-Queries search every open toplevel, so dialogs and popovers are findable, and animations are disabled unless `areAnimationsEnabled: true` is passed. `wrapper` mounts a context provider around the element; the remaining options are in the [`render` reference](/reference/@gtkx/testing/).
+An application window such as `AdwApplicationWindow` must render inside an application element, so wrap a window component tested on its own in `AdwApplication`. Use the `wrapper` option for context providers.
 
-`screen` proxies to the most recent render and is the idiomatic way to query; `within(container)` scopes queries to a subtree, and `renderHook(callback)` tests a hook in isolation. Cleanup is automatic: every test starts from an empty display.
+Automatic cleanup unmounts rendered trees after each test. For hooks, use `renderHook` and assert on `result.current`.
 
-## Queries
+<span id="module-level-state"></span>Create state that each test needs fresh in a function and pass it in as a prop; [Troubleshooting](/guide/troubleshooting#tests-fail-after-vi-resetmodules) explains why `vi.resetModules()` cannot reset it.
 
-Every query kind is available as `getBy`, `getAllBy`, `queryBy`, `queryAllBy`, `findBy`, and `findAllBy`:
+## Finding widgets
 
-| Kind | Matches |
-|---|---|
-| `ByRole` | A `Gtk.AccessibleRole`, optionally narrowed by name and accessible state |
-| `ByLabelText` | A widget labeled by a `Gtk.Label` mnemonic, an `accessibleLabel`, or `accessibleLabelledBy` |
-| `ByText` | The label text of LABEL-role widgets |
-| `ByName` | The widget's `name` property (the `name` prop) |
-| `ByPlaceholderText` | The placeholder of an editable widget |
-| `ByDisplayValue` | The current text of an editable widget or `GtkTextView` |
+Prefer `screen.getByRole` with a `Gtk.AccessibleRole` enum and an accessible name. `screen` searches open toplevel windows, including dialogs and popovers. Use `within(container)` to restrict a query to a subtree.
 
-`getBy*` throws when nothing, or more than one thing, matches; `queryBy*` returns `null` when nothing matches; and `findBy*` polls until a match appears (1000 ms by default), which makes it the right choice after any interaction that triggers a re-render.
+GTKX follows [Testing Library's query conventions](https://testing-library.com/docs/queries/about/). Other query families match label text, placeholders, display values, or the widget's `name` prop; see the [query reference](/reference/@gtkx/testing/).
 
-Roles are always `Gtk.AccessibleRole` enum values, never strings: a `GtkCheckButton` reports `CHECKBOX`, an `AdwActionRow` reports `LIST_ITEM`. `ByRole` narrows further by `name` and by accessible state; see [`ByRoleOptions`](/reference/@gtkx/testing/type-aliases/ByRoleOptions). Text matchers take a `string` or number, a `RegExp`, or a predicate function.
+Queries exclude widgets that are not mapped, including content on inactive stack pages.
+
+A text button's child label takes precedence over its `accessibleLabel` prop. Query the visible label and use `within` when several buttons share it.
+
+Some Adwaita rows expose their inner control under the row's title as well, as they do to assistive technologies. An `AdwEntryRow` and its text field both carry the title as their label, so `getByLabelText("Message")` finds two widgets; `getByRole(Gtk.AccessibleRole.TEXT_BOX, { name: "Message" })` finds the field. An `AdwSwitchRow` and its switch both have the `switch` role and the row's title as their name. Pass the `as` option to keep one widget class:
 
 ```ts
-import * as Gtk from "@gtkx/gi/gtk";
+import * as Adw from "@gtkx/gi/adw";
 
-const save = await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Save" });
-const entry = screen.getByPlaceholderText("Search tasks");
-```
-
-## Simulating input with userEvent
-
-Every `userEvent` helper is async and runs inside React's `act`, so state updates flush before it resolves. Each waits up to 500 ms (`actionabilityTimeout`) for the widget to become actionable, and throws an error naming the condition that failed when it never does.
-
-```ts
-await userEvent.click(button);
-await userEvent.type(entry, "hello");
-await userEvent.keyboard(entry, "{Control>}a{/Control}");
-```
-
-`userEvent.click` on a list row changes the selection, on a `Gtk.TreeExpander` toggles expansion, and on a sortable column header sorts the view. Off-screen, `pointer` synthesizes left-button input only and `drag` refuses a `Gtk.Range`, so use `slide(range, value)` to move a slider. The full set of helpers is in the [`userEvent` reference](/reference/@gtkx/testing/).
-
-## fireEvent, act, and waitFor
-
-`fireEvent(object, signalName, ...args)` emits any GObject signal directly, with no actionability checks, and must be awaited. Reach for it when the test is about a signal handler rather than a user interaction:
-
-```ts
-await fireEvent(row, "activated");
-```
-
-`act(callback)` is needed only for state mutated outside a `userEvent` or `fireEvent` call. `waitFor(callback, options?)` retries an assertion until it passes, and `waitForElementToBeRemoved` resolves once a widget leaves the tree; both default to 1000 ms, which `configure` changes globally.
-
-## Matchers
-
-Assertions read at the same level as queries:
-
-```ts
-expect(label).toHaveTextContent(/world/);
-expect(button).toHaveAccessibleName("Save");
-expect(check).toBeChecked();
-```
-
-The boolean state matchers throw when the widget does not expose that state. Accessible state and properties are asserted through `toHaveAccessibleState` and `toHaveAccessibleProperty`, not widget properties:
-
-```ts
-expect(expander).toHaveAccessibleState(Gtk.AccessibleState.EXPANDED, true);
-expect(grid).toHaveAccessibleProperty(Gtk.AccessibleProperty.SORT, Gtk.AccessibleSort.DESCENDING);
-```
-
-`toAppearBefore` and `toAppearAfter` compare two widgets by tree position, and `toContainAnyBy*` and `toContainOneBy*` run a query against a widget's own subtree.
-
-## Debugging
-
-`screen.debug()` prints the widget tree the way the queries see it, with roles, names, and accessibility attributes. `screen.logRoles()` groups every widget by role, the fastest way to answer which role a widget reports. `screenshot(widget)` returns the base64 PNG data, and `{ path }` also writes the image to a file; `screen.screenshot()` takes the same options and captures the active toplevel window instead of one render's subtree. For a live dev session rather than a test, the [MCP server](/guide/mcp) exposes the same dumps, queries, and screenshots.
-
-::: tip
-Tests written this way double as a basic accessibility audit: a widget `getByRole` cannot find by name is usually one that is missing an accessible label.
-:::
-
-A test also fails when the code under test provokes a GLib `CRITICAL` or a panic inside the GTKX addon. Those cannot be thrown out of the call that caused them, so GTKX raises them as an uncaught exception, which the runner reports against the test that was running. The failure names the contract that was broken, or the Rust file and line that panicked. Levels below `CRITICAL` stay as stderr lines and fail nothing. [Error Handling](/guide/error-handling#failures-nothing-can-throw) covers the channel and the one handler that overrides it.
-
-## A simple example
-
-A minimal counter component, tested end to end. The test renders it, finds the button by role, clicks it twice, and asserts on the resulting label text:
-
-```tsx
-import * as Gtk from "@gtkx/gi/gtk";
-import { GtkBox, GtkButton, GtkLabel } from "@gtkx/jsx/gtk";
-import { render, screen, userEvent } from "@gtkx/testing";
-import { useState } from "react";
-import { describe, expect, it } from "vitest";
-
-function Counter() {
-    const [count, setCount] = useState(0);
-    return (
-        <GtkBox orientation={Gtk.Orientation.VERTICAL}>
-            <GtkLabel>{`Count: ${count}`}</GtkLabel>
-            <GtkButton label="Increment" onClicked={() => setCount((c) => c + 1)} />
-        </GtkBox>
-    );
-}
-
-describe("Counter", () => {
-    it("increments when the button is clicked", async () => {
-        await render(<Counter />);
-
-        const button = await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Increment" });
-        await userEvent.click(button);
-        await userEvent.click(button);
-
-        expect(await screen.findByText("Count: 2")).toHaveTextContent("Count: 2");
-    });
+const row = screen.getByRole(Gtk.AccessibleRole.SWITCH, {
+    name: "Reimbursable",
+    as: Adw.SwitchRow,
 });
+await userEvent.click(row);
+expect(row).toBeChecked();
 ```
 
-The same pattern scales from a counter to the full Tasks app in the [tutorial](/tutorial/testing).
+GTK ignores `accessibleLabel` on widgets whose accessible role takes no name, such as the `generic` role of a plain `GtkBox` or a `GtkDrawingArea`, so neither assistive technologies nor queries see it. Give such a widget a role that is named, as in `<GtkDrawingArea accessibleRole={Gtk.AccessibleRole.IMG} accessibleLabel="Usage chart" />` for a chart or `Gtk.AccessibleRole.GROUP` for a box of related controls.
+
+## Interacting and waiting
+
+Await every `userEvent` call. Helpers wait for the target to become actionable and flush React updates before resolving, and fail naming what blocks it, such as an open dialog over the target.
+
+<span id="keyboard"></span><span id="pointer-buttons-and-selection"></span><span id="pointer-buttons"></span><span id="selection"></span>Create an instance with [`userEvent.setup()`](/reference/@gtkx/testing/variables/userEvent) when a test needs its own keyboard and pointer state:
+
+```ts
+const user = userEvent.setup();
+await user.keyboard(entry, "{Control>}a{/Control}");
+await user.type(entry, "Replacement");
+await user.click(saveButton);
+```
+
+### Sliders and drag and drop
+
+Use `slide(range, value)` for a slider. `drag` drives application-defined drag gestures and cannot drive a range's native slider. The [interaction reference](/reference/@gtkx/testing/) covers the available helpers.
+
+Use `dragAndDrop(source, target)` to transfer a drag source's typed content to a `GtkDropTarget`. Use `drop(target, content)` when testing how a target handles a supplied value.
+
+### Signals and waiting
+
+`fireEvent(object, signalName, ...args)` emits a GObject signal directly. Await its promise so the resulting React updates finish before asserting. Use it when testing a signal handler or a tree without a visible window. Wrap state changes made outside these helpers in `act`.
+
+For asynchronous assertions, use `waitFor`; for a widget leaving the tree, use `waitForElementToBeRemoved`.
+
+### Fake timers
+
+Vitest's [fake timers](https://vitest.dev/guide/mocking/timers) replace JavaScript timers only. GLib timeouts keep the real clock, including GTK's own, such as the `searchDelay` after which a `GtkSearchEntry` emits `search-changed`, so advancing fake time does not fire them. Under `vi.useFakeTimers()`, `waitFor` and `findBy` queries advance the fake clock by their polling interval and then wait the same interval in real time, so both kinds of timer run while they poll. Assert through them rather than right after `vi.advanceTimersByTime()`:
+
+```ts
+vi.useFakeTimers();
+await user.type(screen.getByRole(Gtk.AccessibleRole.SEARCH_BOX), "mus");
+await waitFor(() => expect(screen.queryByText("photos/")).toBeNull());
+```
+
+## Assertions and debugging
+
+Use widget matchers such as `toHaveTextContent`, `toHaveAccessibleName`, `toBeChecked`, and `toHaveDisplayValue`. Accessible states and properties have their own matchers, `toHaveAccessibleState` and `toHaveAccessibleProperty`. See the [matcher reference](/reference/@gtkx/testing/) for the complete set.
+
+`screen.debug()` prints the widget tree, and `screen.logRoles()` groups widgets by accessible role. Capture the active window with `await screen.screenshot({ path: "test.png" })`, or pass a widget to `screenshot` to capture a subtree.
+
+Snapshot assertions print a widget as its widget tree in the `screen.debug()` format, so `expect(container).toMatchSnapshot()` records the rendered widgets.
+
+GLib prints criticals and warnings to the test output without failing the test, and a GLib `ERROR` aborts the worker. Set GLib's `G_DEBUG` environment variable, for example to `fatal-criticals`, to make criticals abort the worker instead. See [Error Handling](/guide/error-handling#glib-criticals-and-warnings). A [native addon panic](/guide/error-handling#addon-panics) outside a binding call fails the test as an uncaught exception.
+
+A render error that an error boundary catches does not fail the test, so a test can assert the boundary's fallback. An error no boundary catches rejects `render`, or the next [`rerender`](/reference/@gtkx/testing/type-aliases/RenderResult#rerender), [`unmount`](/reference/@gtkx/testing/type-aliases/RenderResult#unmount) or cleanup, with that error.
 
 ## Next
 
-[MCP](/guide/mcp) exposes these same queries and events to an AI agent, so it can drive your running app instead of a test doing it.
+The [tutorial's testing chapter](/tutorial/testing) applies these tools to a complete application.

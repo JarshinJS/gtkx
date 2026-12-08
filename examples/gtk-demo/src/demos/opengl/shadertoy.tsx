@@ -11,12 +11,13 @@ import {
     GtkGLArea,
     GtkGraphicsOffload,
     GtkScrolledWindow,
+    GtkTextBuffer,
     GtkTextView,
 } from "@gtkx/jsx/gtk";
 import { useEffect, useRef, useState } from "react";
 import type { Demo } from "../types.js";
 import { useTickCallback } from "../../use-tick-callback.js";
-import { createVertexBuffer, setShaderSource } from "./gl-helpers.js";
+import { createShaderProgram, createVertexBuffer } from "./gl-helpers.js";
 import sourceCode from "./shadertoy.tsx?raw";
 
 type EventResult = typeof Gdk.EVENT_PROPAGATE | typeof Gdk.EVENT_STOP;
@@ -26,6 +27,7 @@ type GLState = {
     program: number;
     vao: number;
     vbo: number;
+    revision: number;
     uniforms: {
         resolution: number;
         time: number;
@@ -33,6 +35,11 @@ type GLState = {
         frame: number;
         mouse: number;
     };
+};
+
+type CompiledShader = {
+    code: string;
+    revision: number;
 };
 
 type AnimState = {
@@ -50,20 +57,22 @@ type RenderShaderArgs = {
     resolution: [number, number, number];
     self: Gtk.GLArea;
     shaderCode: string;
+    revision: number;
 };
 
 type CompileShadertoyArgs = {
-    glAreaRef: React.RefObject<Gtk.GLArea | null>;
+    glArea: Gtk.GLArea | null;
     glStateRef: React.RefObject<GLState | null>;
     animRef: React.RefObject<AnimState>;
     imageShader: string;
+    revision: number;
 };
 
 type ShadertoyGLAreaPanelProps = {
-    glAreaRef: React.RefObject<Gtk.GLArea | null>;
+    setGLArea: (area: Gtk.GLArea | null) => void;
     handleRender: (context: Gdk.GLContext, self: Gtk.GLArea) => boolean;
     handleResize: (width: number, height: number) => void;
-    handleUnrealize: () => void;
+    handleUnrealize: (area: Gtk.GLArea) => void;
     dragHandlers: ReturnType<typeof useShadertoyDrag>;
 };
 
@@ -76,7 +85,7 @@ type ShadertoyControlsProps = {
 const VERTEX_SHADER_SOURCE =
     "uniform vec3 iResolution;\n" +
     "\n" +
-    "in vec2 position;\n" +
+    "layout(location = 0) in vec2 position;\n" +
     "out vec2 fragCoord;\n" +
     "\n" +
     "void main() {\n" +
@@ -1181,8 +1190,8 @@ const createInitialAnimState = (): AnimState => ({
     mouse: [0, 0, 0, 0],
 });
 
-function useShaderTickCallback(animRef: React.RefObject<AnimState>, glAreaRef: React.RefObject<Gtk.GLArea | null>) {
-    return (_widget: Gtk.Widget, frameClock: Gdk.FrameClock): SourceResult => {
+function useShaderTickCallback(animRef: React.RefObject<AnimState>) {
+    return (widget: Gtk.Widget, frameClock: Gdk.FrameClock): SourceResult => {
         const anim = animRef.current;
         const frame = Number(frameClock.getFrameCounter());
         const frameTime = Number(frameClock.getFrameTime());
@@ -1192,6 +1201,7 @@ function useShaderTickCallback(animRef: React.RefObject<AnimState>, glAreaRef: R
             anim.firstFrame = frame;
             anim.time = 0;
             anim.timedelta = 0;
+            anim.frame = 0;
         } else {
             const previousTime = anim.time;
             anim.time = (frameTime - anim.firstFrameTime) / 1_000_000;
@@ -1199,7 +1209,7 @@ function useShaderTickCallback(animRef: React.RefObject<AnimState>, glAreaRef: R
             anim.timedelta = anim.time - previousTime;
         }
 
-        glAreaRef.current?.queueDraw();
+        widget.queueDraw();
 
         return GLib.SOURCE_CONTINUE;
     };
@@ -1218,19 +1228,6 @@ const releaseShaderState = (glStateRef: React.RefObject<GLState | null>) => {
     glStateRef.current = null;
 };
 
-const linkShaderProgram = (vertexShader: number, fragmentShader: number): number => {
-    const program = gl.createProgram();
-    gl.attachShader(program, vertexShader);
-    gl.attachShader(program, fragmentShader);
-    gl.linkProgram(program);
-    gl.detachShader(program, vertexShader);
-    gl.detachShader(program, fragmentShader);
-    gl.deleteShader(vertexShader);
-    gl.deleteShader(fragmentShader);
-
-    return program;
-};
-
 const collectShaderUniforms = (program: number) => ({
     resolution: gl.getUniformLocation(program, "iResolution"),
     time: gl.getUniformLocation(program, "iTime"),
@@ -1239,25 +1236,30 @@ const collectShaderUniforms = (program: number) => ({
     mouse: gl.getUniformLocation(program, "iMouse"),
 });
 
-const compileVertexShader = (): number => {
-    const vertexShader = gl.createShader(gl.VERTEX_SHADER);
-    setShaderSource(vertexShader, buildVertexSource());
-    gl.compileShader(vertexShader);
+const createShadertoyProgram = (area: Gtk.GLArea, shaderCode: string): number | null => {
+    try {
+        return createShaderProgram(buildVertexSource(), buildFragmentSource(shaderCode));
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        area.setError(GLib.Error.newLiteral(SHADERTOY_ERROR_DOMAIN, 0, message));
+        area.queueRender();
 
-    return vertexShader;
+        return null;
+    }
 };
 
-const compileShaderProgram = (shaderCode: string): GLState => {
-    const vertexShader = compileVertexShader();
-    const fragmentShader = gl.createShader(gl.FRAGMENT_SHADER);
-    setShaderSource(fragmentShader, buildFragmentSource(shaderCode));
-    gl.compileShader(fragmentShader);
-    const program = linkShaderProgram(vertexShader, fragmentShader);
+const createShaderState = (area: Gtk.GLArea, shaderCode: string, revision: number): GLState | null => {
+    const program = createShadertoyProgram(area, shaderCode);
+
+    if (program === null) {
+        return null;
+    }
+
     const { vao, vbo } = createVertexBuffer(QUAD_VERTICES);
     gl.bindBuffer(gl.ARRAY_BUFFER, 0);
     gl.bindVertexArray(0);
 
-    return { program, vao, vbo, uniforms: collectShaderUniforms(program) };
+    return { program, vao, vbo, revision, uniforms: collectShaderUniforms(program) };
 };
 
 const drawShaderFrame = (state: GLState, anim: AnimState, resolution: [number, number, number]) => {
@@ -1294,13 +1296,24 @@ const drawShaderFrame = (state: GLState, anim: AnimState, resolution: [number, n
     gl.useProgram(0);
 };
 
-const renderShaderFrame = ({ glStateRef, animRef, resolution, self, shaderCode }: RenderShaderArgs): EventResult => {
+const renderShaderFrame = ({
+    glStateRef,
+    animRef,
+    resolution,
+    self,
+    shaderCode,
+    revision,
+}: RenderShaderArgs): EventResult => {
     if (!glStateRef.current) {
         if (self.getError()) {
             return Gdk.EVENT_PROPAGATE;
         }
 
-        glStateRef.current = compileShaderProgram(shaderCode);
+        glStateRef.current = createShaderState(self, shaderCode, revision);
+
+        if (!glStateRef.current) {
+            return Gdk.EVENT_PROPAGATE;
+        }
     }
 
     drawShaderFrame(glStateRef.current, animRef.current, resolution);
@@ -1312,34 +1325,44 @@ const useShadertoyFrame = (
     glStateRef: React.RefObject<GLState | null>,
     animRef: React.RefObject<AnimState>,
     resolutionRef: React.RefObject<[number, number, number]>,
-    shaderCode: string,
+    compiledShader: CompiledShader,
 ) => {
     return {
         handleRender: (_context: Gdk.GLContext, self: Gtk.GLArea) =>
-            renderShaderFrame({ glStateRef, animRef, resolution: resolutionRef.current, self, shaderCode }),
+            renderShaderFrame({
+                glStateRef,
+                animRef,
+                resolution: resolutionRef.current,
+                self,
+                shaderCode: compiledShader.code,
+                revision: compiledShader.revision,
+            }),
         handleResize: (width: number, height: number) => {
             resolutionRef.current = [width, height, 1];
-            gl.viewport(0, 0, width, height);
         },
     };
 };
 
 const ShaderPreview = ({ shaderCode }: { shaderCode: string }) => {
-    const glAreaRef = useRef<Gtk.GLArea | null>(null);
+    const [glArea, setGLArea] = useState<Gtk.GLArea | null>(null);
     const glStateRef = useRef<GLState | null>(null);
     const animRef = useRef<AnimState>(createInitialAnimState());
     const resolutionRef = useRef<[number, number, number]>([64, 36, 1]);
-    const tickCallback = useShaderTickCallback(animRef, glAreaRef);
-    useTickCallback(glAreaRef, tickCallback);
-    const { handleRender, handleResize } = useShadertoyFrame(glStateRef, animRef, resolutionRef, shaderCode);
+    const tickCallback = useShaderTickCallback(animRef);
+    useTickCallback(glArea, tickCallback);
+    const { handleRender, handleResize } = useShadertoyFrame(glStateRef, animRef, resolutionRef, {
+        code: shaderCode,
+        revision: 0,
+    });
 
-    const handleUnrealize = () => {
+    const handleUnrealize = (area: Gtk.GLArea) => {
+        area.makeCurrent();
         releaseShaderState(glStateRef);
     };
 
     return (
         <GtkGLArea
-            ref={glAreaRef}
+            ref={setGLArea}
             allowedApis={Gdk.GLAPI.GLES}
             onRender={handleRender}
             onResize={handleResize}
@@ -1351,107 +1374,47 @@ const ShaderPreview = ({ shaderCode }: { shaderCode: string }) => {
 };
 
 function useShadertoyRefs() {
-    const glAreaRef = useRef<Gtk.GLArea | null>(null);
+    const [glArea, setGLArea] = useState<Gtk.GLArea | null>(null);
     const glStateRef = useRef<GLState | null>(null);
-    const sourceViewRef = useRef<Gtk.TextView | null>(null);
+    const sourceBufferRef = useRef<Gtk.TextBuffer | null>(null);
     const resolutionRef = useRef<[number, number, number]>([400, 300, 1]);
     const animRef = useRef<AnimState>(createInitialAnimState());
 
-    return { glAreaRef, glStateRef, sourceViewRef, resolutionRef, animRef };
+    return { glArea, setGLArea, glStateRef, sourceBufferRef, resolutionRef, animRef };
 }
 
-const buildShadertoyProgram = (area: Gtk.GLArea, imageShader: string): number | null => {
-    const fragmentShader = compileShadertoyFragment(area, imageShader);
-
-    if (fragmentShader === null) {
-        return null;
-    }
-
-    const vertexShader = compileShadertoyVertex();
-
-    if (vertexShader === null) {
-        gl.deleteShader(fragmentShader);
-
-        return null;
-    }
-
-    return linkShadertoyProgram({ area, vertexShader, fragmentShader });
-};
-
-const compileShadertoyShader = ({ glAreaRef, glStateRef, animRef, imageShader }: CompileShadertoyArgs): void => {
-    const area = glAreaRef.current;
+const compileShadertoyShader = ({
+    glArea: area,
+    glStateRef,
+    animRef,
+    imageShader,
+    revision,
+}: CompileShadertoyArgs): void => {
     const state = glStateRef.current;
 
-    if (!area || !state || !area.getRealized()) {
+    if (!area || !state || !area.getRealized() || state.revision === revision) {
         return;
     }
 
     area.makeCurrent();
-    const program = buildShadertoyProgram(area, imageShader);
+    const program = createShadertoyProgram(area, imageShader);
 
     if (program === null) {
         return;
     }
 
-    if (state.program) {
-        gl.deleteProgram(state.program);
-    }
-
+    gl.deleteProgram(state.program);
     state.program = program;
+    state.revision = revision;
     state.uniforms = collectShaderUniforms(program);
-    animRef.current.firstFrameTime = 0;
-    animRef.current.firstFrame = 0;
+    const anim = animRef.current;
+    anim.firstFrameTime = 0;
+    anim.firstFrame = 0;
+    anim.time = 0;
+    anim.timedelta = 0;
+    anim.frame = 0;
     area.setError(null);
-};
-
-const compileShadertoyFragment = (area: Gtk.GLArea, imageShader: string): number | null => {
-    const fragmentShader = gl.createShader(gl.FRAGMENT_SHADER);
-    setShaderSource(fragmentShader, buildFragmentSource(imageShader));
-    gl.compileShader(fragmentShader);
-
-    if (gl.getShaderiv(fragmentShader, gl.COMPILE_STATUS) === 0) {
-        const log = gl.getShaderInfoLog(fragmentShader);
-        area.setError(GLib.Error.newLiteral(SHADERTOY_ERROR_DOMAIN, 0, `Fragment shader compile error:\n${log}`));
-        gl.deleteShader(fragmentShader);
-
-        return null;
-    }
-
-    return fragmentShader;
-};
-
-const compileShadertoyVertex = (): number | null => {
-    const vertexShader = compileVertexShader();
-
-    if (gl.getShaderiv(vertexShader, gl.COMPILE_STATUS) === 0) {
-        gl.deleteShader(vertexShader);
-
-        return null;
-    }
-
-    return vertexShader;
-};
-
-const linkShadertoyProgram = ({
-    area,
-    vertexShader,
-    fragmentShader,
-}: {
-    area: Gtk.GLArea;
-    vertexShader: number;
-    fragmentShader: number;
-}): number | null => {
-    const program = linkShaderProgram(vertexShader, fragmentShader);
-
-    if (gl.getProgramiv(program, gl.LINK_STATUS) === 0) {
-        const log = gl.getProgramInfoLog(program);
-        area.setError(GLib.Error.newLiteral(SHADERTOY_ERROR_DOMAIN, 1, `Program link error:\n${log}`));
-        gl.deleteProgram(program);
-
-        return null;
-    }
-
-    return program;
+    area.queueRender();
 };
 
 const startDragPosition = (area: Gtk.GLArea, anim: AnimState, x: number, y: number) => {
@@ -1474,12 +1437,10 @@ const updateDragPosition = (area: Gtk.GLArea, anim: AnimState, sx: number, sy: n
     }
 };
 
-function useShadertoyDrag(glAreaRef: React.RefObject<Gtk.GLArea | null>, animRef: React.RefObject<AnimState>) {
+function useShadertoyDrag(area: Gtk.GLArea | null, animRef: React.RefObject<AnimState>) {
     const dragStartRef = useRef({ x: 0, y: 0 });
 
     const handleDragBegin = (x: number, y: number) => {
-        const area = glAreaRef.current;
-
         if (!area) {
             return;
         }
@@ -1489,8 +1450,6 @@ function useShadertoyDrag(glAreaRef: React.RefObject<Gtk.GLArea | null>, animRef
     };
 
     const handleDragUpdate = (dx: number, dy: number) => {
-        const area = glAreaRef.current;
-
         if (!area) {
             return;
         }
@@ -1508,36 +1467,35 @@ function useShadertoyDrag(glAreaRef: React.RefObject<Gtk.GLArea | null>, animRef
 }
 
 function useShadertoyEditor(
-    sourceViewRef: React.RefObject<Gtk.TextView | null>,
-    setCompiledCode: (code: string) => void,
+    sourceBufferRef: React.RefObject<Gtk.TextBuffer | null>,
+    compileShader: (code: string) => void,
 ) {
     const handleRun = () => {
-        const view = sourceViewRef.current;
+        const buffer = sourceBufferRef.current;
 
-        if (!view) {
+        if (!buffer) {
             return;
         }
 
-        const buffer = view.getBuffer();
         const start = buffer.getStartIter();
         const end = buffer.getEndIter();
-        setCompiledCode(buffer.getText(start, end, false));
+        compileShader(buffer.getText(start, end, false));
     };
 
     const handleClear = () => {
-        sourceViewRef.current?.getBuffer().setText("", -1);
+        sourceBufferRef.current?.setText("", -1);
     };
 
     const loadPreset = (code: string) => {
-        sourceViewRef.current?.getBuffer().setText(code, -1);
-        setCompiledCode(code);
+        sourceBufferRef.current?.setText(code, -1);
+        compileShader(code);
     };
 
     return { handleRun, handleClear, loadPreset };
 }
 
 const ShadertoyGLAreaPanel = ({
-    glAreaRef,
+    setGLArea,
     handleRender,
     handleResize,
     handleUnrealize,
@@ -1547,58 +1505,48 @@ const ShadertoyGLAreaPanel = ({
         <GtkGraphicsOffload enabled={Gtk.GraphicsOffloadEnabled.ENABLED}>
             <GtkGLArea
                 name="shadertoy-gl-area"
-                ref={glAreaRef}
+                accessibleLabel="Shader output"
+                ref={setGLArea}
                 allowedApis={Gdk.GLAPI.GLES}
                 onRender={handleRender}
                 onResize={handleResize}
                 onUnrealize={handleUnrealize}
                 hexpand
                 vexpand
-                controllers={(
+                controllers={
                     <GtkGestureDrag
                         onDragBegin={dragHandlers.handleDragBegin}
                         onDragUpdate={dragHandlers.handleDragUpdate}
                         onDragEnd={dragHandlers.handleDragEnd}
                     />
-                )}
+                }
             />
         </GtkGraphicsOffload>
     </GtkAspectFrame>
 );
 
 const ShadertoyEditor = ({
-    sourceViewRef,
+    sourceBufferRef,
     initialCode,
 }: {
-    sourceViewRef: React.RefObject<Gtk.TextView | null>;
+    sourceBufferRef: React.RefObject<Gtk.TextBuffer | null>;
     initialCode: string;
-}) => {
-    const handleSourceViewRef = (view: Gtk.TextView | null) => {
-        const previous = sourceViewRef.current;
-        sourceViewRef.current = view;
-
-        if (view && !previous) {
-            view.getBuffer().setText(initialCode, -1);
-        }
-    };
-
-    return (
-        <GtkScrolledWindow minContentHeight={250} hasFrame hexpand>
-            <GtkTextView
-                ref={handleSourceViewRef}
-                monospace
-                leftMargin={20}
-                rightMargin={20}
-                topMargin={20}
-                bottomMargin={20}
-            />
-        </GtkScrolledWindow>
-    );
-};
+}) => (
+    <GtkScrolledWindow minContentHeight={250} hasFrame hexpand>
+        <GtkTextView
+            monospace
+            leftMargin={20}
+            rightMargin={20}
+            topMargin={20}
+            bottomMargin={20}
+            buffer={<GtkTextBuffer ref={sourceBufferRef}>{initialCode}</GtkTextBuffer>}
+        />
+    </GtkScrolledWindow>
+);
 
 const ShadertoyControls = ({ onRun, onClear, onLoadPreset }: ShadertoyControlsProps) => (
     <GtkCenterBox
-        startWidget={(
+        startWidget={
             <GtkBox spacing={6}>
                 <GtkButton
                     iconName="view-refresh-symbolic"
@@ -1615,8 +1563,8 @@ const ShadertoyControls = ({ onRun, onClear, onLoadPreset }: ShadertoyControlsPr
                     onClicked={onClear}
                 />
             </GtkBox>
-        )}
-        endWidget={(
+        }
+        endWidget={
             <GtkBox spacing={6}>
                 {SHADER_PRESETS.map((preset) => (
                     <GtkButton
@@ -1631,35 +1579,45 @@ const ShadertoyControls = ({ onRun, onClear, onLoadPreset }: ShadertoyControlsPr
                     </GtkButton>
                 ))}
             </GtkBox>
-        )}
+        }
     />
 );
 
 function useShadertoyProgram(
-    glAreaRef: React.RefObject<Gtk.GLArea | null>,
+    glArea: Gtk.GLArea | null,
     glStateRef: React.RefObject<GLState | null>,
     animRef: React.RefObject<AnimState>,
-    compiledCode: string,
+    compiledShader: CompiledShader,
 ) {
-    const tickCallback = useShaderTickCallback(animRef, glAreaRef);
-    useTickCallback(glAreaRef, tickCallback);
+    const tickCallback = useShaderTickCallback(animRef);
+    useTickCallback(glArea, tickCallback);
 
     useEffect(() => {
-        compileShadertoyShader({ glAreaRef, glStateRef, animRef, imageShader: compiledCode });
-    }, [compiledCode, glAreaRef, glStateRef, animRef]);
+        compileShadertoyShader({
+            glArea,
+            glStateRef,
+            animRef,
+            imageShader: compiledShader.code,
+            revision: compiledShader.revision,
+        });
+    }, [compiledShader.code, compiledShader.revision, glArea, glStateRef, animRef]);
 
-    return () => {
+    return (area: Gtk.GLArea) => {
+        area.makeCurrent();
         releaseShaderState(glStateRef);
     };
 }
 
 function ShadertoyDemo() {
-    const { glAreaRef, glStateRef, sourceViewRef, resolutionRef, animRef } = useShadertoyRefs();
-    const [compiledCode, setCompiledCode] = useState(ALIEN_PLANET_SHADER);
-    const handleUnrealize = useShadertoyProgram(glAreaRef, glStateRef, animRef, compiledCode);
-    const { handleRender, handleResize } = useShadertoyFrame(glStateRef, animRef, resolutionRef, compiledCode);
-    const dragHandlers = useShadertoyDrag(glAreaRef, animRef);
-    const editorHandlers = useShadertoyEditor(sourceViewRef, setCompiledCode);
+    const { glArea, setGLArea, glStateRef, sourceBufferRef, resolutionRef, animRef } = useShadertoyRefs();
+    const [compiledShader, setCompiledShader] = useState<CompiledShader>({ code: ALIEN_PLANET_SHADER, revision: 0 });
+    const compileShader = (code: string) => {
+        setCompiledShader((current) => ({ code, revision: current.revision + 1 }));
+    };
+    const handleUnrealize = useShadertoyProgram(glArea, glStateRef, animRef, compiledShader);
+    const { handleRender, handleResize } = useShadertoyFrame(glStateRef, animRef, resolutionRef, compiledShader);
+    const dragHandlers = useShadertoyDrag(glArea, animRef);
+    const editorHandlers = useShadertoyEditor(sourceBufferRef, compileShader);
 
     return (
         <GtkBox
@@ -1671,13 +1629,13 @@ function ShadertoyDemo() {
             marginBottom={12}
         >
             <ShadertoyGLAreaPanel
-                glAreaRef={glAreaRef}
+                setGLArea={setGLArea}
                 handleRender={handleRender}
                 handleResize={handleResize}
                 handleUnrealize={handleUnrealize}
                 dragHandlers={dragHandlers}
             />
-            <ShadertoyEditor sourceViewRef={sourceViewRef} initialCode={ALIEN_PLANET_SHADER} />
+            <ShadertoyEditor sourceBufferRef={sourceBufferRef} initialCode={ALIEN_PLANET_SHADER} />
             <ShadertoyControls
                 onRun={editorHandlers.handleRun}
                 onClear={editorHandlers.handleClear}

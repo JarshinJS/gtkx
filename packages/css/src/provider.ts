@@ -1,12 +1,6 @@
 import type { Logger } from "@gtkx/utils";
 import { type Display, DisplayManager } from "@gtkx/gi/gdk";
-import {
-    checkVersion,
-    CssProvider,
-    Settings,
-    STYLE_PROVIDER_PRIORITY_APPLICATION,
-    StyleContext,
-} from "@gtkx/gi/gtk";
+import { checkVersion, CssProvider, Settings, STYLE_PROVIDER_PRIORITY_APPLICATION, StyleContext } from "@gtkx/gi/gtk";
 
 type ProviderOptions = { priority: number; followsPreferences: boolean };
 
@@ -50,7 +44,6 @@ const registerProviderForDefaultDisplay = (options?: Partial<ProviderOptions>): 
     const manager = DisplayManager.get();
 
     const attach = (display: Display): void => {
-        // eslint-disable-next-line @typescript-eslint/no-deprecated
         StyleContext.addProviderForDisplay(display, provider, priority);
 
         if (followsPreferences) {
@@ -79,4 +72,4 @@ const attachParsingErrorLogger = (provider: CssProvider, log: Logger, subject: s
     }
 };
 
-export { type ProviderOptions, registerProviderForDefaultDisplay, attachParsingErrorLogger };
+export { registerProviderForDefaultDisplay, attachParsingErrorLogger };

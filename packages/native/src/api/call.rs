@@ -1,91 +1,178 @@
+use std::ptr::NonNull;
+
 use anyhow::Context as _;
 use libffi::middle as libffi;
 use napi::Env;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+use smallvec::SmallVec;
 
-use super::bind::CallDescriptor;
+use super::bind::FunctionSignature;
 use super::native_result;
-use crate::ffi::codec::{Codec, Decoder as _, Encoder as _, PreparedResourceResult};
+use super::reference::ReferenceRequest;
+use crate::ffi::closure::ClosureData;
+use crate::ffi::codec::{CallbackScope, Codec, Decoder as _, Encoder as _, ViewScope};
 use crate::ffi::{self};
+use crate::handle::Handle;
+use crate::host::callback_error::CallbackErrorScope;
+
+#[napi(object, object_from_js = false)]
+pub struct CallOutput<'env> {
+    pub index: u32,
+    pub value: Unknown<'env>,
+}
+
+#[napi(object, object_from_js = false)]
+pub struct CallResult<'env> {
+    pub value: Unknown<'env>,
+    pub outputs: Vec<CallOutput<'env>>,
+}
 
 fn execute_call<'e>(
     env: &'e Env,
-    descriptor: &CallDescriptor,
-    values: &[Unknown<'e>],
-) -> anyhow::Result<Unknown<'e>> {
-    let label = &descriptor.label;
-    let return_codec = &descriptor.return_codec;
-    let arg_codecs = &descriptor.arg_codecs;
-    let completion_index = completion_callback_index(arg_codecs);
+    signature: &FunctionSignature,
+    target: &Handle,
+    values: Either<Array<'e>, Function<'e, u32, Unknown<'e>>>,
+    completion_index: Option<usize>,
+) -> anyhow::Result<CallResult<'e>> {
+    let _errors = CallbackErrorScope::open(*env);
+    let result = execute_call_inner(env, signature, target, values, completion_index);
+    anyhow::ensure!(
+        !CallbackErrorScope::has_error(),
+        "A native callback threw an exception"
+    );
+    result
+}
 
-    if let Codec::Lease(lease) = return_codec {
-        lease
-            .prepare_result()
-            .with_context(|| format!("preparing return value of {label}"))?;
-    }
-
-    let stashes = arg_codecs
+fn encode_arguments(
+    env: Env,
+    signature: &FunctionSignature,
+    values: &[Unknown<'_>],
+    references: &[Option<ReferenceRequest<'_, '_>>],
+    retained: bool,
+) -> anyhow::Result<Vec<ffi::Stash>> {
+    signature
+        .arg_codecs
         .iter()
         .zip(values)
+        .zip(references)
         .enumerate()
-        .map(|(i, (codec, &value))| {
-            let encoded = if completion_index.is_some() {
-                codec.encode_owned(env, value)
+        .map(|(i, ((codec, &value), reference))| {
+            let encoded = if let Some(reference) = reference {
+                reference.prepare(&env, retained)
+            } else if retained {
+                codec.encode_owned(&env, value)
             } else {
-                codec.encode(env, value)
+                codec.encode(&env, value)
             };
-
-            encoded.with_context(|| format!("encoding arg {i} of {label}"))
+            encoded.with_context(|| format!("encoding arg {i} of {}", signature.label))
         })
-        .collect::<anyhow::Result<Vec<ffi::Stash>>>()?;
+        .collect()
+}
 
-    let prepared_resource_results = prepare_resource_results(arg_codecs, &stashes)
-        .with_context(|| format!("preparing resource outputs of {label}"))?;
-    let prepared_resource_ends = prepare_resource_ends(arg_codecs, &stashes)
-        .with_context(|| format!("preparing resource releases of {label}"))?;
+fn execute_call_inner<'e>(
+    env: &'e Env,
+    signature: &FunctionSignature,
+    target: &Handle,
+    values: Either<Array<'e>, Function<'e, u32, Unknown<'e>>>,
+    completion_index: Option<usize>,
+) -> anyhow::Result<CallResult<'e>> {
+    let _leases = crate::handle::LeaseScope::open();
+    let label = &signature.label;
+    let return_codec = &signature.return_codec;
+    let arg_codecs = &signature.arg_codecs;
+    let subjects = signature
+        .match_info
+        .as_ref()
+        .map(ffi::match_info::SubjectScope::open);
 
-    validate_lease_ends(arg_codecs, &stashes)
-        .with_context(|| format!("validating leased arguments of {label}"))?;
-    if let Codec::Lease(lease) = return_codec {
-        lease
-            .validate_result_owner(&stashes)
-            .with_context(|| format!("validating lease owner of {label}"))?;
+    if let Either::A(array) = &values {
+        anyhow::ensure!(
+            array.len() as usize == arg_codecs.len(),
+            "{label}: expected {} arguments, received {}",
+            arg_codecs.len(),
+            array.len()
+        );
+    }
+    let mut parsed_values: SmallVec<[Unknown<'e>; 8]> = SmallVec::with_capacity(arg_codecs.len());
+    let mut references = Vec::with_capacity(arg_codecs.len());
+    for (index, codec) in arg_codecs.iter().enumerate() {
+        let index = u32::try_from(index)?;
+        let value = match &values {
+            Either::A(array) => array
+                .get(index)?
+                .ok_or_else(|| anyhow::anyhow!("missing argument"))?,
+            Either::B(produce) => produce.call(index).map_err(|error| {
+                CallbackErrorScope::deliver(*env, error);
+                anyhow::anyhow!("Argument production failed")
+            })?,
+        };
+        if let Some(subjects) = &subjects {
+            subjects.capture(index as usize, value)?;
+        }
+        let reference = match codec {
+            Codec::Ref(reference)
+                if !reference.inner_codec().is_scalar()
+                    && !matches!(value.get_type()?, ValueType::Null | ValueType::Undefined) =>
+            {
+                Some(
+                    ReferenceRequest::capture(reference, value)
+                        .with_context(|| format!("preparing arg {index} of {label}"))?,
+                )
+            }
+            _ => None,
+        };
+        parsed_values.push(value);
+        references.push(reference);
+    }
+    let views = signature.view_access.map(ViewScope::open);
+    let stashes = encode_arguments(
+        *env,
+        signature,
+        &parsed_values,
+        &references,
+        completion_index.is_some(),
+    )?;
+    if let Some(subjects) = &subjects {
+        subjects.validate()?;
+    }
+    if let Some(views) = &views {
+        views.seal(*env)?;
     }
 
     let completion = AsyncCompletion::resolve(completion_index, arg_codecs, &stashes)
         .with_context(|| format!("calling {label}"))?;
 
-    let mut ffi_args: Vec<libffi::Arg<'_>> = Vec::with_capacity(stashes.len() + 1);
+    let mut ffi_args: SmallVec<[libffi::Arg<'_>; 8]> =
+        SmallVec::with_capacity(signature.native_arg_count);
     for stash in &stashes {
         stash.append_libffi_args(&mut ffi_args);
     }
 
     anyhow::ensure!(
-        descriptor.native_arg_count == ffi_args.len(),
+        signature.native_arg_count == ffi_args.len(),
         "{label}: the call interface declares {} native arguments but {} were marshalled",
-        descriptor.native_arg_count,
+        signature.native_arg_count,
         ffi_args.len()
     );
 
-    let result = return_codec
-        .call_cif(&descriptor.cif, descriptor.symbol()?, &ffi_args)
-        .with_context(|| format!("calling {label}"))?;
+    let ordered_args: SmallVec<[libffi::Arg<'_>; 8]> = signature
+        .arg_order
+        .iter()
+        .map(|&index| ffi_args[index].clone())
+        .collect();
+    drop(ffi_args);
 
-    for resource in prepared_resource_ends {
-        resource.commit_end();
-    }
-    let mut resource_rollbacks = prepared_resource_results
-        .into_iter()
-        .filter_map(PreparedResourceResult::arm)
-        .collect::<Vec<_>>();
-    commit_lease_ends(arg_codecs, &stashes);
+    let symbol = libffi::CodePtr(target.begin_function_call()?);
+    let called = return_codec.call_cif(&signature.cif, symbol, &ordered_args);
+    drop(ordered_args);
 
-    for stash in &stashes {
-        stash.disarm_pending_transfer();
-    }
+    let result = called.with_context(|| format!("calling {label}"))?;
+    let restored = views.as_ref().map_or(Ok(()), |views| views.restore(*env));
 
-    let ref_updates = write_ref_updates(env, arg_codecs, values, &stashes);
+    commit_pending_transfers(completion.as_ref(), arg_codecs, &stashes);
+
+    let outputs = decode_outputs(env, arg_codecs, &parsed_values, &stashes);
 
     let return_value = return_codec
         .decode_with_context(env, &result, &stashes, arg_codecs)
@@ -93,87 +180,52 @@ fn execute_call<'e>(
 
     release_sized_array_return(return_codec, &result);
 
-    let retained = completion
-        .map(|completion| completion.retain(stashes))
-        .transpose()
-        .with_context(|| format!("retaining the arguments of {label}"));
-
-    ref_updates?;
-    retained?;
-    let return_value = return_value?;
-    for rollback in &mut resource_rollbacks {
-        rollback.commit();
+    if let Some(completion) = completion {
+        completion.retain(stashes);
     }
 
-    Ok(return_value)
+    restored.with_context(|| format!("restoring the views lent to {label}"))?;
+
+    Ok(CallResult {
+        value: return_value?,
+        outputs: outputs?,
+    })
 }
 
-fn prepare_resource_results<'a>(
-    arg_codecs: &[Codec],
-    stashes: &'a [ffi::Stash],
-) -> anyhow::Result<Vec<PreparedResourceResult<'a>>> {
-    let mut prepared = Vec::new();
-    for (codec, stash) in arg_codecs.iter().zip(stashes) {
-        let Codec::Ref(reference) = codec else {
-            continue;
-        };
-        let Codec::Resource(resource) = reference.inner_codec() else {
-            continue;
-        };
-        if let Some(resource) = resource.prepare_result(stash)? {
-            prepared.push(resource);
-        }
-    }
-    Ok(prepared)
-}
-
-fn prepare_resource_ends(
+fn commit_pending_transfers(
+    completion: Option<&AsyncCompletion>,
     arg_codecs: &[Codec],
     stashes: &[ffi::Stash],
-) -> anyhow::Result<Vec<crate::handle::Resource>> {
-    let mut prepared = Vec::new();
-    for (codec, stash) in arg_codecs.iter().zip(stashes) {
-        if let Codec::Resource(resource) = codec {
-            prepared.push(resource.prepare_end(stash)?);
-        }
-    }
-    Ok(prepared)
-}
+) {
+    for (index, (codec, stash)) in arg_codecs.iter().zip(stashes).enumerate() {
+        let releases_with_completion = matches!(
+            codec,
+            Codec::Callback(callback) if callback.can_release_with_async_completion()
+        );
 
-fn validate_lease_ends(arg_codecs: &[Codec], stashes: &[ffi::Stash]) -> anyhow::Result<()> {
-    for (codec, stash) in arg_codecs.iter().zip(stashes) {
-        if let Codec::Lease(lease) = codec {
-            lease.validate_end(stash, stashes)?;
+        if releases_with_completion && completion.is_some_and(|value| value.index != index) {
+            continue;
         }
-    }
-    Ok(())
-}
 
-fn commit_lease_ends(arg_codecs: &[Codec], stashes: &[ffi::Stash]) {
-    for (codec, stash) in arg_codecs.iter().zip(stashes) {
-        if let Codec::Lease(lease) = codec {
-            lease.commit_end(stash);
+        if releases_with_completion {
+            stash.retain_forever();
         }
-    }
-}
 
-fn completion_callback_index(arg_codecs: &[Codec]) -> Option<usize> {
-    arg_codecs.iter().position(
-        |codec| matches!(codec, Codec::Callback(callback) if callback.is_async_completion()),
-    )
+        stash.disarm_pending_transfer();
+    }
 }
 
 fn completion_callback(stash: &ffi::Stash) -> anyhow::Result<&ffi::CallbackValue> {
     match stash {
         ffi::Stash::Callback(callback) => Ok(callback),
-        _ => anyhow::bail!("the completion callback was marshalled as {stash:?}"),
+        _ => anyhow::bail!("the completion callback was marshalled as {stash}"),
     }
 }
 
 fn lends_element_buffer(codec: &Codec, stash: &ffi::Stash) -> bool {
     let borrows_a_buffer = match codec {
         Codec::Array(array) => array.ownership.is_borrowed(),
-        Codec::Buffer(_) => true,
+        Codec::Ref(_) | Codec::Buffer(_) => true,
         _ => false,
     };
 
@@ -182,6 +234,7 @@ fn lends_element_buffer(codec: &Codec, stash: &ffi::Stash) -> bool {
 
 struct AsyncCompletion {
     index: usize,
+    data: NonNull<ClosureData>,
 }
 
 impl AsyncCompletion {
@@ -193,12 +246,19 @@ impl AsyncCompletion {
         let Some(index) = completion_index else {
             return Ok(None);
         };
+        anyhow::ensure!(
+            matches!(arg_codecs.get(index), Some(Codec::Callback(callback)) if callback.scope == CallbackScope::Async),
+            "arg {index} must hold a one-shot callback to retain the call's memory"
+        );
         let stash = stashes
             .get(index)
             .with_context(|| format!("arg {index} takes the completion callback of the call"))?;
 
-        if completion_callback(stash)?.closure_data().is_some() {
-            return Ok(Some(Self { index }));
+        if let Some(data) = completion_callback(stash)?.closure_data() {
+            return Ok(Some(Self {
+                index,
+                data: NonNull::from(data),
+            }));
         }
 
         for (i, (codec, stash)) in arg_codecs.iter().zip(stashes).enumerate() {
@@ -213,17 +273,15 @@ impl AsyncCompletion {
         Ok(None)
     }
 
-    fn retain(self, mut stashes: Vec<ffi::Stash>) -> anyhow::Result<()> {
+    fn retain(self, mut stashes: Vec<ffi::Stash>) {
         let completion = stashes.remove(self.index);
-        let data = completion_callback(&completion)?
-            .closure_data()
-            .context("the completion callback lost the closure it was marshalled with")?;
+        let data = unsafe { self.data.as_ref() };
 
         for stash in stashes {
             data.retain_container(stash);
         }
 
-        Ok(())
+        drop(completion);
     }
 }
 
@@ -241,404 +299,56 @@ fn release_sized_array_return(return_codec: &Codec, result: &ffi::Stash) {
     }
 }
 
-fn write_ref_updates(
-    env: &Env,
+fn decode_outputs<'env>(
+    env: &'env Env,
     arg_codecs: &[Codec],
-    values: &[Unknown<'_>],
+    values: &[Unknown<'env>],
     stashes: &[ffi::Stash],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<CallOutput<'env>>> {
+    let mut outputs = Vec::new();
+    let mut first_error = None;
+
     for (i, (codec, &value)) in arg_codecs.iter().zip(values).enumerate() {
-        if matches!(codec, Codec::Ref(_))
+        if matches!(codec, Codec::Ref(reference) if !reference.inner_codec().is_scalar())
             && !matches!(value.get_type()?, ValueType::Null | ValueType::Undefined)
         {
-            let new_value = codec.decode_with_context(env, &stashes[i], stashes, arg_codecs)?;
-            let mut js_obj = Object::from_raw(env.raw(), value.raw());
-            js_obj.set_named_property("value", new_value)?;
+            match codec.decode_with_context(env, &stashes[i], stashes, arg_codecs) {
+                Ok(value) => outputs.push(CallOutput {
+                    index: u32::try_from(i)?,
+                    value,
+                }),
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                Err(_) => {}
+            }
         }
     }
-    Ok(())
+
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(outputs),
+    }
 }
 
-/// Invokes a previously bound native function, encoding `values` and decoding the return value
-/// according to the call descriptor. Out and inout ('ref') arguments are written back in place.
+/// Calls a compiled signature through an executable handle, checking its lifetime on every call.
+/// An argument producer normalizes arguments in order; each reference seed is retained before
+/// requesting the next argument. Native buffers are prepared after all arguments are normalized.
 #[napi(catch_unwind)]
 pub fn call<'env>(
     env: &'env Env,
-    descriptor: &External<CallDescriptor>,
-    values: Array<'_>,
-) -> Result<Unknown<'env>> {
-    let mut parsed_values: Vec<Unknown<'env>> = Vec::with_capacity(values.len() as usize);
-    for i in 0..values.len() {
-        let item: Unknown<'env> = values
-            .get(i)?
-            .ok_or_else(|| Error::new(Status::GenericFailure, "missing argument"))?;
-        parsed_values.push(item);
-    }
-    if parsed_values.len() != descriptor.arg_codecs.len() {
-        return Err(Error::new(
-            Status::InvalidArg,
-            format!(
-                "{}: expected {} arguments, received {}",
-                descriptor.label,
-                descriptor.arg_codecs.len(),
-                parsed_values.len()
-            ),
-        ));
-    }
-    native_result("FFI call", execute_call(env, descriptor, &parsed_values))
-}
-
-#[cfg(test)]
-mod tests {
-    use test_support::napi_mock;
-
-    use super::*;
-    use crate::ffi::codec::{
-        ArrayBounds, ArrayCodec, ArrayKind, CallbackCodec, CallbackScope, DestroyNotifyKind,
-        IntegerCodec, ObjectCodec, Ownership, RefCodec, StringCodec, VoidCodec,
-    };
-
-    fn borrowed_object_codec() -> Codec {
-        Codec::Object(ObjectCodec {
-            ownership: Ownership::Borrowed,
-            is_call_scoped: false,
-        })
-    }
-
-    fn async_callback_codec(
-        arg_codecs: Vec<Codec>,
-        return_codec: Codec,
-        has_user_data: bool,
-        user_data_index: Option<usize>,
-    ) -> Codec {
-        Codec::Callback(CallbackCodec {
-            arg_codecs,
-            return_codec: Box::new(return_codec),
-            has_destroy: false,
-            destroy_kind: DestroyNotifyKind::DestroyNotify,
-            has_user_data,
-            user_data_index,
-            can_throw: false,
-            scope: CallbackScope::Async,
-        })
-    }
-
-    fn async_ready_callback_codec() -> Codec {
-        async_callback_codec(
-            vec![
-                borrowed_object_codec(),
-                borrowed_object_codec(),
-                Codec::Integer(IntegerCodec::U64),
-            ],
-            Codec::Void(VoidCodec),
-            true,
-            Some(2),
-        )
-    }
-
-    fn child_setup_callback_codec() -> Codec {
-        async_callback_codec(
-            vec![Codec::Integer(IntegerCodec::U64)],
-            Codec::Void(VoidCodec),
-            true,
-            Some(0),
-        )
-    }
-
-    fn null_completion_stash() -> ffi::Stash {
-        ffi::Stash::Callback(ffi::CallbackValue::new(
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            true,
-            None,
-            None,
-        ))
-    }
-
-    fn borrowed_string_codec() -> Codec {
-        Codec::String(StringCodec {
-            ownership: Ownership::Borrowed,
-            length: None,
-        })
-    }
-
-    fn borrowed_bytes_codec() -> Codec {
-        Codec::Array(
-            ArrayCodec::new(
-                Box::new(Codec::Integer(IntegerCodec::U8)),
-                ArrayKind::Sized,
-                Ownership::Borrowed,
-                ArrayBounds::sized(1),
-                None,
-                true,
-            )
-            .expect("a sized byte array codec"),
-        )
-    }
-
-    fn lending_async_descriptor() -> CallDescriptor {
-        descriptor(
-            "gtkx_no_such_symbol",
-            vec![
-                borrowed_bytes_codec(),
-                Codec::Integer(IntegerCodec::U64),
-                async_ready_callback_codec(),
-            ],
-            Codec::Void(VoidCodec),
-        )
-    }
-
-    fn lending_async_values(env: &Env, callback: sys::napi_value) -> Vec<Unknown<'_>> {
-        let bytes =
-            napi_mock::fake_array(&[napi_mock::fake_double(1.0), napi_mock::fake_double(2.0)]);
-
-        vec![
-            napi_mock::to_unknown(env, bytes),
-            napi_mock::to_unknown(env, napi_mock::fake_double(2.0)),
-            napi_mock::to_unknown(env, callback),
-        ]
-    }
-
-    fn descriptor(symbol: &str, arg_codecs: Vec<Codec>, return_codec: Codec) -> CallDescriptor {
-        crate::api::bind::prepare(
-            crate::api::bind::CallTarget::Symbol {
-                library_name: "libgtk-4.so.1".to_owned(),
-            },
-            symbol.to_owned(),
-            arg_codecs,
-            return_codec,
-            None,
-        )
-    }
-
-    #[test]
-    fn invokes_a_zero_argument_function() {
-        test_support::run(|| {
-            let env = napi_mock::fake_env();
-            let descriptor = descriptor(
-                "gtk_get_major_version",
-                Vec::new(),
-                Codec::Integer(IntegerCodec::U32),
-            );
-            let value = execute_call(&env, &descriptor, &[]).expect("call should succeed");
-            assert_eq!(napi_mock::read_double(value.raw()), Some(4.0));
-        });
-    }
-
-    #[test]
-    fn encodes_arguments_and_decodes_the_return_value() {
-        test_support::run(|| {
-            let env = napi_mock::fake_env();
-            let descriptor = descriptor(
-                "g_bit_storage",
-                vec![Codec::Integer(IntegerCodec::U64)],
-                Codec::Integer(IntegerCodec::U32),
-            );
-            let arg = napi_mock::to_unknown(&env, napi_mock::fake_double(255.0));
-            let value = execute_call(&env, &descriptor, &[arg]).expect("call should succeed");
-            assert_eq!(napi_mock::read_double(value.raw()), Some(8.0));
-        });
-    }
-
-    #[test]
-    fn reports_a_missing_symbol() {
-        test_support::run(|| {
-            let env = napi_mock::fake_env();
-            let descriptor = descriptor(
-                "gtkx_no_such_symbol",
-                Vec::new(),
-                Codec::Integer(IntegerCodec::U32),
-            );
-            assert!(execute_call(&env, &descriptor, &[]).is_err());
-        });
-    }
-
-    #[test]
-    fn takes_the_async_ready_callback_as_the_completion_of_the_call() {
-        assert_eq!(
-            completion_callback_index(&[
-                borrowed_object_codec(),
-                Codec::Integer(IntegerCodec::U64),
-                async_ready_callback_codec(),
-            ]),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn takes_no_completion_from_a_child_setup_the_callee_runs_on_its_own() {
-        assert_eq!(
-            completion_callback_index(&[
-                Codec::Integer(IntegerCodec::U32),
-                child_setup_callback_codec(),
-            ]),
-            None
-        );
-    }
-
-    #[test]
-    fn takes_no_completion_from_a_destroy_notify_that_carries_no_user_data() {
-        assert_eq!(
-            completion_callback_index(&[async_callback_codec(
-                vec![Codec::Integer(IntegerCodec::U64)],
-                Codec::Void(VoidCodec),
-                false,
-                Some(0),
-            )]),
-            None
-        );
-    }
-
-    #[test]
-    fn takes_no_completion_from_a_thread_function_that_returns_a_value() {
-        assert_eq!(
-            completion_callback_index(&[async_callback_codec(
-                vec![Codec::Integer(IntegerCodec::U64)],
-                Codec::Integer(IntegerCodec::U64),
-                true,
-                Some(0),
-            )]),
-            None
-        );
-    }
-
-    #[test]
-    fn takes_no_completion_from_a_task_thread_function_that_carries_no_user_data() {
-        assert_eq!(
-            completion_callback_index(&[async_callback_codec(
-                vec![
-                    borrowed_object_codec(),
-                    borrowed_object_codec(),
-                    Codec::Integer(IntegerCodec::U64),
-                    borrowed_object_codec(),
-                ],
-                Codec::Void(VoidCodec),
-                false,
-                None,
-            )]),
-            None
-        );
-    }
-
-    #[test]
-    fn skips_a_leading_async_callback_that_does_not_complete_the_call() {
-        assert_eq!(
-            completion_callback_index(&[
-                child_setup_callback_codec(),
-                borrowed_object_codec(),
-                async_ready_callback_codec(),
-            ]),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn refuses_an_async_call_that_lends_a_buffer_with_no_completion_callback() {
-        test_support::run(|| {
-            let env = napi_mock::fake_env();
-            let descriptor = lending_async_descriptor();
-            let values = lending_async_values(&env, napi_mock::fake_null());
-            let Err(error) = execute_call(&env, &descriptor, &values) else {
-                panic!("the call should be refused");
-            };
-            let report = format!("{error:#}");
-
-            assert!(
-                report.contains("arg 0 lends the callee a buffer"),
-                "{report}"
-            );
-            assert!(report.contains("pass a completion callback"), "{report}");
-            assert!(!report.contains("Failed to find symbol"), "{report}");
-        });
-    }
-
-    #[test]
-    fn makes_the_same_async_call_once_it_is_given_a_completion_callback() {
-        test_support::run(|| {
-            let env = napi_mock::fake_env();
-            let descriptor = lending_async_descriptor();
-            let callback = napi_mock::fake_function(|_| napi_mock::fake_undefined());
-            let values = lending_async_values(&env, callback);
-            let Err(error) = execute_call(&env, &descriptor, &values) else {
-                panic!("the missing symbol should be what stops the call");
-            };
-
-            assert!(format!("{error:#}").contains("Failed to find symbol"));
-        });
-    }
-
-    #[test]
-    fn takes_an_async_call_with_no_completion_callback_that_lends_a_borrowed_string() {
-        test_support::run(|| {
-            let env = napi_mock::fake_env();
-            let descriptor = descriptor(
-                "gtkx_no_such_symbol",
-                vec![borrowed_string_codec(), async_ready_callback_codec()],
-                Codec::Void(VoidCodec),
-            );
-            let values = vec![
-                napi_mock::to_unknown(&env, napi_mock::fake_string("some-etag")),
-                napi_mock::to_unknown(&env, napi_mock::fake_null()),
-            ];
-            let Err(error) = execute_call(&env, &descriptor, &values) else {
-                panic!("the missing symbol should be what stops the call");
-            };
-            let report = format!("{error:#}");
-
-            assert!(report.contains("Failed to find symbol"), "{report}");
-            assert!(!report.contains("pass a completion callback"), "{report}");
-        });
-    }
-
-    #[test]
-    fn takes_an_async_call_whose_only_owned_buffer_is_an_out_parameter() {
-        let codecs = vec![
-            Codec::Ref(
-                RefCodec::new(Codec::Integer(IntegerCodec::U64), false).expect("a Ref codec"),
-            ),
-            async_ready_callback_codec(),
-        ];
-        let stashes = vec![
-            ffi::Stash::Storage(vec![0u64].into()),
-            null_completion_stash(),
-        ];
-
-        assert!(
-            AsyncCompletion::resolve(Some(1), &codecs, &stashes)
-                .expect("an out parameter is written, not lent")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn refuses_a_completion_argument_that_was_not_marshalled_as_a_callback() {
-        let codecs = vec![borrowed_bytes_codec(), async_ready_callback_codec()];
-        let stashes = vec![
-            ffi::Stash::Storage(vec![1u8, 2, 3].into()),
-            ffi::Stash::Void,
-        ];
-
-        assert!(AsyncCompletion::resolve(Some(1), &codecs, &stashes).is_err());
-    }
-
-    #[test]
-    fn refuses_a_completion_argument_that_was_never_marshalled() {
-        let codecs = vec![borrowed_bytes_codec(), async_ready_callback_codec()];
-
-        assert!(AsyncCompletion::resolve(Some(1), &codecs, &[ffi::Stash::Void]).is_err());
-    }
-
-    #[test]
-    fn reports_a_marshalling_arity_mismatch() {
-        test_support::run(|| {
-            let env = napi_mock::fake_env();
-            let mut descriptor = descriptor(
-                "gtk_get_major_version",
-                Vec::new(),
-                Codec::Integer(IntegerCodec::U32),
-            );
-            descriptor.native_arg_count = 1;
-            assert!(execute_call(&env, &descriptor, &[]).is_err());
-        });
-    }
+    signature: &External<FunctionSignature>,
+    target: &External<Handle>,
+    values: Either<Array<'env>, Function<'env, u32, Unknown<'env>>>,
+    completion_index: Option<u32>,
+) -> Result<CallResult<'env>> {
+    signature.ensure_callable()?;
+    native_result(
+        "FFI call",
+        execute_call(
+            env,
+            signature,
+            target,
+            values,
+            completion_index.map(|index| index as usize),
+        ),
+    )
 }

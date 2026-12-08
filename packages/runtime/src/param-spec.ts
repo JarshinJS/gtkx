@@ -1,6 +1,7 @@
-import { type ExternalObject, type Handle, read } from "@gtkx/native";
+import type { ExternalObject, Handle } from "./native.js";
 import { bind } from "./bind.js";
-import { biguint64T, booleanT, stringT, uint32T, voidT } from "./descriptors.js";
+import { biguint64T, booleanT, fundamentalT, stringT, uint32T } from "./descriptors.js";
+import { read } from "./field.js";
 import { LIB, PARAM_T, VALUE_T } from "./library.js";
 import { getHandle, getInstanceType } from "./registry.js";
 import {
@@ -37,9 +38,9 @@ type ParamLayout = { flags: number; valueType: bigint; ownerType: bigint };
 
 const PARAM_READABLE = 1;
 const PARAM_WRITABLE = 2;
+const PARAM_CONSTRUCT = 4;
 const PARAM_CONSTRUCT_ONLY = 8;
 const PARAM_LAX_VALIDATION = 16;
-const PARAM_EXPLICIT_NOTIFY = 1 << 30;
 const READ_FLAGS = PARAM_READABLE | PARAM_WRITABLE | PARAM_CONSTRUCT_ONLY | PARAM_LAX_VALIDATION;
 const FLAGS_BYTE_OFFSET = 16;
 const VALUE_TYPE_BYTE_OFFSET = 24;
@@ -55,13 +56,7 @@ const INT64_MINIMUM: bigint = -(2n ** 63n);
 const INT64_MAXIMUM: bigint = 2n ** 63n - 1n;
 const UINT64_MAXIMUM: bigint = 2n ** 64n - 1n;
 
-const WRAPPED_FUNDAMENTALS: Set<bigint> = new Set([
-    TYPE_BOXED,
-    TYPE_INTERFACE,
-    TYPE_OBJECT,
-    TYPE_PARAM,
-    TYPE_VARIANT,
-]);
+const WRAPPED_FUNDAMENTALS: Set<bigint> = new Set([TYPE_BOXED, TYPE_INTERFACE, TYPE_OBJECT, TYPE_PARAM, TYPE_VARIANT]);
 
 const isWideUnsignedValue: ValueGuard = wideIntegerGuardFor(0n, UINT64_MAXIMUM);
 const MAX_SAFE: number = Number.MAX_SAFE_INTEGER;
@@ -99,14 +94,12 @@ const SCALAR_GUARDS: Map<bigint, ValueGuard> = new Map([
 
 const layout = { wasChecked: false };
 const paramValueValidate = bind(LIB, "g_param_value_validate", [PARAM_T, VALUE_T], booleanT);
-const paramSpecUnref = bind(LIB, "g_param_spec_unref", [PARAM_T], voidT);
-const paramSpecRefSink = bind(LIB, "g_param_spec_ref_sink", [PARAM_T], PARAM_T);
 
 const newParamSpecBoolean = bind(
     LIB,
     "g_param_spec_boolean",
     [stringT("borrowed"), stringT("borrowed"), stringT("borrowed"), booleanT, uint32T],
-    PARAM_T,
+    fundamentalT(LIB, "g_param_spec_ref_sink", "g_param_spec_unref", { typeName: "GParam" }),
 );
 
 const getParamFlags = (pspec: ExternalObject<Handle>): number => read(pspec, uint32T, FLAGS_BYTE_OFFSET) as number;
@@ -156,8 +149,8 @@ const getParamSpecOwnerType = (spec: object): bigint => {
 const isParamWritable = (flags: number): boolean => (flags & PARAM_WRITABLE) !== 0;
 const isParamReadable = (flags: number): boolean => (flags & PARAM_READABLE) !== 0;
 const isParamConstructOnly = (flags: number): boolean => (flags & PARAM_CONSTRUCT_ONLY) !== 0;
+const isParamConstructed = (flags: number): boolean => (flags & (PARAM_CONSTRUCT | PARAM_CONSTRUCT_ONLY)) !== 0;
 const isParamLaxlyValidated = (flags: number): boolean => (flags & PARAM_LAX_VALIDATION) !== 0;
-const isParamExplicitlyNotified = (flags: number): boolean => (flags & PARAM_EXPLICIT_NOTIFY) !== 0;
 
 const wasParamValueModified = (pspec: ExternalObject<Handle>, value: ExternalObject<Handle>): boolean =>
     paramValueValidate(pspec, value) as boolean;
@@ -257,26 +250,19 @@ function valueGuardFor(valueType: bigint): ValueGuard {
 
 function readProbeLayout(flags: number): ParamLayout {
     const probe = newParamSpecBoolean(LAYOUT_PROBE_NAME, null, null, false, flags) as ExternalObject<Handle>;
-    paramSpecRefSink(probe);
 
-    try {
-        return {
-            flags: getParamFlags(probe),
-            valueType: getParamValueType(probe),
-            ownerType: getParamOwnerType(probe),
-        };
-    } finally {
-        paramSpecUnref(probe);
-    }
+    return {
+        flags: getParamFlags(probe),
+        valueType: getParamValueType(probe),
+        ownerType: getParamOwnerType(probe),
+    };
 }
 
 function isLayoutIntact(flags: number): boolean {
     const layout = readProbeLayout(flags);
 
     return (
-        (layout.flags & READ_FLAGS) === flags &&
-        layout.valueType === TYPE_BOOLEAN &&
-        layout.ownerType === TYPE_INVALID
+        (layout.flags & READ_FLAGS) === flags && layout.valueType === TYPE_BOOLEAN && layout.ownerType === TYPE_INVALID
     );
 }
 
@@ -308,10 +294,10 @@ export {
     INT32_MINIMUM,
     INT64_MAXIMUM,
     INT64_MINIMUM,
+    isParamConstructed,
     isParamConstructOnly,
     isParamReadable,
     isStringArray,
-    isParamExplicitlyNotified,
     isParamLaxlyValidated,
     isParamWritable,
     resolveGtype,

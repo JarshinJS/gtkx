@@ -1,26 +1,30 @@
 import type { AnyClass } from "@gtkx/utils";
 import {
     bindFunctionPointer,
-    call,
-    type CallDescriptor,
-    type Descriptor,
+    type DecodedCallback,
     type ExternalObject,
     getType,
     type Handle,
     type Ref,
-} from "@gtkx/native";
+} from "./native.js";
+import type { Descriptor } from "./descriptor-types.js";
+import { compileCallPlan, createCall } from "./call.js";
+import { callLayout } from "./call-layout.js";
 import {
     type ArrayDescriptor,
-    boxedT,
+    type BoxedDescriptor,
+    bufferT,
     type CallbackDescriptor,
     type FundamentalDescriptor,
     type HashTableDescriptor,
     isGtypeDescriptor,
+    type ObjectDescriptor,
     refT,
     type StructDescriptor,
 } from "./descriptors.js";
 import { checkError } from "./error.js";
-import { LIB } from "./library.js";
+import { toHashTableEntries } from "./hash-table.js";
+import { ERROR_T } from "./library.js";
 import {
     coerceGType,
     getHandle,
@@ -33,34 +37,22 @@ import {
 } from "./registry.js";
 import { resolveDescriptorType } from "./type.js";
 
-type MarshalledKind = "object" | "struct" | "boxed" | "fundamental" | "array" | "hashtable";
+type MarshalledKind = "object" | "struct" | "boxed" | "matchInfo" | "fundamental" | "array" | "hashtable";
 type MarshalledDescriptor = Extract<Descriptor, { kind: MarshalledKind }>;
-type DecodedCallbackTarget = { fnPtr: bigint; userData?: bigint | undefined };
 
 const MARSHALLED_KINDS: Set<Descriptor["kind"]> = new Set<MarshalledKind>([
     "object",
     "struct",
     "boxed",
+    "matchInfo",
     "fundamental",
     "array",
     "hashtable",
 ]);
 
-const NULL_POINTER = 0n;
-
 function isMarshalledDescriptor(descriptor: Descriptor): descriptor is MarshalledDescriptor {
     return MARSHALLED_KINDS.has(descriptor.kind);
 }
-
-const unwrapHandleDescriptor = (descriptor: Descriptor): Descriptor => {
-    let current = descriptor;
-
-    while (current.kind === "lease" || current.kind === "resource") {
-        current = current.innerDescriptor;
-    }
-
-    return current;
-};
 
 function mapCollection(
     descriptor: ArrayDescriptor,
@@ -81,6 +73,17 @@ function boxedFromNative(descriptor: Descriptor, value: unknown): unknown {
 
     const handle = value as ExternalObject<Handle>;
     const type = resolveDescriptorType(descriptor);
+    const registered = resolveWrapperClass(type);
+
+    if (registered !== null) {
+        return wrapHandle(handle, registered);
+    }
+
+    const fallback = (descriptor as BoxedDescriptor).fallbackClass?.();
+
+    if (fallback !== undefined) {
+        return wrapHandle(handle, fallback);
+    }
 
     return wrapHandle(handle, getWrapperClass(type));
 }
@@ -91,8 +94,19 @@ function fundamentalWrapperClass(descriptor: FundamentalDescriptor, handle: Exte
     }
 
     const declaredType = resolveDescriptorType(descriptor);
+    const registered = resolveWrapperClass(getType(handle, declaredType));
 
-    return resolveWrapperClass(getType(handle, declaredType)) ?? getWrapperClass(declaredType);
+    if (registered !== null) {
+        return registered;
+    }
+
+    const fallback = descriptor.fallbackClass?.();
+
+    if (fallback !== undefined) {
+        return fallback;
+    }
+
+    return getWrapperClass(declaredType);
 }
 
 function fundamentalFromNative(descriptor: FundamentalDescriptor, value: unknown): unknown {
@@ -105,20 +119,15 @@ function fundamentalFromNative(descriptor: FundamentalDescriptor, value: unknown
     return wrapFundamentalHandle(handle, fundamentalWrapperClass(descriptor, handle));
 }
 
-const errorRefDescriptor = (): Descriptor =>
-    refT(boxedT("GError", { ownership: "full", sharedLibrary: LIB, getTypeFnName: "g_error_get_type" }));
+const errorRefDescriptor = (): Descriptor => refT(ERROR_T);
 
-function decodedCallbackValues(
-    descriptor: CallbackDescriptor,
-    target: DecodedCallbackTarget,
-    inputs: unknown[],
-): unknown[] {
+function decodedCallbackValues(descriptor: CallbackDescriptor, target: DecodedCallback, inputs: unknown[]): unknown[] {
     const values: unknown[] = [];
     let cursor = 0;
 
     for (const [index, argDescriptor] of descriptor.argDescriptors.entries()) {
         if (index === descriptor.userDataIndex) {
-            values.push(target.userData ?? NULL_POINTER);
+            values.push(target.userData);
         } else {
             values.push(toNative(argDescriptor, inputs[cursor]));
             cursor += 1;
@@ -130,48 +139,46 @@ function decodedCallbackValues(
 
 function decodedCallbackCallable(
     descriptor: CallbackDescriptor,
-    target: DecodedCallbackTarget,
+    target: DecodedCallback,
 ): (...inputs: unknown[]) => unknown {
     const canThrow = descriptor.canThrow === true;
-    const isOneShot = descriptor.scope === "async";
-    const argDescriptors = canThrow ? [...descriptor.argDescriptors, errorRefDescriptor()] : descriptor.argDescriptors;
-    let bound: ExternalObject<CallDescriptor> | undefined;
-    let isSpent = false;
+    const callbackArgs = descriptor.argDescriptors.map((arg, index) =>
+        index === descriptor.userDataIndex ? bufferT : arg,
+    );
+    const argDescriptors = canThrow ? [...callbackArgs, errorRefDescriptor()] : callbackArgs;
+    let invoke: ReturnType<typeof createCall> | undefined;
 
     return (...inputs) => {
-        if (isSpent) {
-            throw new Error("An async-scoped callback was already invoked; its native caller has released it");
+        if (invoke === undefined) {
+            const plans = compileCallPlan(argDescriptors, descriptor.returnDescriptor);
+            invoke = createCall(
+                bindFunctionPointer(
+                    target.function,
+                    plans.args.map((argument) => argument.compiled),
+                    plans.returns.compiled,
+                    "decoded callback",
+                    callLayout(argDescriptors),
+                ),
+                plans,
+            );
         }
-
-        bound ??= bindFunctionPointer(target.fnPtr, argDescriptors, descriptor.returnDescriptor, "decoded callback");
         const values = decodedCallbackValues(descriptor, target, inputs);
-        isSpent = isOneShot;
 
         if (!canThrow) {
-            return fromNative(descriptor.returnDescriptor, call(bound, values));
+            return fromNative(descriptor.returnDescriptor, invoke(values));
         }
 
         const errorRef: Ref = { value: null };
         values.push(errorRef);
-        const result = call(bound, values);
+        const result = invoke(values);
         checkError(errorRef);
 
         return fromNative(descriptor.returnDescriptor, result);
     };
 }
 
-function callbackFromNative(descriptor: CallbackDescriptor, value: unknown): unknown {
-    if (value == null) {
-        return value;
-    }
-
-    const target = value as Partial<DecodedCallbackTarget>;
-
-    if (typeof target.fnPtr !== "bigint") {
-        return value;
-    }
-
-    return decodedCallbackCallable(descriptor, { fnPtr: target.fnPtr, userData: target.userData });
+function callbackFromNative(descriptor: CallbackDescriptor, value: DecodedCallback | null): unknown {
+    return value === null ? null : decodedCallbackCallable(descriptor, value);
 }
 
 function hashTableFromNative(descriptor: HashTableDescriptor, value: unknown): unknown {
@@ -192,48 +199,43 @@ function hashTableFromNative(descriptor: HashTableDescriptor, value: unknown): u
 /**
  * Converts a raw value returned from native code into its JavaScript form,
  * wrapping object, struct, boxed, and fundamental handles and recursively
- * converting arrays and hash tables according to the descriptor. A callback
- * decoded from a native function pointer and its bound user data becomes a
- * callable function that invokes the native callback; it stays valid only as
- * long as the native caller keeps the pointer pair alive, which for an
- * async-scoped callback means until the first invocation — calling one a
- * second time throws instead of reaching the released native closure.
+ * converting arrays and hash tables according to the descriptor.
  *
  * @param descriptor Describes the native type of the value.
  * @param value The raw native value to convert.
  */
 function fromNative(descriptor: Descriptor, value: unknown): unknown {
-    const innerDescriptor = unwrapHandleDescriptor(descriptor);
-
-    if (innerDescriptor.kind === "callback") {
-        return callbackFromNative(innerDescriptor, value);
+    if (descriptor.kind === "callback") {
+        return callbackFromNative(descriptor, value as DecodedCallback | null);
     }
 
-    if (!isMarshalledDescriptor(innerDescriptor)) {
+    if (!isMarshalledDescriptor(descriptor)) {
         return value;
     }
 
-    switch (innerDescriptor.kind) {
+    switch (descriptor.kind) {
         case "object": {
-            return innerDescriptor.isCallScoped === true ? wrapCallScopedObject(value) : wrapObject(value);
+            const fallbackClass = (descriptor as ObjectDescriptor).fallbackClass;
+
+            return descriptor.isCallScoped === true
+                ? wrapCallScopedObject(value, fallbackClass)
+                : wrapObject(value, fallbackClass);
         }
         case "struct": {
-            return wrapHandle(
-                value as ExternalObject<Handle> | null,
-                (innerDescriptor as StructDescriptor).wrapperClass,
-            );
+            return wrapHandle(value as ExternalObject<Handle> | null, (descriptor as StructDescriptor).wrapperClass);
         }
-        case "boxed": {
-            return boxedFromNative(innerDescriptor, value);
+        case "boxed":
+        case "matchInfo": {
+            return boxedFromNative(descriptor, value);
         }
         case "fundamental": {
-            return fundamentalFromNative(innerDescriptor, value);
+            return fundamentalFromNative(descriptor, value);
         }
         case "array": {
-            return collectionFromNative(innerDescriptor, value);
+            return collectionFromNative(descriptor, value);
         }
         case "hashtable": {
-            return hashTableFromNative(innerDescriptor, value);
+            return hashTableFromNative(descriptor, value);
         }
     }
 }
@@ -243,11 +245,13 @@ function collectionToNative(descriptor: ArrayDescriptor, value: unknown): unknow
 }
 
 function hashTableToNative(descriptor: HashTableDescriptor, value: unknown): unknown {
-    if (value == null) {
+    const entries = toHashTableEntries(value);
+
+    if (entries === null) {
         return null;
     }
 
-    return [...(value as Map<unknown, unknown>)].map(([key, val]): [unknown, unknown] => [
+    return entries.map(([key, val]): [unknown, unknown] => [
         toNative(descriptor.keyDescriptor, key),
         toNative(descriptor.valueDescriptor, val),
     ]);
@@ -263,30 +267,29 @@ function hashTableToNative(descriptor: HashTableDescriptor, value: unknown): unk
  * @param value The JavaScript value to convert.
  */
 function toNative(descriptor: Descriptor, value: unknown): unknown {
-    const innerDescriptor = unwrapHandleDescriptor(descriptor);
-
-    if (isGtypeDescriptor(innerDescriptor)) {
+    if (isGtypeDescriptor(descriptor)) {
         return coerceGType(value);
     }
 
-    if (!isMarshalledDescriptor(innerDescriptor)) {
+    if (!isMarshalledDescriptor(descriptor)) {
         return value;
     }
 
-    switch (innerDescriptor.kind) {
+    switch (descriptor.kind) {
         case "object":
         case "struct":
         case "boxed":
+        case "matchInfo":
         case "fundamental": {
             const instance = value as object | null | undefined;
 
             return instance == null ? null : getHandle(instance);
         }
         case "array": {
-            return collectionToNative(innerDescriptor, value);
+            return collectionToNative(descriptor, value);
         }
         case "hashtable": {
-            return hashTableToNative(innerDescriptor, value);
+            return hashTableToNative(descriptor, value);
         }
     }
 }

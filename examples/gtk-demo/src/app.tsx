@@ -1,44 +1,49 @@
+import * as Adw from "@gtkx/gi/adw";
 import * as Gdk from "@gtkx/gi/gdk";
 import * as Gio from "@gtkx/gi/gio";
 import * as Gtk from "@gtkx/gi/gtk";
-import { AdwAboutDialog, AdwShortcutsDialog, AdwShortcutsItem, AdwShortcutsSection } from "@gtkx/jsx/adw";
+import {
+    AdwAboutDialog,
+    AdwApplication,
+    AdwApplicationWindow,
+    AdwHeaderBar,
+    AdwShortcutsDialog,
+    AdwShortcutsItem,
+    AdwShortcutsSection,
+    AdwToolbarView,
+    AdwViewStack,
+    AdwViewStackPage,
+    AdwViewSwitcher,
+} from "@gtkx/jsx/adw";
 import { GMenu, GSimpleAction } from "@gtkx/jsx/gio";
 import {
-    GtkApplication,
-    GtkApplicationWindow,
     GtkBox,
     GtkButton,
-    GtkHeaderBar,
+    GtkCallbackAction,
     GtkLabel,
     GtkMenuButton,
-    GtkNotebook,
-    GtkNotebookPage,
     GtkScrolledWindow,
     GtkShortcut,
     GtkShortcutController,
+    GtkShortcutTrigger,
     GtkToggleButton,
-    GtkWindow,
 } from "@gtkx/jsx/gtk";
-import { quit, useParentWindow } from "@gtkx/react";
+import { quit } from "@gtkx/react";
 import * as path from "node:path/posix";
-import { type ComponentType, type RefObject, useEffect, useMemo, useRef, useState } from "react";
-import { path as logoResourcePath } from "#data/icons/org.gtk.Demo4.svg";
-import type { Demo as DemoDefinition, DemoProviderProps } from "./demos/types.js";
+import { useEffect, useRef, useState } from "react";
+import type { Demo as DemoDefinition } from "./demos/types.js";
+import logoResourcePath from "../data/icons/org.gtk.Demo4.svg?resource";
+import { DemoWindow } from "./components/demo-window.js";
 import { EmptyState } from "./components/empty-state.js";
 import { Sidebar } from "./components/sidebar.js";
 import { SourceViewer } from "./components/source-viewer.js";
 import { DemoProvider, parseTitle, useDemo } from "./context/demo-context.js";
 import { demos } from "./demos/index.js";
 
-type DemoWindowProps = {
+type OpenDemoWindow = {
+    id: number;
+    demo: DemoDefinition;
     onClose: () => void;
-};
-
-type DemoWindowSizing = {
-    defaultWidth: number;
-    defaultHeight: number;
-    isResizable: boolean;
-    isDeletable: boolean;
 };
 
 type ShortcutsDialogProps = {
@@ -48,19 +53,23 @@ type ShortcutsDialogProps = {
 type AppHeaderBarProps = {
     hasDemo: boolean;
     isSearchActive: boolean;
+    pageStack: Adw.ViewStack | null;
     onRun: () => void;
     onSearchToggle: (isActive: boolean) => void;
 };
 
 type AppShortcutsProps = {
     onSearchToggle: () => void;
-    onNotebookNext: () => void;
-    onNotebookPrev: () => void;
+    onPageNext: () => void;
+    onPagePrev: () => void;
 };
 
-type AppNotebookProps = {
-    page: number;
-    onSwitchPage: (page: number) => void;
+type AppPage = "info" | "source";
+
+type AppPagesProps = {
+    page: AppPage;
+    onStackChange: (stack: Adw.ViewStack | null) => void;
+    onSwitchPage: (page: AppPage) => void;
 };
 
 type AboutDialogProps = {
@@ -69,9 +78,12 @@ type AboutDialogProps = {
 
 type MainWindowBodyProps = {
     isSearchActive: boolean;
-    notebookPage: number;
+    page: AppPage;
+    onDemoActivated: (demo: DemoDefinition) => void;
+    onPageChange: (page: AppPage) => void;
+    onPageStackChange: (stack: Adw.ViewStack | null) => void;
+    onSearchActiveChange: (isActive: boolean) => void;
     onSearchToggle: () => void;
-    onNotebookPageChange: (page: number) => void;
     onSearchChanged: (query: string) => void;
 };
 
@@ -84,10 +96,14 @@ type MainWindowChrome = ReturnType<typeof useMainWindowChrome>;
 
 type MainWindowContentProps = {
     chrome: MainWindowChrome;
-    demoWindows: number[];
-    onCloseWindow: (id: number) => void;
+    demoWindows: OpenDemoWindow[];
+    onDemoActivated: (demo: DemoDefinition) => void;
+    onSearchActiveChange: (isActive: boolean) => void;
+    onSearchToggle: () => void;
     onSearchChanged: (query: string) => void;
 };
+
+const gtkVersion = [Gtk.getMajorVersion(), Gtk.getMinorVersion(), Gtk.getMicroVersion()].join(".");
 
 type AppProps = {
     applicationId?: string;
@@ -137,73 +153,6 @@ const InfoTab = () => {
     );
 };
 
-const PassthroughProvider: ComponentType<DemoProviderProps> = ({ children }) => children;
-
-function demoWindowTitle(demo: DemoDefinition, windowTitle: string | null): string {
-    const { displayTitle } = parseTitle(demo.title);
-
-    return windowTitle ?? demo.windowTitle ?? displayTitle;
-}
-
-function demoWindowSizing(demo: DemoDefinition): DemoWindowSizing {
-    return {
-        defaultWidth: demo.defaultWidth ?? -1,
-        defaultHeight: demo.defaultHeight ?? -1,
-        isResizable: demo.isResizable ?? true,
-        isDeletable: demo.isDeletable ?? true,
-    };
-}
-
-const DemoWindow = ({ onClose }: DemoWindowProps) => {
-    const { currentDemo, windowTitle, defaultWidget } = useDemo();
-    const hostWindow = useParentWindow();
-    const windowRef = useRef<Gtk.Window>(null);
-    const hostWindowRef = useMemo<RefObject<Gtk.Window | null>>(() => ({ current: hostWindow }), [hostWindow]);
-
-    if (!hostWindow || !currentDemo?.component) {
-        return null;
-    }
-
-    const DemoComponent = currentDemo.component;
-    const DemoTitlebar = currentDemo.titlebar;
-    const DemoStateProvider = currentDemo.provider ?? PassthroughProvider;
-
-    if (currentDemo.isDialogOnly) {
-        return (
-            <DemoStateProvider window={hostWindowRef} onClose={onClose}>
-                <DemoComponent onClose={onClose} window={hostWindowRef} />
-            </DemoStateProvider>
-        );
-    }
-
-    const titlebar = DemoTitlebar ? <DemoTitlebar onClose={onClose} window={windowRef} /> : undefined;
-    const sizing = demoWindowSizing(currentDemo);
-
-    return (
-        <DemoStateProvider window={windowRef} onClose={onClose}>
-            <GtkWindow
-                ref={windowRef}
-                name="demo-window"
-                title={demoWindowTitle(currentDemo, windowTitle)}
-                defaultWidth={sizing.defaultWidth}
-                defaultHeight={sizing.defaultHeight}
-                resizable={sizing.isResizable}
-                deletable={sizing.isDeletable}
-                cssClasses={currentDemo.windowCssClasses}
-                defaultWidget={defaultWidget}
-                titlebar={titlebar}
-                onCloseRequest={() => {
-                    onClose();
-
-                    return Gdk.EVENT_STOP;
-                }}
-            >
-                <DemoComponent onClose={onClose} window={windowRef} />
-            </GtkWindow>
-        </DemoStateProvider>
-    );
-};
-
 const ShortcutsDialog = ({ onClose }: ShortcutsDialogProps) => (
     <AdwShortcutsDialog onClosed={onClose}>
         <AdwShortcutsSection title="General">
@@ -218,9 +167,29 @@ const ShortcutsDialog = ({ onClose }: ShortcutsDialogProps) => (
     </AdwShortcutsDialog>
 );
 
-const AppHeaderBar = ({ hasDemo, isSearchActive, onRun, onSearchToggle }: AppHeaderBarProps) => (
-    <GtkHeaderBar
-        start={(
+const renderPageSwitcher = (stack: Adw.ViewStack | null) =>
+    stack === null ? undefined : (
+        <AdwViewSwitcher accessibleLabel="Demo pages" policy={Adw.ViewSwitcherPolicy.WIDE} stack={stack} />
+    );
+
+const renderAppMenu = () => (
+    <GMenu
+        items={[
+            {
+                section: [
+                    { label: "_Inspector", action: "win.inspector" },
+                    { label: "_Keyboard Shortcuts", action: "win.shortcuts" },
+                    { label: "_About GTK Demo", action: "win.about" },
+                ],
+            },
+        ]}
+    />
+);
+
+const AppHeaderBar = ({ hasDemo, isSearchActive, pageStack, onRun, onSearchToggle }: AppHeaderBarProps) => (
+    <AdwHeaderBar
+        titleWidget={renderPageSwitcher(pageStack)}
+        start={
             <>
                 <GtkButton
                     label="Run"
@@ -230,88 +199,80 @@ const AppHeaderBar = ({ hasDemo, isSearchActive, onRun, onSearchToggle }: AppHea
                     focusOnClick={false}
                 />
                 <GtkToggleButton
-                    name="search-toggle"
-                    tooltipText="Search"
+                    accessibleLabel="Search demos"
+                    tooltipText="Search demos"
                     iconName="edit-find-symbolic"
                     active={isSearchActive}
-                    onToggled={(btn: Gtk.ToggleButton) => {
-                        onSearchToggle(btn.getActive());
+                    onToggled={(button: Gtk.ToggleButton) => {
+                        onSearchToggle(button.getActive());
                     }}
                     valign={Gtk.Align.CENTER}
                     focusOnClick={false}
                 />
             </>
-        )}
-        end={(
+        }
+        end={
             <GtkMenuButton
-                name="menu-button"
+                accessibleLabel="Main Menu"
+                tooltipText="Main Menu"
                 iconName="open-menu-symbolic"
                 valign={Gtk.Align.CENTER}
                 focusOnClick={false}
-                menuModel={(
-                    <GMenu
-                        items={[
-                            {
-                                section: [
-                                    { label: "_Inspector", action: "win.inspector" },
-                                    { label: "_Keyboard Shortcuts", action: "win.shortcuts" },
-                                    { label: "_About GTK Demo", action: "win.about" },
-                                ],
-                            },
-                        ]}
-                    />
-                )}
+                menuModel={renderAppMenu()}
             />
-        )}
+        }
     />
 );
 
 const shortcut = (accelerator: string, run: () => void) => (
     <GtkShortcut
-        trigger={Gtk.ShortcutTrigger.parseString(accelerator)}
-        action={Gtk.CallbackAction.new(() => {
-            run();
+        trigger={<GtkShortcutTrigger accelerator={accelerator} />}
+        action={
+            <GtkCallbackAction
+                callback={() => {
+                    run();
 
-            return true;
-        })}
+                    return true;
+                }}
+            />
+        }
     />
 );
 
-const AppShortcuts = ({ onSearchToggle, onNotebookNext, onNotebookPrev }: AppShortcutsProps) => (
+const AppShortcuts = ({ onSearchToggle, onPageNext, onPagePrev }: AppShortcutsProps) => (
     <GtkShortcutController
         scope={Gtk.ShortcutScope.GLOBAL}
-        shortcuts={(
+        shortcuts={
             <>
                 {shortcut("<Control>f", onSearchToggle)}
-                {shortcut("<Control>Page_Down", onNotebookNext)}
-                {shortcut("<Control>Page_Up", onNotebookPrev)}
+                {shortcut("<Control>Page_Down", onPageNext)}
+                {shortcut("<Control>Page_Up", onPagePrev)}
             </>
-        )}
+        }
     />
 );
 
-const AppNotebook = ({ page, onSwitchPage }: AppNotebookProps) => (
-    <GtkNotebook
-        name="notebook"
-        page={page}
-        onSwitchPage={(_page, pageNum) => {
-            onSwitchPage(pageNum);
+const AppPages = ({ page, onStackChange, onSwitchPage }: AppPagesProps) => (
+    <AdwViewStack
+        ref={onStackChange}
+        visibleChildName={page}
+        onNotifyVisibleChildName={(name) => {
+            if (name === "info" || name === "source") {
+                onSwitchPage(name);
+            }
         }}
         vexpand
         hexpand
-        scrollable
-        showBorder={false}
-        enablePopup
     >
-        <GtkNotebookPage tabLabel="Info">
+        <AdwViewStackPage name="info" title="Info" iconName="dialog-information-symbolic">
             <GtkScrolledWindow vexpand hexpand>
                 <InfoTab />
             </GtkScrolledWindow>
-        </GtkNotebookPage>
-        <GtkNotebookPage tabLabel="Source">
+        </AdwViewStackPage>
+        <AdwViewStackPage name="source" title="Source" iconName="text-x-generic-symbolic">
             <SourceViewer />
-        </GtkNotebookPage>
-    </GtkNotebook>
+        </AdwViewStackPage>
+    </AdwViewStack>
 );
 
 const AboutDialog = ({ onClose }: AboutDialogProps) => (
@@ -319,10 +280,10 @@ const AboutDialog = ({ onClose }: AboutDialogProps) => (
         onClosed={onClose}
         applicationName="GTK Demo"
         applicationIcon={applicationIconName}
-        version="0.14.0"
+        version={gtkVersion}
         copyright="© 2026 The GTKX Team"
         website="https://gtkx.dev"
-        comments="Program to demonstrate GTKX widgets"
+        comments="An Adwaita application demonstrating GTKX widgets"
         developerName="The GTKX Team"
         developers={["The GTKX Team"]}
         licenseType={Gtk.License.MPL_2_0}
@@ -330,38 +291,42 @@ const AboutDialog = ({ onClose }: AboutDialogProps) => (
 );
 
 const useDemoWindows = () => {
-    const [demoWindows, setDemoWindows] = useState<number[]>([]);
-    const [nextWindowId, setNextWindowId] = useState(1);
-
-    const openWindow = () => {
-        setDemoWindows((prev) => [...prev, nextWindowId]);
-        setNextWindowId((prev) => prev + 1);
-    };
+    const [demoWindows, setDemoWindows] = useState<OpenDemoWindow[]>([]);
+    const nextWindowId = useRef(1);
 
     const closeWindow = (id: number) => {
-        setDemoWindows((prev) => prev.filter((w) => w !== id));
+        setDemoWindows((prev) => prev.filter((window) => window.id !== id));
     };
 
-    return { demoWindows, openWindow, closeWindow };
+    const openWindow = (demo: DemoDefinition) => {
+        const id = nextWindowId.current;
+        nextWindowId.current += 1;
+        const onClose = () => {
+            closeWindow(id);
+        };
+
+        setDemoWindows((prev) => [...prev, { id, demo, onClose }]);
+    };
+
+    return { demoWindows, openWindow };
 };
 
 function useMainWindowChrome() {
     const [isSearchActive, setIsSearchActive] = useState(false);
-    const [notebookPage, setNotebookPage] = useState(0);
+    const [page, setPage] = useState<AppPage>("info");
+    const [pageStack, setPageStack] = useState<Adw.ViewStack | null>(null);
     const [showAbout, setShowAbout] = useState(false);
     const [showShortcuts, setShowShortcuts] = useState(false);
 
     return {
         isSearchActive,
         setIsSearchActive,
-        notebookPage,
-        setNotebookPage,
+        page,
+        setPage,
+        pageStack,
+        setPageStack,
         showAbout,
         showShortcuts,
-
-        toggleSearch: () => {
-            setIsSearchActive((prev) => !prev);
-        },
 
         openAbout: () => {
             setShowAbout(true);
@@ -383,29 +348,37 @@ function useMainWindowChrome() {
 
 const MainWindowBody = ({
     isSearchActive,
-    notebookPage,
+    page,
+    onDemoActivated,
+    onPageChange,
+    onPageStackChange,
+    onSearchActiveChange,
     onSearchToggle,
-    onNotebookPageChange,
     onSearchChanged,
 }: MainWindowBodyProps) => (
     <GtkBox
         name="main-window-body"
         vexpand
         hexpand
-        controllers={(
+        controllers={
             <AppShortcuts
                 onSearchToggle={onSearchToggle}
-                onNotebookNext={() => {
-                    onNotebookPageChange(Math.min(notebookPage + 1, 1));
+                onPageNext={() => {
+                    onPageChange("source");
                 }}
-                onNotebookPrev={() => {
-                    onNotebookPageChange(Math.max(notebookPage - 1, 0));
+                onPagePrev={() => {
+                    onPageChange("info");
                 }}
             />
-        )}
+        }
     >
-        <Sidebar isSearchActive={isSearchActive} onSearchChanged={onSearchChanged} />
-        <AppNotebook page={notebookPage} onSwitchPage={onNotebookPageChange} />
+        <Sidebar
+            isSearchActive={isSearchActive}
+            onDemoActivated={onDemoActivated}
+            onSearchActiveChange={onSearchActiveChange}
+            onSearchChanged={onSearchChanged}
+        />
+        <AppPages page={page} onStackChange={onPageStackChange} onSwitchPage={onPageChange} />
     </GtkBox>
 );
 
@@ -422,69 +395,99 @@ const renderMainWindowActions = ({ onKeyboardShortcuts, onShowAbout }: MainWindo
     </>
 );
 
-const MainWindowContent = ({ chrome, demoWindows, onCloseWindow, onSearchChanged }: MainWindowContentProps) => (
+const MainWindowContent = ({
+    chrome,
+    demoWindows,
+    onDemoActivated,
+    onSearchActiveChange,
+    onSearchToggle,
+    onSearchChanged,
+}: MainWindowContentProps) => (
     <>
         <MainWindowBody
             isSearchActive={chrome.isSearchActive}
-            notebookPage={chrome.notebookPage}
-            onSearchToggle={chrome.toggleSearch}
-            onNotebookPageChange={chrome.setNotebookPage}
+            page={chrome.page}
+            onDemoActivated={onDemoActivated}
+            onPageChange={chrome.setPage}
+            onPageStackChange={chrome.setPageStack}
+            onSearchActiveChange={onSearchActiveChange}
+            onSearchToggle={onSearchToggle}
             onSearchChanged={onSearchChanged}
         />
-        {demoWindows.map((id) => (
-            <DemoWindow
-                key={id}
-                onClose={() => {
-                    onCloseWindow(id);
-                }}
-            />
+        {demoWindows.map(({ id, demo, onClose }) => (
+            <DemoProvider key={id} demos={[demo]}>
+                <DemoWindow onClose={onClose} />
+            </DemoProvider>
         ))}
         {chrome.showAbout && <AboutDialog onClose={chrome.closeAbout} />}
         {chrome.showShortcuts && <ShortcutsDialog onClose={chrome.closeShortcuts} />}
     </>
 );
 
+function useMainWindowSearch(chrome: MainWindowChrome, setSearchQuery: (query: string) => void) {
+    const setSearchActive = (isActive: boolean) => {
+        chrome.setIsSearchActive(isActive);
+
+        if (!isActive) {
+            setSearchQuery("");
+        }
+    };
+
+    const toggleSearch = () => {
+        setSearchActive(!chrome.isSearchActive);
+    };
+
+    return { setSearchActive, toggleSearch };
+}
+
 const MainWindow = () => {
     const { currentDemo, setSearchQuery } = useDemo();
     const chrome = useMainWindowChrome();
-    const { demoWindows, openWindow, closeWindow } = useDemoWindows();
+    const { demoWindows, openWindow } = useDemoWindows();
     const windowTitle = currentDemo ? parseTitle(currentDemo.title).displayTitle : "GTK Demo";
+    const search = useMainWindowSearch(chrome, setSearchQuery);
 
     const handleRun = () => {
         if (!currentDemo) {
             return;
         }
 
-        openWindow();
+        openWindow(currentDemo);
     };
 
     return (
-        <GtkApplicationWindow
+        <AdwApplicationWindow
             name="main-window"
             title={windowTitle}
             defaultWidth={800}
             defaultHeight={600}
-            titlebar={(
-                <AppHeaderBar
-                    hasDemo={!!currentDemo?.component}
-                    isSearchActive={chrome.isSearchActive}
-                    onRun={handleRun}
-                    onSearchToggle={chrome.setIsSearchActive}
-                />
-            )}
             onCloseRequest={quit}
             actions={renderMainWindowActions({
                 onKeyboardShortcuts: chrome.openShortcuts,
                 onShowAbout: chrome.openAbout,
             })}
         >
-            <MainWindowContent
-                chrome={chrome}
-                demoWindows={demoWindows}
-                onCloseWindow={closeWindow}
-                onSearchChanged={setSearchQuery}
-            />
-        </GtkApplicationWindow>
+            <AdwToolbarView
+                top={
+                    <AppHeaderBar
+                        hasDemo={!!currentDemo?.component}
+                        isSearchActive={chrome.isSearchActive}
+                        pageStack={chrome.pageStack}
+                        onRun={handleRun}
+                        onSearchToggle={search.setSearchActive}
+                    />
+                }
+            >
+                <MainWindowContent
+                    chrome={chrome}
+                    demoWindows={demoWindows}
+                    onDemoActivated={openWindow}
+                    onSearchActiveChange={search.setSearchActive}
+                    onSearchToggle={search.toggleSearch}
+                    onSearchChanged={setSearchQuery}
+                />
+            </AdwToolbarView>
+        </AdwApplicationWindow>
     );
 };
 
@@ -499,7 +502,7 @@ const Demo = () => {
 };
 
 const App = ({ applicationId }: AppProps) => (
-    <GtkApplication
+    <AdwApplication
         applicationId={applicationId}
         flags={Gio.ApplicationFlags.NON_UNIQUE}
         actionAccels={[
@@ -508,7 +511,7 @@ const App = ({ applicationId }: AppProps) => (
         ]}
     >
         <Demo />
-    </GtkApplication>
+    </AdwApplication>
 );
 
 export { App };

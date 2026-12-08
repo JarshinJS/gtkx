@@ -1,0 +1,13 @@
+{
+    "entryPoints": ["./src/index.ts", "./src/config.ts", "./src/explorer.ts"],
+    "intentionallyNotExported": [
+        "ArgsFrom",
+        "ComponentOrProps",
+        "NativeRenderer",
+        "RequiredStoryArgs",
+        "StoryArgs",
+        "StorybookProps",
+        "StoryKeys",
+        "StoryModule"
+    ]
+}

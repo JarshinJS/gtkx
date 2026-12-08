@@ -1,11 +1,13 @@
 {
     "name": "@gtkx/gl",
-    "version": "1.3.0",
-    "description": "OpenGL 4.6 core bindings and helpers for GTK GLArea rendering.",
+    "version": "2.1.0",
+    "description": "OpenGL 4.6 core bindings for GTK GL areas in GTKX.",
     "keywords": [
         "gtkx",
         "gtk",
         "gtk4",
+        "adwaita",
+        "gnome",
         "opengl",
         "gl",
         "glarea",
@@ -27,8 +29,9 @@
     "exports": {
         "./package.json": "./package.json",
         ".": {
-            "source": "./src/index.ts",
             "types": "./dist/index.d.ts",
+            "import": "./dist/index.js",
+            "require": null,
             "default": "./dist/index.js"
         }
     },
@@ -38,57 +41,28 @@
         "src"
     ],
     "scripts": {
-        "codegen": "NODE_OPTIONS=--conditions=source tsx ./scripts/codegen.ts",
-        "release": "tsx ../../scripts/release-package.ts"
+        "codegen": "node --import ../../scripts/register-workspace-loader.ts ./scripts/codegen.ts",
+        "release": "node ../../scripts/release/publish-package.ts"
     },
     "engines": {
-        "node": ">=24"
+        "node": ">=26.7.0"
     },
     "dependencies": {
-        "@gtkx/runtime": "workspace:*",
         "@gtkx/native": "workspace:*"
+    },
+    "peerDependencies": {
+        "@gtkx/runtime": "workspace:*"
     },
     "devDependencies": {
         "@gtkx/codegen": "workspace:*",
+        "@gtkx/config": "workspace:*",
+        "@gtkx/react": "workspace:*",
+        "@gtkx/runtime": "workspace:*",
+        "@gtkx/testing": "workspace:*",
         "@gtkx/utils": "workspace:*",
-        "@types/node": "catalog:"
-    },
-    "nx": {
-        "targets": {
-            "lint": {
-                "options": {
-                    "cwd": ".",
-                    "command": "eslint {projectRoot}"
-                }
-            },
-            "codegen": {
-                "cache": true,
-                "dependsOn": [
-                    "gtkx:codegen"
-                ],
-                "inputs": [
-                    "{projectRoot}/scripts/**/*",
-                    "{projectRoot}/src/overrides.ts",
-                    "^production",
-                    "{workspaceRoot}/packages/codegen/src/khronos/**/*"
-                ],
-                "outputs": [
-                    "{projectRoot}/src/generated/**"
-                ]
-            },
-            "build": {
-                "dependsOn": [
-                    "^build",
-                    "gtkx:codegen",
-                    "codegen"
-                ],
-                "inputs": [
-                    "...",
-                    {
-                        "dependentTasksOutputFiles": "**/*.ts"
-                    }
-                ]
-            }
-        }
+        "@gtkx/vitest": "workspace:*",
+        "@types/node": "catalog:",
+        "@types/react": "catalog:",
+        "vitest": "catalog:"
     }
 }

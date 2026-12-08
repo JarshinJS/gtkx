@@ -1,29 +1,31 @@
 ---
 title: "Navigation"
-description: "Stack, tab, drawer, and split view navigation with @gtkx/navigation: React Navigation's core rendered with libadwaita's navigation view, view stack, and split views."
+description: "Choose an Adwaita navigator and connect its pages, headers, and native back controls."
 ---
 
 # Navigation
 
-`@gtkx/navigation` brings [React Navigation](https://reactnavigation.org) to GTKX. It is React Navigation 7's core, `@react-navigation/core` and `@react-navigation/routers`, with navigators drawn by libadwaita: a stack is an `AdwNavigationView`, tabs are an `AdwViewStack` behind an `AdwViewSwitcher`, a drawer is an `AdwOverlaySplitView`, and a split view is an `AdwNavigationSplitView`. There is no React Native in it. The hooks, actions, and types are the ones the React Navigation docs describe, and the package re-exports all of `@react-navigation/core`, so one import covers everything. It installs separately:
+`@gtkx/navigation` renders [React Navigation](https://reactnavigation.org) with Adwaita widgets. Install it with React Navigation's core package:
 
 ```bash
-npm install @gtkx/navigation
+npm install @gtkx/navigation @react-navigation/core@^7
 ```
 
-Every navigator draws itself with libadwaita widgets, so the package needs `@gtkx/jsx/adw`, which exists once `Adw-1` is in your `libraries`. `npm create gtkx` binds `Gtk-4.0` alone, so add it in `gtkx.config.ts`:
+## Choosing a navigator
 
-```diff
- export default defineConfig({
--    libraries: ["Gtk-4.0"],
-+    libraries: ["Gtk-4.0", "Adw-1"],
-     applicationId: "com.example.notes",
- });
-```
+Choose a navigator for the layout:
 
-Changing that list invalidates the generated bindings, so run codegen again: the next `gtkx dev`, `gtkx build`, or `gtkx codegen` regenerates them for you.
+| Navigator                                 | Use it for                                     | Native widgets                           |
+| ----------------------------------------- | ---------------------------------------------- | ---------------------------------------- |
+| [Stack](#stack-navigator)                 | Moving through a sequence of pages             | `AdwNavigationView`                      |
+| [Tabs](#tab-navigator)                    | Switching between a few peer sections          | `AdwViewStack` and a view switcher       |
+| [Drawer](#drawer-navigator)               | Choosing an application section from a sidebar | `AdwOverlaySplitView`                    |
+| [Split view](/guide/split-view-navigator) | Keeping a selection beside its detail pages    | `AdwNavigationSplitView`                 |
+| [Tab view](/guide/tab-view-navigator)     | Opening any number of documents as tabs        | `AdwTabView` with a tab bar and overview |
 
-The navigators, their options, and the re-exported core API are in the [@gtkx/navigation reference](/reference/@gtkx/navigation/).
+<span id="split-view-navigator"></span><span id="tab-view-navigator"></span><span id="tab-context-menu"></span><span id="windows-and-transfers"></span>The split view and tab view navigators have their own pages, [Split View Navigator](/guide/split-view-navigator) and [Tab View Navigator](/guide/tab-view-navigator).
+
+The package re-exports React Navigation's core hooks, actions and types. Use its [navigation documentation](https://reactnavigation.org/docs/navigation-object/) for those shared concepts and the [GTKX reference](/reference/@gtkx/navigation/) for navigator options.
 
 ## NavigationContainer
 
@@ -36,7 +38,12 @@ import { quit } from "@gtkx/react";
 
 export const App = () => (
     <AdwApplication>
-        <AdwApplicationWindow title="Notes" defaultWidth={800} defaultHeight={600} onCloseRequest={quit}>
+        <AdwApplicationWindow
+            title="Notes"
+            defaultWidth={800}
+            defaultHeight={600}
+            onCloseRequest={quit}
+        >
             <NavigationContainer>
                 <Notes />
             </NavigationContainer>
@@ -45,61 +52,179 @@ export const App = () => (
 );
 ```
 
-It takes `initialState` to restore a saved state, `onStateChange` to observe every change, `onReady` for the first render, and `onUnhandledAction` for an action no navigator handled. A `ref`, created with `createNavigationContainerRef` or `useNavigationContainerRef`, exposes the same navigation API outside the tree: `ref.current?.navigate("Note", { id: "42" })` from a menu action or a notification handler.
+Navigation outside the tree uses React Navigation's [container API](https://reactnavigation.org/docs/navigation-container/).
 
-The container hands a `theme` to `useTheme` and to option callbacks. The default one tracks Adwaita's style manager live, so it is `{ dark, highContrast }` for the application as it is right now. Pass `theme` to override it, or `DefaultTheme` and `DarkTheme` for the two fixed ones.
+### Restoring state
 
-## Stack navigator
-
-`createStackNavigator` renders its screens as pages of an `AdwNavigationView`, so pushing and popping animate the way native Adwaita pages do. Type the param list once, and every screen, `navigate` call, and `route.params` read is checked against it:
+Pass a saved state to `initialState` and save each new one from `onStateChange`. React Navigation's [state persistence](https://reactnavigation.org/docs/state-persistence/) example renders `null` until the saved state loads, but a GTKX application ends when its first render shows no window. Keep the window rendered and load the state inside it:
 
 ```tsx
-import * as Gtk from "@gtkx/gi/gtk";
-import { GtkBox, GtkButton, GtkLabel } from "@gtkx/jsx/gtk";
-import { createStackNavigator, type StackScreenProps } from "@gtkx/navigation";
+import * as Gio from "@gtkx/gi/gio";
+import * as GLib from "@gtkx/gi/glib";
+import {
+    AdwApplication,
+    AdwApplicationWindow,
+    AdwSpinner,
+} from "@gtkx/jsx/adw";
+import { type InitialState, NavigationContainer } from "@gtkx/navigation";
+import { quit } from "@gtkx/react";
+import { useEffect, useState } from "react";
+
+const dataDir = GLib.buildFilenamev([GLib.getUserDataDir(), "notes"]);
+const stateFile = Gio.File.newForPath(
+    GLib.buildFilenamev([dataDir, "navigation.json"]),
+);
+
+const loadState = async (): Promise<InitialState | undefined> => {
+    try {
+        const [bytes] = await stateFile.loadContentsAsync(null);
+        return JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+        return undefined;
+    }
+};
+
+const saveState = (state: object | undefined) => {
+    GLib.mkdirWithParents(dataDir, 0o755);
+    const bytes = new TextEncoder().encode(JSON.stringify(state));
+    stateFile
+        .replaceContentsAsync(
+            bytes,
+            null,
+            false,
+            Gio.FileCreateFlags.NONE,
+            null,
+        )
+        .catch((error: unknown) => {
+            console.error(error);
+        });
+};
+
+export const App = () => {
+    const [restored, setRestored] = useState<{
+        state: InitialState | undefined;
+    }>();
+
+    useEffect(() => {
+        void loadState().then((state) => setRestored({ state }));
+    }, []);
+
+    return (
+        <AdwApplication>
+            <AdwApplicationWindow
+                title="Notes"
+                defaultWidth={800}
+                defaultHeight={600}
+                onCloseRequest={quit}
+            >
+                {restored ? (
+                    <NavigationContainer
+                        initialState={restored.state}
+                        onStateChange={saveState}
+                    >
+                        <Notes />
+                    </NavigationContainer>
+                ) : (
+                    <AdwSpinner />
+                )}
+            </AdwApplicationWindow>
+        </AdwApplication>
+    );
+};
+```
+
+### Opening links
+
+`NavigationContainer` has no `linking` prop: React Navigation's linking reads URLs through React Native, while a desktop application receives them from `GApplication`. Register the scheme with `deploy.protocols` in `gtkx.config.ts`, set `Gio.ApplicationFlags.HANDLES_OPEN`, and turn each URI into a navigation state with `getStateFromPath`.
+
+A launch with a URI emits `open` before the window renders, so pass that state to `initialState`. A URI forwarded from a second launch reaches the running container, which `resetRoot` updates:
+
+```tsx
+import * as Gio from "@gtkx/gi/gio";
+import { AdwApplication, AdwApplicationWindow } from "@gtkx/jsx/adw";
+import {
+    createNavigationContainerRef,
+    getStateFromPath,
+    type InitialState,
+    NavigationContainer,
+} from "@gtkx/navigation";
+import { quit } from "@gtkx/react";
+import { useState } from "react";
 
 type NotesParams = { List: undefined; Note: { id: string } };
 
-const Stack = createStackNavigator<NotesParams>();
+const navigationRef = createNavigationContainerRef<NotesParams>();
 
-const List = ({ navigation }: StackScreenProps<NotesParams, "List">) => (
-    <GtkBox orientation={Gtk.Orientation.VERTICAL}>
-        <GtkButton
-            label="Open note 42"
-            onClicked={() => {
-                navigation.navigate("Note", { id: "42" });
-            }}
-        />
-    </GtkBox>
-);
+const linking = {
+    initialRouteName: "List",
+    screens: { List: "", Note: "note/:id" },
+} as const;
 
-const Note = ({ route, navigation }: StackScreenProps<NotesParams, "Note">) => (
-    <GtkBox orientation={Gtk.Orientation.VERTICAL}>
-        <GtkLabel>{`Showing note ${route.params.id}`}</GtkLabel>
-        <GtkButton
-            label="Done"
-            onClicked={() => {
-                navigation.goBack();
-            }}
-        />
-    </GtkBox>
-);
+const stateFromUri = (uri: string) =>
+    getStateFromPath<NotesParams>(uri.replace(/^notes:\/\//, ""), linking);
 
-export const Notes = () => (
-    <Stack.Navigator initialRouteName="List">
-        <Stack.Screen name="List" component={List} options={{ title: "Notes" }} />
-        <Stack.Screen name="Note" component={Note} options={({ route }) => ({ title: `Note ${route.params.id}` })} />
-    </Stack.Navigator>
-);
+export const App = () => {
+    const [initialState, setInitialState] = useState<InitialState>();
+
+    const open = (files: Gio.File[]) => {
+        const uri = files.at(-1)?.getUri();
+        const state = uri === undefined ? undefined : stateFromUri(uri);
+        if (state === undefined) return;
+        if (navigationRef.isReady()) navigationRef.resetRoot(state);
+        else setInitialState(state);
+    };
+
+    return (
+        <AdwApplication flags={Gio.ApplicationFlags.HANDLES_OPEN} onOpen={open}>
+            <AdwApplicationWindow
+                title="Notes"
+                defaultWidth={800}
+                defaultHeight={600}
+                onCloseRequest={quit}
+            >
+                <NavigationContainer
+                    ref={navigationRef}
+                    initialState={initialState}
+                >
+                    <Notes />
+                </NavigationContainer>
+            </AdwApplicationWindow>
+        </AdwApplication>
+    );
+};
 ```
 
-A screen renders one root widget. The navigator places it in a container that takes a single child, so a screen with several widgets wraps them in a `GtkBox`. `Stack.Screen` takes the screen as `component`, as a `children` render callback that receives the same `route` and `navigation`, or as `getComponent` for a lazy import; `initialParams` fills in params a `navigate` call leaves out.
+`initialRouteName` keeps the list beneath a linked note, so Back returns to it. During development, pass a URI after `--`, as in `pnpm dev -- notes://note/42`; see [command-line apps](/guide/application-lifecycle#command-line-apps).
 
-`navigation.navigate` goes to a route, pushing it when it is not already on the stack. `push` always pushes a new page, `goBack` and `pop` pop one, `popTo` pops to a named route, `popToTop` returns to the first page, and `replace` swaps the current page. The same actions are available as `StackActions` for `navigation.dispatch`. Pushes and pops animate; `replace` and `reset` switch pages without a transition.
+## Stack navigator
+
+`createStackNavigator` renders an `AdwNavigationView`. Define the route parameters to typecheck screens, `navigate` calls, and `route.params`:
+
+<<< @/figures/guide/navigation-stack.tsx [src/notes.tsx]
+
+<figure class="result">
+    <img class="result-light" src="/figures/guide-navigation-stack-light.png" width="360" height="260" loading="lazy" alt="A window whose header bar shows the title Notes above a centered Open note 42 button." />
+    <img class="result-dark" src="/figures/guide-navigation-stack-dark.png" width="360" height="260" loading="lazy" alt="A window whose header bar shows the title Notes above a centered Open note 42 button." />
+    <figcaption>Captured from the sample above. The navigator draws the header bar and its title from the screen options.</figcaption>
+</figure>
+
+Each screen should render one root widget; wrap several widgets in a container such as `GtkBox`.
+
+The stack uses React Navigation's routing behavior. See the [navigation API](https://reactnavigation.org/docs/navigation-object/) for route identity and action behavior.
+
+<span id="transition-events"></span>Pushes and pops use Adwaita transitions, which screens report through the `transitionStart` and `transitionEnd` [events](/reference/@gtkx/navigation/type-aliases/StackNavigationEventMap). Replacing or resetting the stack switches pages without a transition.
 
 ### Headers
 
-Every page gets an `AdwHeaderBar` above its content, with the `title` option, which defaults to the route name, and Adwaita's back button. The header options shape it:
+Each page gets an `AdwHeaderBar` with a title and native back button.
+
+<figure class="result">
+    <img class="result-light" src="/figures/guide-navigation-stack-note-light.png" width="360" height="260" loading="lazy" alt="A window whose header bar shows a back button and the title Note 42, above the text Showing note 42 and a Done button." />
+    <img class="result-dark" src="/figures/guide-navigation-stack-note-dark.png" width="360" height="260" loading="lazy" alt="A window whose header bar shows a back button and the title Note 42, above the text Showing note 42 and a Done button." />
+    <figcaption>Captured from <a href="#stack-navigator">the stack sample</a> after clicking <strong>Open note 42</strong>. The pushed page gets the back button and the title from its options.</figcaption>
+</figure>
+
+Add header actions through screen options:
 
 ```tsx
 import { GtkButton } from "@gtkx/jsx/gtk";
@@ -114,33 +239,13 @@ import { GtkButton } from "@gtkx/jsx/gtk";
 />;
 ```
 
-`headerTitle` replaces the title: a string becomes an `AdwWindowTitle`, an element is used as the title widget. `headerStart` and `headerEnd` pack widgets at either end of the bar. `headerBackVisible: false` hides the back button while leaving the page poppable, and `headerShown: false` removes the header bar altogether, which is the right choice for a screen that hosts another navigator. `header` replaces the whole bar; it receives `{ route, navigation, options, back }`, where `back` carries the title of the page below, when there is one:
-
-```tsx
-import { AdwHeaderBar, AdwWindowTitle } from "@gtkx/jsx/adw";
-
-<Stack.Navigator
-    screenOptions={{
-        header: ({ options, route, back }) => (
-            <AdwHeaderBar
-                showBackButton={back !== undefined}
-                titleWidget={<AdwWindowTitle title={options.title ?? route.name} subtitle={back?.title ?? ""} />}
-            />
-        ),
-    }}
->
-    <Stack.Screen name="List" component={List} />
-    <Stack.Screen name="Note" component={Note} />
-</Stack.Navigator>;
-```
-
-`screenOptions` on the navigator applies to every screen, as an object or as a callback that receives `{ route, navigation, theme }`; a screen's own `options` win over it.
+Set shared defaults through the navigator's `screenOptions`; a screen's `options` take precedence. See the [header options reference](/reference/@gtkx/navigation/type-aliases/HeaderOptions).
 
 ### Native back controls
 
-Users pop a page the way they pop any Adwaita page: the header bar's back button, Escape, Alt+Left, the mouse back button, and a swipe from the edge all work without wiring. `popOnEscape={false}` on the navigator turns the Escape key off, and `canPop: false` on a screen makes its page stay put against all of them. `animation: "none"` on a screen pushes and pops it without the transition.
+The header back button, Escape, Alt+Left, mouse back button and swipe gestures use the native Adwaita behavior.
 
-A native pop dispatches `StackActions.pop()` through the navigator, so it takes the same route as `navigation.goBack()`, and `usePreventRemove` sees it. When a listener prevents the removal, the page slides back into place and the callback runs with the action that was attempted:
+Native back controls dispatch `StackActions.pop()`. Use `usePreventRemove` to guard against losing edits; if it prevents removal, the page returns to its position and the callback receives the attempted action:
 
 ```tsx
 import type { NavigationAction } from "@gtkx/navigation";
@@ -162,7 +267,10 @@ const Compose = () => {
 
     return (
         <GtkBox orientation={Gtk.Orientation.VERTICAL}>
-            <GtkEntry placeholderText="Write something" onChanged={(entry) => setText(entry.text)} />
+            <GtkEntry
+                placeholderText="Write something"
+                onChanged={(entry) => setText(entry.text)}
+            />
             {pending && (
                 <AdwAlertDialog
                     heading="Discard draft?"
@@ -171,7 +279,11 @@ const Compose = () => {
                     closeResponse="keep"
                     responses={[
                         { id: "keep", label: "Keep Editing" },
-                        { id: "discard", label: "Discard", appearance: Adw.ResponseAppearance.DESTRUCTIVE },
+                        {
+                            id: "discard",
+                            label: "Discard",
+                            appearance: Adw.ResponseAppearance.DESTRUCTIVE,
+                        },
                     ]}
                     onResponse={(id) => {
                         if (id === "discard") {
@@ -187,107 +299,37 @@ const Compose = () => {
 };
 ```
 
-Dispatching the saved action carries the pop through: React Navigation marks the action it handed to the callback as already offered to this screen, so re-dispatching it skips the guard.
-
-### Transition events
-
-A stack screen emits `transitionStart` when its page starts showing or hiding and `transitionEnd` when the move is over; `data.closing` is `true` on the way out. Subscribe with `navigation.addListener` inside the screen, or with `listeners` on the screen element:
-
-```tsx
-<Stack.Screen
-    name="Note"
-    component={Note}
-    listeners={{
-        transitionEnd: ({ data }) => {
-            if (!data.closing) {
-                markAsRead();
-            }
-        },
-    }}
-/>;
-```
-
-The events fire at the page's own show and hide signals, so they follow the real transition, animated or not.
+React Navigation documents the rest of the [removal guard lifecycle](https://reactnavigation.org/docs/preventing-going-back/). If a guard blocks a leave it should allow, see [Troubleshooting](/guide/troubleshooting#a-navigation-guard-blocks-leaving-a-screen).
 
 ## Tab navigator
 
-`createTabNavigator` renders its screens as pages of an `AdwViewStack`, switched from an `AdwViewSwitcher`. With the default `tabBarPosition` of `"top"` the switcher is the header bar's title widget; with `"bottom"` it is an `AdwViewSwitcherBar` below the content:
+`createTabNavigator` renders an `AdwViewStack`. The switcher occupies the header title by default; `tabBarPosition="bottom"` puts an `AdwViewSwitcherBar` below the content:
 
-```tsx
-import { createTabNavigator } from "@gtkx/navigation";
+<<< @/figures/guide/navigation-tabs.tsx [src/mail.tsx]
 
-type MailParams = { Inbox: undefined; Archive: undefined };
+<figure class="result">
+    <img class="result-light" src="/figures/guide-navigation-tabs-light.png" width="360" height="440" loading="lazy" alt="A window titled Inbox showing an Inbox status page, with a switcher bar at the bottom holding an Inbox button with a badge of 3 and an Archived button." />
+    <img class="result-dark" src="/figures/guide-navigation-tabs-dark.png" width="360" height="440" loading="lazy" alt="A window titled Inbox showing an Inbox status page, with a switcher bar at the bottom holding an Inbox button with a badge of 3 and an Archived button." />
+    <figcaption>Captured from the sample above with <code>unread={3}</code>. The bottom switcher shows each screen's icon, label and badge.</figcaption>
+</figure>
 
-const Tabs = createTabNavigator<MailParams>();
-
-export const Mail = ({ unread }: { unread: number }) => (
-    <Tabs.Navigator tabBarPosition="bottom" screenOptions={{ animation: "fade" }}>
-        <Tabs.Screen
-            name="Inbox"
-            component={Inbox}
-            options={{ tabBarIcon: "mail-inbox-symbolic", tabBarBadge: unread, needsAttention: unread > 0 }}
-        />
-        <Tabs.Screen
-            name="Archive"
-            component={Archive}
-            options={{ tabBarLabel: "Archived", tabBarIcon: "folder-symbolic", lazy: false }}
-        />
-    </Tabs.Navigator>
-);
-```
-
-`tabBarLabel` is the switcher's label, defaulting to `title`, then to the route name; `tabBarIcon` is an icon name; `tabBarBadge` is the badge number, hidden at `0`; and `needsAttention` highlights the tab. `lazy`, on by default, mounts a screen the first time its tab is focused, so a heavy tab costs nothing until it is opened; `lazy: false` mounts it at startup. `animation: "fade"` crossfades between pages, and the default `"none"` switches instantly. `popToTopOnBlur` pops a nested stack back to its first screen when the tab loses focus. The router's `backBehavior` decides what `goBack` does across tabs, as in React Navigation.
-
-Tabs share the stack's header options. `headerShown`, `headerStart`, and `headerEnd` apply to the focused tab's header bar, and a custom `header` receives `{ route, navigation, options, viewSwitcher }`, where `viewSwitcher` is the element to place in the bar when the switcher belongs at the top. With `headerShown: false` a top switcher stays as the top bar on its own. `headerTitle` is the bar's title widget, which is where a top switcher goes, so it replaces the switcher; set it only with `tabBarPosition="bottom"`, or place the switcher yourself in a custom `header`.
-
-Selecting a tab emits `tabPress` before the switch, and `preventDefault` keeps the current tab:
-
-```tsx
-<Tabs.Screen
-    name="Archive"
-    component={Archive}
-    listeners={{
-        tabPress: (event) => {
-            if (!isSignedIn) {
-                event.preventDefault();
-            }
-        },
-    }}
-/>;
-```
-
-`navigation.navigate("Archive")` and `navigation.jumpTo("Archive")` switch tabs from code.
+Programmatic selection uses React Navigation's tab actions. The [tab options reference](/reference/@gtkx/navigation/type-aliases/TabNavigationOptions) covers the remaining settings.
 
 ## Drawer navigator
 
-`createDrawerNavigator` renders its screens beside a sidebar in an `AdwOverlaySplitView`. The sidebar lists the screens, the focused one selected, and the content header bar starts with a button that toggles the sidebar:
+`createDrawerNavigator` uses an `AdwOverlaySplitView`. Its sidebar lists the screens and marks the focused one; a button in the content header toggles the sidebar:
 
-```tsx
-import { createDrawerNavigator } from "@gtkx/navigation";
+<<< @/figures/guide/navigation-drawer.tsx [src/app.tsx]
 
-type AppParams = { Inbox: undefined; Settings: undefined };
+<figure class="result">
+    <img class="result-light" src="/figures/guide-navigation-drawer-light.png" width="640" height="400" loading="lazy" alt="A window with a sidebar titled Mail listing Inbox, selected, and Preferences with their icons, beside a content pane whose header has a sidebar toggle and the title Inbox above a No New Mail status page." />
+    <img class="result-dark" src="/figures/guide-navigation-drawer-dark.png" width="640" height="400" loading="lazy" alt="A window with a sidebar titled Mail listing Inbox, selected, and Preferences with their icons, beside a content pane whose header has a sidebar toggle and the title Inbox above a No New Mail status page." />
+    <figcaption>Captured from the sample above with <code>isNarrow={false}</code>. The sidebar stays beside the content and marks the focused screen.</figcaption>
+</figure>
 
-const Drawer = createDrawerNavigator<AppParams>();
+See the [drawer configuration reference](/reference/@gtkx/navigation/type-aliases/DrawerNavigationConfig) for sizing and placement.
 
-export const App = ({ isNarrow }: { isNarrow: boolean }) => (
-    <Drawer.Navigator collapsed={isNarrow} sidebarPosition="start">
-        <Drawer.Screen name="Inbox" component={Inbox} options={{ drawerIcon: "mail-inbox-symbolic" }} />
-        <Drawer.Screen
-            name="Settings"
-            component={Settings}
-            options={{ drawerLabel: "Preferences", drawerIcon: "emblem-system-symbolic" }}
-        />
-    </Drawer.Navigator>
-);
-```
-
-`drawerLabel` is the row's text, defaulting to `title`, then to the route name, and `drawerIcon` is the icon name shown next to it. `lazy` and `popToTopOnBlur` work as they do for tabs, and the header options shape the content's header bar in the same way.
-
-`collapsed` makes the sidebar overlay the content instead of sitting beside it, and closes it after a row is activated; `pinSidebar` stops collapsing and uncollapsing from changing whether the sidebar is shown, leaving that to `defaultStatus` and the drawer actions. `sidebarPosition` puts it at the `"start"` or the `"end"`, and `minSidebarWidth`, `maxSidebarWidth`, and `sidebarWidthFraction` size it. The drawer starts open, or closed when `collapsed`; `defaultStatus` sets it explicitly. While it is not collapsed the sidebar is a pane rather than an overlay, so navigating leaves it in place and `goBack` from a screen never reopens it.
-
-The drawer's open state is navigation state. `navigation.openDrawer()`, `closeDrawer()`, and `toggleDrawer()` on a drawer screen's navigation object change it, as does dispatching `DrawerActions.toggleDrawer()` from any screen nested below the drawer, and a user dragging or dismissing the sidebar dispatches the same actions back, so the split view and the state never disagree.
-
-`drawerContent` replaces the whole sidebar. It receives `{ state, navigation, descriptors }`, and `DrawerItemList` renders the default list from those same props, so a custom sidebar can keep the list and add a header or footer around it:
+`drawerContent` can wrap the default `DrawerItemList` with application-specific content:
 
 ```tsx
 import * as Gtk from "@gtkx/gi/gtk";
@@ -296,7 +338,9 @@ import { GtkScrolledWindow } from "@gtkx/jsx/gtk";
 import { type DrawerContentProps, DrawerItemList } from "@gtkx/navigation";
 
 const Sidebar = (props: DrawerContentProps) => (
-    <AdwToolbarView topBar={<AdwHeaderBar titleWidget={<AdwWindowTitle title="Mail" />} />}>
+    <AdwToolbarView
+        top={<AdwHeaderBar titleWidget={<AdwWindowTitle title="Mail" />} />}
+    >
         <GtkScrolledWindow hscrollbarPolicy={Gtk.PolicyType.NEVER}>
             <DrawerItemList {...props} />
         </GtkScrolledWindow>
@@ -309,160 +353,47 @@ const Sidebar = (props: DrawerContentProps) => (
 </Drawer.Navigator>;
 ```
 
-Activating a row emits `drawerItemPress`, which `preventDefault` cancels, before navigating.
-
-## Split view navigator
-
-`createSplitViewNavigator` renders an `AdwNavigationSplitView`: a sidebar of data beside a stack of content pages, the master and detail layout of Adwaita's own list applications, folded into a single pane on a window too narrow for two. The first screen declared is the sidebar and stays in its pane; every other screen is a page of the content stack, drawn by the same `AdwNavigationView` the stack navigator uses:
-
-```tsx
-import * as Gtk from "@gtkx/gi/gtk";
-import { AdwStatusPage } from "@gtkx/jsx/adw";
-import { GtkBox, GtkButton, GtkLabel } from "@gtkx/jsx/gtk";
-import { createSplitViewNavigator, type SplitViewScreenProps } from "@gtkx/navigation";
-
-type MailParams = { Folders: undefined; Messages: { folder: string }; Message: { id: string } };
-
-const Split = createSplitViewNavigator<MailParams>();
-
-const Folders = ({ navigation }: SplitViewScreenProps<MailParams, "Folders">) => (
-    <GtkBox orientation={Gtk.Orientation.VERTICAL}>
-        <GtkButton
-            label="Inbox"
-            onClicked={() => {
-                navigation.navigate("Messages", { folder: "inbox" });
-            }}
-        />
-        <GtkButton
-            label="Archive"
-            onClicked={() => {
-                navigation.navigate("Messages", { folder: "archive" });
-            }}
-        />
-    </GtkBox>
-);
-
-const Messages = ({ route, navigation }: SplitViewScreenProps<MailParams, "Messages">) => (
-    <GtkBox orientation={Gtk.Orientation.VERTICAL}>
-        <GtkLabel>{`Messages in ${route.params.folder}`}</GtkLabel>
-        <GtkButton
-            label="Open the first one"
-            onClicked={() => {
-                navigation.navigate("Message", { id: "1" });
-            }}
-        />
-        <GtkButton
-            label="Clear selection"
-            onClicked={() => {
-                navigation.goBack();
-            }}
-        />
-    </GtkBox>
-);
-
-const Message = ({ route }: SplitViewScreenProps<MailParams, "Message">) => (
-    <GtkLabel>{`Message ${route.params.id}`}</GtkLabel>
-);
-
-export const Mail = ({ isNarrow }: { isNarrow: boolean }) => (
-    <Split.Navigator
-        collapsed={isNarrow}
-        minSidebarWidth={220}
-        maxSidebarWidth={300}
-        sidebarWidthFraction={0.25}
-        contentPlaceholder={(
-            <AdwStatusPage
-                iconName="mail-unread-symbolic"
-                title="No Folder Selected"
-                description="Pick a folder to read what is in it."
-            />
-        )}
-    >
-        <Split.Screen name="Folders" component={Folders} options={{ title: "Mail" }} />
-        <Split.Screen name="Messages" component={Messages} options={({ route }) => ({ title: route.params.folder })} />
-        <Split.Screen name="Message" component={Message} options={{ headerEnd: <GtkButton label="Reply" /> }} />
-    </Split.Navigator>
-);
-```
-
-Selecting something in the sidebar is a `navigate` to a content route carrying the selection as params. In this navigator `navigate` selects: it returns to the named route with the new params and drops whatever sat above it, so picking a second folder swaps what the content pane shows instead of piling a page on top of it, and it opens a route that is not on the stack yet by pushing it. Use `push` where a second copy of a page is the point. The sidebar route is pinned at the bottom of the stack, so `pop`, `popToTop`, `replace`, and `reset` reach only the content pages and the sidebar never leaves; `goBack` from the first content page empties the content stack and brings the placeholder back.
-
-`contentPlaceholder` is what fills the content pane while no content route is open, which is where the navigator starts. `AdwStatusPage` is the Adwaita convention for that state, an icon over a title and a line of explanation, centered in the pane.
-
-The screen options are the stack's, and they mean the same thing here. `title` names the page and its header bar, `headerTitle`, `headerStart`, and `headerEnd` shape that bar, `header` replaces it, `headerShown: false` removes it, `headerBackVisible: false` hides its back button, `canPop: false` keeps a content page in place, and `animation: "none"` drops its transition. The sidebar gets a header bar of its own from its options, without a back button. Content pages emit `transitionStart` and `transitionEnd` the way stack pages do, with `data.closing` set on the way out, for the pushes and pops within the content stack. The first selection is not one of those: it fills an empty pane rather than moving between pages, so it reports no transition.
-
-`collapsed` folds the two panes into one, and Adwaita decides when from an `AdwBreakpoint` on the window:
-
-```tsx
-import * as Adw from "@gtkx/gi/adw";
-import { AdwApplicationWindow, AdwBreakpoint } from "@gtkx/jsx/adw";
-import { NavigationContainer } from "@gtkx/navigation";
-import { useState } from "react";
-
-export const App = () => {
-    const [isNarrow, setIsNarrow] = useState(false);
-
-    return (
-        <AdwApplicationWindow
-            title="Mail"
-            breakpoints={(
-                <AdwBreakpoint
-                    condition={Adw.BreakpointCondition.parse("max-width: 500sp")}
-                    onApply={() => {
-                        setIsNarrow(true);
-                    }}
-                    onUnapply={() => {
-                        setIsNarrow(false);
-                    }}
-                />
-            )}
-        >
-            <NavigationContainer>
-                <Mail isNarrow={isNarrow} />
-            </NavigationContainer>
-        </AdwApplicationWindow>
-    );
-};
-```
-
-Once collapsed, libadwaita holds both panes in one navigation view, so the back button and Escape at the first content page return to the sidebar in a single press rather than stepping through an empty pane. The navigator hears the split view giving up its content and pops the stack to match, which is all the narrow case needs.
-
-`minSidebarWidth`, `maxSidebarWidth`, and `sidebarWidthFraction` size the sidebar pane, `sidebarPosition` puts it at the `"start"` or the `"end"`, and `popOnEscape={false}` turns the Escape key off for the content pages as it does for a stack. `initialRouteName` naming a content screen opens that screen at startup, with the sidebar underneath it, in place of the placeholder.
-
-Focus follows the stack rather than the panes. Side by side, the focused route is the open content page, so `useIsFocused` in the sidebar reads `false` while its widgets sit in plain view, and a `useFocusEffect` there stops as soon as something is selected. A sidebar that reloads itself watches its data, or `useNavigationState`, instead of its own focus.
-
-The drawer navigator answers a different question. Its sidebar is a list of the navigator's own screens and overlays the content once the window is narrow, so it moves between an app's top level sections; the split view's sidebar is a screen with its own widgets and its own state, in a pane that collapses into the content rather than covering it, so it pairs a list with whatever that list selects.
-
 ## Nesting navigators
 
-A navigator is a single widget, so it is a valid screen of another navigator. The usual shape is a drawer or tabs at the root and a stack inside each section. Each navigator draws its own header bar, so set `headerShown: false` on the screen that hosts the nested one, and only the inner bar shows:
+Use a navigator as a screen to nest it, for example a stack inside each drawer section. Set `headerShown: false` on the containing screen so only the inner navigator draws a header:
 
 ```tsx
 import type { NavigatorScreenParams } from "@gtkx/navigation";
 import { createDrawerNavigator, createStackNavigator } from "@gtkx/navigation";
 
 type NotesParams = { List: undefined; Note: { id: string } };
-type AppParams = { Notes: NavigatorScreenParams<NotesParams>; Settings: undefined };
+type AppParams = {
+    Notes: NavigatorScreenParams<NotesParams>;
+    Settings: undefined;
+};
 
 const Drawer = createDrawerNavigator<AppParams>();
 const Stack = createStackNavigator<NotesParams>();
 
 const NotesStack = () => (
     <Stack.Navigator>
-        <Stack.Screen name="List" component={List} options={{ title: "Notes" }} />
+        <Stack.Screen
+            name="List"
+            component={List}
+            options={{ title: "Notes" }}
+        />
         <Stack.Screen name="Note" component={Note} />
     </Stack.Navigator>
 );
 
 export const App = () => (
     <Drawer.Navigator>
-        <Drawer.Screen name="Notes" component={NotesStack} options={{ headerShown: false }} />
+        <Drawer.Screen
+            name="Notes"
+            component={NotesStack}
+            options={{ headerShown: false }}
+        />
         <Drawer.Screen name="Settings" component={Settings} />
     </Drawer.Navigator>
 );
 ```
 
-Hiding the drawer's header bar hides its toggle button too. The stack's pages put their own in `headerStart`, dispatching `DrawerActions.toggleDrawer()`, which bubbles up from the stack to the drawer:
+Hiding the drawer header also hides its toggle. Add a button to the inner stack's `headerStart` that dispatches `DrawerActions.toggleDrawer()`:
 
 ```tsx
 import { GtkButton } from "@gtkx/jsx/gtk";
@@ -473,9 +404,9 @@ import { DrawerActions } from "@gtkx/navigation";
         headerStart: (
             <GtkButton
                 iconName="sidebar-show-symbolic"
-                onClicked={() => {
-                    navigation.dispatch(DrawerActions.toggleDrawer());
-                }}
+                onClicked={() =>
+                    navigation.dispatch(DrawerActions.toggleDrawer())
+                }
             />
         ),
     })}
@@ -485,62 +416,35 @@ import { DrawerActions } from "@gtkx/navigation";
 </Stack.Navigator>;
 ```
 
-Navigating into a nested navigator takes the `NavigatorScreenParams` form: `navigation.navigate("Notes", { screen: "Note", params: { id: "42" } })`.
+Route parameters and actions follow React Navigation's [nesting rules](https://reactnavigation.org/docs/nesting-navigators/).
 
 ## Hooks
 
-The hooks come from `@react-navigation/core` and work unchanged. `useNavigation` returns the navigation object of the nearest screen, `useRoute` its route, `useIsFocused` whether that screen is the focused one, and `useFocusEffect` runs an effect while it is, cleaning up when it loses focus, so a screen can poll only while it is on screen:
+Import React Navigation's hooks, such as [`useFocusEffect`](https://reactnavigation.org/docs/use-focus-effect/) and [`useNavigation`](https://reactnavigation.org/docs/use-navigation/), from `@gtkx/navigation`.
+
+`useNavigationState` works only inside a navigator. In a component outside the navigators, such as one that renders window actions, read the state with `useRootNavigationState`:
 
 ```tsx
-import { useFocusEffect } from "@gtkx/navigation";
-import { useCallback } from "react";
+import { createNavigationContainerRef, useRootNavigationState } from "@gtkx/navigation";
 
-const Inbox = () => {
-    useFocusEffect(
-        useCallback(() => {
-            const timer = setInterval(refresh, 30_000);
+const navigationRef = createNavigationContainerRef<NotesParams>();
 
-            return () => {
-                clearInterval(timer);
-            };
-        }, []),
-    );
-
-    return <Messages />;
-};
+const useOpenNoteId = () =>
+    useRootNavigationState(navigationRef, (state) => {
+        const route = state.routes[state.index];
+        return route?.name === "Note" ? route.params?.id : undefined;
+    });
 ```
 
-`useNavigationState` selects from the navigator's state, and `usePreventRemove` is the guard shown above. `useTheme` returns the container's theme, `{ dark, highContrast }` by default, and re-renders when Adwaita's style manager changes, which is where a screen picks a symbolic icon variant or a color for a drawing.
+Pass the same `navigationRef` to `NavigationContainer`.
 
 ## Static configuration
 
-React Navigation's static API describes the tree as an object, and `createStaticNavigation` turns it into a component that renders a `NavigationContainer` around it. Params are inferred from each screen's `route.params` prop type:
-
-```tsx
-import type { StaticScreenProps } from "@gtkx/navigation";
-import { GtkLabel } from "@gtkx/jsx/gtk";
-import { createStackNavigator, createStaticNavigation } from "@gtkx/navigation";
-
-const Note = ({ route }: StaticScreenProps<{ id: string }>) => <GtkLabel>{`Note ${route.params.id}`}</GtkLabel>;
-
-const RootStack = createStackNavigator({
-    initialRouteName: "List",
-    screens: {
-        List: { screen: List, options: { title: "Notes" } },
-        Note,
-    },
-});
-
-const Navigation = createStaticNavigation(RootStack);
-
-export const App = () => <Navigation onReady={() => console.log("ready")} />;
-```
-
-`Navigation` takes the container's props. `createStackScreen`, `createTabScreen`, `createDrawerScreen`, and `createSplitViewScreen` declare one screen's config with the matching navigator's options typed, for a tree assembled across modules.
+The navigators also accept React Navigation's [static configuration](https://reactnavigation.org/docs/static-configuration/). Import `createStaticNavigation` from `@gtkx/navigation`; the resulting component includes GTKX's `NavigationContainer`.
 
 ## Typing the root param list
 
-`useNavigation()`, a container `ref`, and the static API's `navigate` calls are typed against the root param list, which is empty until the app declares it: with nothing declared, `navigate` from `useNavigation()` accepts no route name at all. Declare it once through the `RootNavigator` interface, as the React Navigation docs describe:
+Declare the root navigator once to type `useNavigation()` and navigation refs throughout the application:
 
 ```ts
 import { createStackNavigator } from "@gtkx/navigation";
@@ -556,11 +460,11 @@ declare module "@react-navigation/core" {
 }
 ```
 
-The augmentation names `@react-navigation/core` because that is the module declaring the interface. It works for a navigator created with the static API too, where the param list is inferred from the `screens`. A screen that belongs to one nested navigator names that navigator's param list instead, `useNavigation<StackNavigationProp<NotesParams>>()`, and a screen component typed with `StackScreenProps`, `TabScreenProps`, or `DrawerScreenProps` already has its `navigation` and `route` typed without either.
+GTKX uses the interface declared by `@react-navigation/core`, so augment that module. Without the augmentation, `navigate` from `useNavigation()` rejects every route, typed as `never`. The same pattern works with a static navigator. See React Navigation's [TypeScript guide](https://reactnavigation.org/docs/typescript/) for nested screens and inferred route parameters.
 
 ## Testing
 
-Navigation tests drive the widgets the way a user does. `render` from `@gtkx/testing` disables animations unless it is given `areAnimationsEnabled: true`, so a push or a pop is complete as soon as the click resolves, and only the visible page is mapped: query it with `findByText`, and assert the one that left with `queryByText` returning `null`. The back button answers to the role `BUTTON` and the name `Back`; a view switcher's tabs answer to the role `TAB` and their label:
+Drive the rendered widgets with `@gtkx/testing`. Animations are disabled by default, and queries find the visible page:
 
 ```tsx
 import * as Gtk from "@gtkx/gi/gtk";
@@ -575,27 +479,18 @@ it("opens a note and comes back", async () => {
         </NavigationContainer>,
     );
 
-    await userEvent.click(await screen.findByRole(Gtk.AccessibleRole.BUTTON, { name: "Open note 42" }));
+    await userEvent.click(
+        await screen.findByRole(Gtk.AccessibleRole.BUTTON, {
+            name: "Open note 42",
+        }),
+    );
     await screen.findByText("Showing note 42");
 
-    await userEvent.click(screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Back" }));
-    expect(screen.queryByText("Showing note 42")).toBeNull();
-});
-
-it("switches tabs from the view switcher", async () => {
-    await render(
-        <NavigationContainer>
-            <Mail unread={0} />
-        </NavigationContainer>,
+    await userEvent.click(
+        screen.getByRole(Gtk.AccessibleRole.BUTTON, { name: "Back" }),
     );
-
-    await userEvent.click(await screen.findByRole(Gtk.AccessibleRole.TAB, { name: "Archived" }));
-    await screen.findByText("Nothing archived");
+    expect(screen.queryByText("Showing note 42")).toBeNull();
 });
 ```
 
-`userEvent.keyboard(widget, "{Escape}")` pops a page the way the key does, and a container `ref` inside `act` drives navigation imperatively when no button is involved.
-
-## Next
-
-Continue with [CSS](/guide/css) to style these pages with the `style` prop and GTK4's own CSS engine.
+For tab navigation, query the view switcher's `Gtk.AccessibleRole.TAB` and its label. `userEvent.keyboard(widget, "{Escape}")` exercises native back navigation. See [Testing](/guide/testing) for setup and query behavior.

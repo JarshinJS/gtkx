@@ -1,20 +1,36 @@
 {
     "extends": "../../tsconfig.test.json",
+    "exclude": ["tests/native/vitest.config.ts"],
     "references": [
         {
-            "path": "../config/tsconfig.lib.json"
+            "path": "../cairo/tsconfig.lib.json"
         },
         {
-            "path": "../runtime/tsconfig.lib.json"
+            "path": "../cli/tsconfig.lib.json"
+        },
+        {
+            "path": "../codegen/tsconfig.lib.json"
+        },
+        {
+            "path": "../config/tsconfig.lib.json"
         },
         {
             "path": "../react/tsconfig.lib.json"
         },
         {
+            "path": "../runtime/tsconfig.lib.json"
+        },
+        {
             "path": "../testing/tsconfig.lib.json"
         },
         {
-            "path": "../vitest/tsconfig.lib.json"
+            "path": "../utils/tsconfig.lib.json"
         }
-    ]
+    ],
+    "files": ["./node_modules/.gtkx/env.d.ts"],
+    "compilerOptions": {
+        "rootDir": "../..",
+        "allowArbitraryExtensions": true
+    },
+    "include": ["tests/**/*.ts", "tests/**/*.tsx", "tests/**/*.mts"]
 }

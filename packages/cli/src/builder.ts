@@ -1,7 +1,8 @@
-import { join, posix } from "node:path";
+import { loadConfig } from "@gtkx/config";
+import { join, posix, relative, resolve } from "node:path";
 import { type InlineConfig, mergeConfig, build as viteBuild } from "vite";
-import { gtkxBuiltUrl } from "./vite-plugins/built-url.js";
-import { gtkxBundledPackages } from "./vite-plugins/bundled-packages.js";
+import { configDigest, createBuildManifestCollector } from "./internal/build-manifest.js";
+import { gtkxBuildManifest } from "./vite-plugins/build-manifest.js";
 import { BUNDLE_FILENAME, ESM_EXTENSION } from "./vite-plugins/esm-extension.js";
 import { gtkxVitePlugins } from "./vite-plugins/index.js";
 import { gtkxNative } from "./vite-plugins/native.js";
@@ -10,7 +11,8 @@ import { gtkxWorker } from "./vite-plugins/worker.js";
 
 type BuildOptions = {
     entry: string;
-    assetBase?: string | undefined;
+    configFile?: string | undefined;
+    shouldPreserveI18nMetadata?: boolean | undefined;
     vite?: InlineConfig | undefined;
 };
 
@@ -26,31 +28,52 @@ const buildDefaults: InlineConfig = {
         outDir: DEFAULT_OUT_DIR,
         minify: true,
         cssMinify: false,
-    },
-    define: {
-        "process.env.NODE_ENV": JSON.stringify(BUILD_MODE),
+        rolldownOptions: {
+            output: {
+                minify: { compress: true, mangle: true, codegen: { removeWhitespace: false } },
+            },
+        },
     },
 };
 
-const build = async (options: BuildOptions): Promise<string> => {
-    const { entry, assetBase, vite: viteConfig } = options;
-    const root = viteConfig?.root ?? process.cwd();
-    const assetsDir = viteConfig?.build?.assetsDir ?? DEFAULT_ASSETS_DIR;
+const projectRelative = (root: string, path: string): string =>
+    posix.normalize(relative(root, resolve(root, path)).replaceAll("\\", "/"));
 
-    const forced: InlineConfig = {
+const forcedConfig = async (options: BuildOptions, root: string, assetsDir: string): Promise<InlineConfig> => {
+    const { entry, shouldPreserveI18nMetadata = true } = options;
+    const buildManifest = createBuildManifestCollector();
+    const loadedConfig = await loadConfig(root, { mode: BUILD_MODE, configFile: options.configFile });
+    const buildConfigIdentity = {
+        configFile: projectRelative(root, loadedConfig.configFile),
+        configDigest: configDigest(loadedConfig.config),
+        entry: projectRelative(root, entry),
+    };
+
+    return {
+        mode: BUILD_MODE,
+        define: {
+            "process.env.NODE_ENV": JSON.stringify(BUILD_MODE),
+        },
         plugins: [
-            ...gtkxVitePlugins(BUILD_MODE),
-            gtkxWorker(),
-            gtkxBuiltUrl(assetBase),
+            ...gtkxVitePlugins({
+                mode: BUILD_MODE,
+                entryPath: entry,
+                buildManifest,
+                shouldPreserveI18nMetadata,
+                configFile: options.configFile,
+            }),
+            gtkxWorker(root),
             gtkxNative(root),
-            gtkxBundledPackages(root),
-            gtkxSelfContained(),
+            gtkxBuildManifest(buildManifest, buildConfigIdentity),
+            gtkxSelfContained(root),
         ],
         build: {
             ssr: entry,
             assetsInlineLimit: 0,
             rolldownOptions: {
+                cwd: root,
                 output: {
+                    format: "es",
                     entryFileNames: ENTRY_FILE_NAMES,
                     chunkFileNames: posix.join(assetsDir, CHUNK_STEM + ESM_EXTENSION),
                     keepNames: true,
@@ -58,11 +81,32 @@ const build = async (options: BuildOptions): Promise<string> => {
             },
         },
     };
+};
 
+const buildProduction = async (options: BuildOptions): Promise<string> => {
+    const viteConfig = options.vite;
+    const root = resolve(viteConfig?.root ?? process.cwd());
+    const assetsDir = viteConfig?.build?.assetsDir ?? DEFAULT_ASSETS_DIR;
+    const forced = await forcedConfig(options, root, assetsDir);
     const merged: InlineConfig = mergeConfig(mergeConfig(buildDefaults, viteConfig ?? {}), forced);
     await viteBuild({ ...merged, ssr: { ...merged.ssr, noExternal: true } });
 
     return join(merged.build?.outDir ?? DEFAULT_OUT_DIR, ENTRY_FILE_NAMES);
+};
+
+const build = async (options: BuildOptions): Promise<string> => {
+    const callerNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = BUILD_MODE;
+
+    try {
+        return await buildProduction(options);
+    } finally {
+        if (callerNodeEnv === undefined) {
+            delete process.env.NODE_ENV;
+        } else {
+            process.env.NODE_ENV = callerNodeEnv;
+        }
+    }
 };
 
 export { build };

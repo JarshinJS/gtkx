@@ -1,11 +1,17 @@
 import type * as GObject from "@gtkx/gi/gobject";
 import type * as Gtk from "@gtkx/gi/gtk";
 import type { SignalHandler } from "@gtkx/runtime";
-import { getOrInsert } from "@gtkx/utils";
 import type { ElementBehavior, Props } from "./registry.js";
 
 type ContentKind = "label" | "buffer" | "tag" | "anchor";
-type HandlerRecord = { signal: string; handler: SignalHandler; wrapped: SignalHandler; isBlockable: boolean };
+type HandlerRecord = {
+    signal: string;
+    handler: SignalHandler;
+    wrapped: SignalHandler;
+    isBlockable: boolean;
+    object: GObject.Object;
+    owner: SignalTarget;
+};
 type Dispatch = (fn: () => unknown) => unknown;
 
 type SignalTarget = {
@@ -22,24 +28,29 @@ type PlacedChild = {
     adopted: GObject.Object | null;
     slot: string;
     behavior: ElementBehavior | null;
+    attachOrder: number;
 };
 
 type ElementNode = SignalTarget & {
     kind: typeof ELEMENT_KIND;
     props: Props;
+    children: PlaceableNode[];
     placements: Map<string, PlacedChild[]>;
-    contexts: Map<ElementBehavior, unknown>;
+    externalChildren: Set<AnyNode>;
+    ownedClasses: Set<string>;
+    behaviorProps: Set<string>;
     parent: ParentNode | null;
     content: ContentChild[];
     contentKind: ContentKind | null;
     bufferView: Gtk.TextView | null;
+    bufferEditable: Gtk.Editable | null;
 };
 
 type PropNode = {
     kind: typeof PROP_KIND;
     slot: string;
     children: PlaceableNode[];
-    parent: ElementNode | null;
+    parent: ElementNode | LazyNode | null;
 };
 
 type LazyNode = {
@@ -51,6 +62,10 @@ type LazyNode = {
     adopted: GObject.Object | null;
     handlers: Map<string, HandlerRecord>;
     dispatch: Dispatch;
+    adoptionListeners: Set<() => void>;
+    propChildren: Set<PropNode>;
+    propertyHost: ElementNode | null;
+    isParentOwned: boolean;
 };
 
 type TextNode = {
@@ -78,7 +93,7 @@ const createPropNode = (slot: string): PropNode => ({
     parent: null,
 });
 
-const createLazyNode = (typeName: string, props: Props, dispatch: Dispatch): LazyNode => ({
+const createLazyNode = (typeName: string, props: Props, dispatch: Dispatch, isParentOwned: boolean): LazyNode => ({
     kind: LAZY_KIND,
     typeName,
     props,
@@ -87,6 +102,10 @@ const createLazyNode = (typeName: string, props: Props, dispatch: Dispatch): Laz
     adopted: null,
     handlers: new Map(),
     dispatch,
+    adoptionListeners: new Set(),
+    propChildren: new Set(),
+    propertyHost: null,
+    isParentOwned,
 });
 
 const createElementNode = (
@@ -99,13 +118,17 @@ const createElementNode = (
     typeName,
     object,
     props: {},
+    children: [],
     handlers: new Map(),
     placements: new Map(),
-    contexts: new Map(),
+    externalChildren: new Set(),
+    ownedClasses: new Set(),
+    behaviorProps: new Set(),
     parent: null,
     content: [],
     contentKind,
     bufferView: null,
+    bufferEditable: null,
     dispatch,
 });
 
@@ -123,15 +146,57 @@ const leafElement = (node: PlaceableNode): ElementNode | null => {
 
 const nodeObject = (node: PlaceableNode): GObject.Object | null => leafElement(node)?.object ?? null;
 
+const childNodes = (node: AnyNode): AnyNode[] => {
+    if (node.kind === TEXT_KIND) {
+        return [];
+    }
+
+    if (node.kind === ELEMENT_KIND) {
+        return [...node.placements.values().flatMap((entries) => entries.map((entry) => entry.node)), ...node.content];
+    }
+
+    return node.kind === LAZY_KIND ? [...node.propChildren, ...node.children] : node.children;
+};
+
+const uncommittedNodes: WeakMap<SignalTarget | LazyNode, number> = new WeakMap();
+const commits = { count: 0 };
+
+/**
+ * Records that React created `node` but has not committed it. Nothing queues work for such a node, and its handlers
+ * hear only the signals the render that creates it makes its object emit, so a render React abandons leaves no effect
+ * behind once it ends.
+ */
+const markUncommitted = (node: ElementNode | LazyNode): void => {
+    uncommittedNodes.set(node, commits.count);
+};
+
+/** Records that React finished a commit, after which the nodes it left uncommitted belong to no render in progress. */
+const countCommit = (): void => {
+    commits.count += 1;
+};
+
+/** Whether `target` is a node React created, and has neither committed nor finished a commit since. */
+const isFromCurrentRender = (target: SignalTarget | LazyNode): boolean =>
+    uncommittedNodes.get(target) === commits.count;
+
+/** Whether `target` is a node React created but has not committed yet. */
+const isUncommitted = (target: SignalTarget | LazyNode): boolean => uncommittedNodes.has(target);
+
+/** Records that React committed `node`. */
+const markCommitted = (node: ElementNode | LazyNode): void => {
+    uncommittedNodes.delete(node);
+};
+
+/** The children React rendered below `node`, including those it holds unplaced, such as a stack page with no child. */
+const renderedChildren = (node: AnyNode): Iterable<AnyNode> =>
+    node.kind === ELEMENT_KIND ? new Set([...node.children, ...childNodes(node)]) : childNodes(node);
+
 const lazyTarget = (node: LazyNode, adopted: GObject.Object): SignalTarget => ({
     object: adopted,
     handlers: node.handlers,
     typeName: node.typeName,
     dispatch: node.dispatch,
 });
-
-const getOrCreateContext = (node: ElementNode, behavior: ElementBehavior): unknown =>
-    getOrInsert(node.contexts, behavior, () => behavior.initialize?.(node.object));
 
 export {
     ELEMENT_KIND,
@@ -145,8 +210,14 @@ export {
     createTextNode,
     leafElement,
     nodeObject,
+    childNodes,
+    countCommit,
+    isFromCurrentRender,
+    isUncommitted,
     lazyTarget,
-    getOrCreateContext,
+    markCommitted,
+    markUncommitted,
+    renderedChildren,
     type ContentKind,
     type HandlerRecord,
     type Dispatch,
